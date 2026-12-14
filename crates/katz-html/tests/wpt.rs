@@ -61,7 +61,23 @@ fn compares_wpt_tree_construction_fixtures() {
             }
 
             let document = match &case.fragment_context {
-                Some(context) => katz_html::parse_fragment(&case.input, context),
+                Some(context) => {
+                    let mut parts = context.split_whitespace();
+
+                    match parts.next() {
+                        Some("svg") => katz_html::parse_fragment_in_namespace(
+                            &case.input,
+                            katz_dom::ElementNamespace::Svg,
+                            parts.next().unwrap_or("svg"),
+                        ),
+                        Some("math") => katz_html::parse_fragment_in_namespace(
+                            &case.input,
+                            katz_dom::ElementNamespace::MathMl,
+                            parts.next().unwrap_or("math"),
+                        ),
+                        _ => katz_html::parse_fragment(&case.input, context),
+                    }
+                }
                 None => katz_html::parse(&case.input),
             };
             let actual_tree = dump_document(&document);
@@ -281,10 +297,14 @@ fn dump_node(document: &Document, id: NodeId, depth: usize, lines: &mut Vec<Stri
         }
 
         NodeKind::Element(element) => {
-            let serialized_name = if element.namespace == katz_dom::ElementNamespace::Svg {
-                format!("svg {}", element.tag_name)
-            } else {
-                element.tag_name.clone()
+            let serialized_name = match element.namespace {
+                katz_dom::ElementNamespace::Html => element.tag_name.clone(),
+                katz_dom::ElementNamespace::Svg => {
+                    format!("svg {}", element.tag_name)
+                }
+                katz_dom::ElementNamespace::MathMl => {
+                    format!("math {}", element.tag_name)
+                }
             };
 
             lines.push(format!("| {indentation}<{serialized_name}>"));

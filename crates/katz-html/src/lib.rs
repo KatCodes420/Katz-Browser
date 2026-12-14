@@ -229,9 +229,11 @@ pub fn parse(input: &str) -> Document {
                 attributes,
                 self_closing,
             } => {
-                let current_is_foreign_content =
-                    current_node_is_svg_element(&document, &open_elements)
-                        && !is_svg_html_integration_point(&document, &open_elements);
+                let current_is_foreign_content = current_node_uses_foreign_content_for_start_tag(
+                    &document,
+                    &open_elements,
+                    &name,
+                );
 
                 let name = if name == "image" && !current_is_foreign_content {
                     "img".to_string()
@@ -254,23 +256,37 @@ pub fn parse(input: &str) -> Document {
                     &mut open_elements,
                 );
 
-                // SVG foreign-content handling. Integration points such as
-                // desc and foreignObject intentionally use HTML processing.
-                let current_is_foreign_content =
-                    current_node_is_svg_element(&document, &open_elements)
-                        && !is_svg_html_integration_point(&document, &open_elements);
+                // SVG and MathML foreign-content handling.
+                let current_is_foreign_content = current_node_uses_foreign_content_for_start_tag(
+                    &document,
+                    &open_elements,
+                    &name,
+                );
 
                 if current_is_foreign_content {
-                    if is_svg_breakout_start_tag(&name, &attributes) {
-                        while current_node_is_svg_element(&document, &open_elements)
-                            && !is_svg_html_integration_point(&document, &open_elements)
+                    if is_foreign_breakout_start_tag(&name, &attributes) {
+                        while current_node_namespace(&document, &open_elements)
+                            .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
+                            && !current_node_is_foreign_integration_point(&document, &open_elements)
+                            && !current_node_is_synthetic_fragment_context(
+                                &document,
+                                &open_elements,
+                            )
                         {
                             open_elements.pop();
                         }
                     } else {
-                        let adjusted_name = adjust_svg_tag_name(&name);
+                        let namespace = current_node_namespace(&document, &open_elements)
+                            .expect("Foreign-content insertion requires a foreign current node");
+
+                        let adjusted_name = if namespace == katz_dom::ElementNamespace::Svg {
+                            adjust_svg_tag_name(&name)
+                        } else {
+                            name.clone()
+                        };
+
                         let id = document.create_element_in_namespace(
-                            katz_dom::ElementNamespace::Svg,
+                            namespace,
                             adjusted_name,
                             attributes,
                         );
@@ -291,23 +307,39 @@ pub fn parse(input: &str) -> Document {
                     open_elements = vec![root, html, body];
                 }
 
-                if name == "frameset"
-                    && (!in_body || after_head)
-                    && document
-                        .get(body)
-                        .is_some_and(|node| node.children().is_empty())
+                if name == "frameset" {
+                    if current_element_is(&document, &open_elements, "frameset") {
+                        let frameset = document.create_element("frameset", attributes);
+                        insert_node_at_appropriate_place(&mut document, &open_elements, frameset);
+                        open_elements.push(frameset);
+                        continue;
+                    }
+
+                    if (!in_body || after_head)
+                        && document
+                            .get(body)
+                            .is_some_and(|node| node.children().is_empty())
+                    {
+                        document
+                            .remove_child(html, body)
+                            .expect("Could not remove the empty body for frameset");
+
+                        let frameset = document.create_element("frameset", attributes);
+                        append(&mut document, html, frameset);
+
+                        open_elements = vec![root, html, frameset];
+                        in_body = true;
+                        before_head = false;
+                        after_head = false;
+                    }
+
+                    continue;
+                }
+
+                // In frameset mode, ordinary body content is ignored.
+                if current_element_is(&document, &open_elements, "frameset")
+                    && !matches!(name.as_str(), "frame" | "frameset" | "noframes")
                 {
-                    document
-                        .remove_child(html, body)
-                        .expect("Could not remove the empty body for frameset");
-
-                    let frameset = document.create_element("frameset", attributes);
-                    append(&mut document, html, frameset);
-
-                    open_elements = vec![root, html, frameset];
-                    in_body = true;
-                    before_head = false;
-                    after_head = false;
                     continue;
                 }
 
@@ -330,6 +362,15 @@ pub fn parse(input: &str) -> Document {
                     }
 
                     "head" => continue,
+
+                    "body"
+                        if current_node_is_synthetic_fragment_context(
+                            &document,
+                            &open_elements,
+                        ) =>
+                    {
+                        continue;
+                    }
 
                     "body" => {
                         before_head = false;
@@ -399,6 +440,12 @@ pub fn parse(input: &str) -> Document {
                         continue;
                     }
 
+                    if name == "input"
+                        && has_synthetic_fragment_context(&document, &open_elements, "select")
+                    {
+                        continue;
+                    }
+
                     if name == "option" {
                         if has_element_in_scope(&document, &open_elements, "select") {
                             generate_implied_end_tags(
@@ -458,14 +505,18 @@ pub fn parse(input: &str) -> Document {
                         );
                     }
 
-                    let id = if name == "svg" {
-                        document.create_element_in_namespace(
+                    let id = match name.as_str() {
+                        "svg" => document.create_element_in_namespace(
                             katz_dom::ElementNamespace::Svg,
                             &name,
                             attributes,
-                        )
-                    } else {
-                        document.create_element(&name, attributes)
+                        ),
+                        "math" => document.create_element_in_namespace(
+                            katz_dom::ElementNamespace::MathMl,
+                            &name,
+                            attributes,
+                        ),
+                        _ => document.create_element(&name, attributes),
                     };
 
                     insert_node_at_appropriate_place(&mut document, &open_elements, id);
@@ -498,13 +549,12 @@ pub fn parse(input: &str) -> Document {
                     &mut open_elements,
                 );
 
-                // SVG end tags are matched within foreign content.
-                // At an HTML integration point, use normal HTML handling.
-                if current_node_is_svg_element(&document, &open_elements)
-                    && !is_svg_html_integration_point(&document, &open_elements)
+                // End tags in SVG and MathML are matched in foreign content.
+                if current_node_namespace(&document, &open_elements)
+                    .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
                 {
-                    let target_name = adjust_svg_tag_name(&name);
                     let mut matched_position = None;
+                    let mut matched_synthetic_context = false;
                     let mut reached_html_namespace = false;
 
                     for position in (0..open_elements.len()).rev() {
@@ -520,8 +570,23 @@ pub fn parse(input: &str) -> Document {
                             break;
                         }
 
+                        let target_name = if element.namespace == katz_dom::ElementNamespace::Svg {
+                            adjust_svg_tag_name(&name)
+                        } else {
+                            name.clone()
+                        };
+
+                        let is_synthetic_context = element.attributes.iter().any(|attribute| {
+                            attribute.name == "data-katz-fragment-context"
+                                && attribute.value.starts_with("__katz_fragment_context_")
+                        });
+
                         if element.tag_name == target_name {
-                            matched_position = Some(position);
+                            if is_synthetic_context {
+                                matched_synthetic_context = true;
+                            } else {
+                                matched_position = Some(position);
+                            }
                             break;
                         }
                     }
@@ -531,8 +596,24 @@ pub fn parse(input: &str) -> Document {
                         continue;
                     }
 
+                    if matched_synthetic_context {
+                        continue;
+                    }
+
                     if !reached_html_namespace {
                         continue;
+                    }
+
+                    if matches!(name.as_str(), "p" | "br") {
+                        while current_node_namespace(&document, &open_elements)
+                            .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
+                            && !current_node_is_synthetic_fragment_context(
+                                &document,
+                                &open_elements,
+                            )
+                        {
+                            open_elements.pop();
+                        }
                     }
                 }
 
@@ -839,12 +920,35 @@ pub fn parse_fragment_in_namespace(
     let mut document = parse(&wrapped);
     let root = document.root();
 
-    let Some(context) = find_fragment_context(&document, root, attribute_name, &marker_value)
-    else {
+    let context =
+        find_fragment_context(&document, root, attribute_name, &marker_value).or_else(|| {
+            if namespace == katz_dom::ElementNamespace::Html
+                && matches!(tag.as_str(), "html" | "body")
+            {
+                find_element_by_namespace_and_tag(
+                    &document,
+                    root,
+                    katz_dom::ElementNamespace::Html,
+                    &tag,
+                )
+            } else {
+                None
+            }
+        });
+
+    let Some(context) = context else {
         return Document::new();
     };
 
     let mut fragment_nodes = Vec::new();
+
+    let mut append_unique = |candidates: &[NodeId]| {
+        for candidate in candidates {
+            if !fragment_nodes.contains(candidate) {
+                fragment_nodes.push(*candidate);
+            }
+        }
+    };
 
     // Table insertion modes can foster-parent fragment nodes before the
     // synthetic table. Those nodes still belong to the fragment result.
@@ -858,18 +962,103 @@ pub fn parse_fragment_in_namespace(
                 .unwrap_or_default();
 
             if let Some(position) = siblings.iter().position(|id| *id == table) {
-                fragment_nodes.extend_from_slice(&siblings[..position]);
+                let fostered = siblings[..position].to_vec();
+                append_unique(&fostered);
+
+                let following = siblings[position + 1..].to_vec();
+                append_unique(&following);
             }
         }
     }
 
-    // Nodes remaining inside the marked context follow foster-parented nodes.
-    fragment_nodes.extend(
-        document
-            .get(context)
-            .map(|node| node.children().to_vec())
-            .unwrap_or_default(),
-    );
+    // Normal fragment children remain under the marked context element.
+    let context_children = document
+        .get(context)
+        .map(|node| node.children().to_vec())
+        .unwrap_or_default();
+    append_unique(&context_children);
+
+    if namespace == katz_dom::ElementNamespace::Html
+        && matches!(tag.as_str(), "select" | "frameset" | "html")
+    {
+        if let Some(parent) = document.get(context).and_then(|node| node.parent()) {
+            let siblings = document
+                .get(parent)
+                .map(|node| node.children().to_vec())
+                .unwrap_or_default();
+
+            if let Some(position) = siblings.iter().position(|id| *id == context) {
+                let following = if tag == "html" {
+                    siblings
+                        .iter()
+                        .copied()
+                        .filter(|id| *id != context)
+                        .collect::<Vec<_>>()
+                } else {
+                    siblings[position + 1..].to_vec()
+                };
+
+                append_unique(&following);
+            }
+        }
+    }
+
+    if namespace != katz_dom::ElementNamespace::Html {
+        // An end tag matching the synthetic context can put later fragment
+        // nodes beside that context. They are still part of the fragment.
+        if let Some(parent) = document.get(context).and_then(|node| node.parent()) {
+            let siblings = document
+                .get(parent)
+                .map(|node| node.children().to_vec())
+                .unwrap_or_default();
+
+            if let Some(position) = siblings.iter().position(|id| *id == context) {
+                let following = siblings[position + 1..].to_vec();
+                append_unique(&following);
+            }
+        }
+
+        // A foreign-content breakout can pop both the context and its
+        // synthetic SVG/MathML wrapper. HTML nodes may then be inserted
+        // beside that wrapper under body. Keep those fragment nodes too.
+        let wrapper_tag = match namespace {
+            katz_dom::ElementNamespace::Svg => "svg",
+            katz_dom::ElementNamespace::MathMl => "math",
+            katz_dom::ElementNamespace::Html => unreachable!(),
+        };
+
+        let mut ancestor = Some(context);
+        let mut wrapper_root = None;
+
+        while let Some(current) = ancestor {
+            let node = document.get(current);
+
+            if node.and_then(|node| node.element()).is_some_and(|element| {
+                element.namespace == namespace && element.tag_name == wrapper_tag
+            }) {
+                wrapper_root = Some(current);
+                break;
+            }
+
+            ancestor = node.and_then(|node| node.parent());
+        }
+
+        if let Some(wrapper) = wrapper_root {
+            if let Some(parent) = document.get(wrapper).and_then(|node| node.parent()) {
+                let siblings = document
+                    .get(parent)
+                    .map(|node| node.children().to_vec())
+                    .unwrap_or_default();
+
+                if let Some(position) = siblings.iter().position(|id| *id == wrapper) {
+                    let following = siblings[position + 1..].to_vec();
+                    append_unique(&following);
+                }
+            }
+        }
+    }
+
+    drop(append_unique);
 
     for child in fragment_nodes {
         document
@@ -912,18 +1101,36 @@ fn fragment_wrapper(
     if namespace == ElementNamespace::Svg {
         if tag == "svg" {
             return (
-                String::new(),
+                "<body>".to_owned(),
                 format!("<svg {marker}>"),
-                "</svg>".to_owned(),
+                String::new(),
                 String::new(),
             );
         }
 
         return (
-            "<svg>".to_owned(),
+            "<body><svg>".to_owned(),
             format!("<{tag} {marker}>"),
-            format!("</{tag}>"),
-            "</svg>".to_owned(),
+            String::new(),
+            String::new(),
+        );
+    }
+
+    if namespace == ElementNamespace::MathMl {
+        if tag == "math" {
+            return (
+                "<body>".to_owned(),
+                format!("<math {marker}>"),
+                String::new(),
+                String::new(),
+            );
+        }
+
+        return (
+            "<body><math>".to_owned(),
+            format!("<{tag} {marker}>"),
+            String::new(),
+            String::new(),
         );
     }
 
@@ -963,7 +1170,7 @@ fn fragment_wrapper(
         "select" => (
             String::new(),
             format!("<select {marker}>"),
-            "</select>".to_owned(),
+            String::new(),
             String::new(),
         ),
         "option" | "optgroup" => (
@@ -1011,31 +1218,150 @@ fn find_fragment_context(
     None
 }
 
+fn find_element_by_namespace_and_tag(
+    document: &Document,
+    current: NodeId,
+    namespace: katz_dom::ElementNamespace,
+    tag_name: &str,
+) -> Option<NodeId> {
+    let node = document.get(current)?;
+
+    if node
+        .element()
+        .is_some_and(|element| element.namespace == namespace && element.tag_name == tag_name)
+    {
+        return Some(current);
+    }
+
+    for child in node.children() {
+        if let Some(found) =
+            find_element_by_namespace_and_tag(document, *child, namespace, tag_name)
+        {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
 fn is_html_whitespace(text: &str) -> bool {
     text.chars()
         .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
 }
 
-fn current_node_is_svg_element(document: &Document, open_elements: &[NodeId]) -> bool {
+fn current_node_element<'a>(
+    document: &'a Document,
+    open_elements: &[NodeId],
+) -> Option<&'a katz_dom::ElementData> {
     open_elements
         .last()
         .and_then(|id| document.get(*id))
         .and_then(|node| node.element())
-        .is_some_and(|element| element.namespace == katz_dom::ElementNamespace::Svg)
+}
+
+fn current_node_namespace(
+    document: &Document,
+    open_elements: &[NodeId],
+) -> Option<katz_dom::ElementNamespace> {
+    current_node_element(document, open_elements).map(|element| element.namespace)
+}
+
+fn current_node_is_synthetic_fragment_context(
+    document: &Document,
+    open_elements: &[NodeId],
+) -> bool {
+    current_node_element(document, open_elements).is_some_and(|element| {
+        element.attributes.iter().any(|attribute| {
+            attribute.name == "data-katz-fragment-context"
+                && attribute.value.starts_with("__katz_fragment_context_")
+        })
+    })
+}
+
+fn has_synthetic_fragment_context(
+    document: &Document,
+    open_elements: &[NodeId],
+    tag: &str,
+) -> bool {
+    open_elements.iter().any(|id| {
+        document
+            .get(*id)
+            .and_then(|node| node.element())
+            .is_some_and(|element| {
+                element.namespace == katz_dom::ElementNamespace::Html
+                    && element.tag_name == tag
+                    && element.attributes.iter().any(|attribute| {
+                        attribute.name == "data-katz-fragment-context"
+                            && attribute.value.starts_with("__katz_fragment_context_")
+                    })
+            })
+    })
 }
 
 fn is_svg_html_integration_point(document: &Document, open_elements: &[NodeId]) -> bool {
-    open_elements
-        .last()
-        .and_then(|id| document.get(*id))
-        .and_then(|node| node.element())
-        .is_some_and(|element| {
-            element.namespace == katz_dom::ElementNamespace::Svg
-                && matches!(
-                    element.tag_name.as_str(),
-                    "foreignObject" | "desc" | "title"
-                )
+    current_node_element(document, open_elements).is_some_and(|element| {
+        element.namespace == katz_dom::ElementNamespace::Svg
+            && matches!(
+                element.tag_name.as_str(),
+                "foreignObject" | "desc" | "title"
+            )
+    })
+}
+
+fn is_mathml_text_integration_point_element(element: &katz_dom::ElementData) -> bool {
+    element.namespace == katz_dom::ElementNamespace::MathMl
+        && matches!(
+            element.tag_name.as_str(),
+            "mi" | "mo" | "mn" | "ms" | "mtext"
+        )
+}
+
+fn is_mathml_annotation_xml_html_integration_point(element: &katz_dom::ElementData) -> bool {
+    element.namespace == katz_dom::ElementNamespace::MathMl
+        && element.tag_name == "annotation-xml"
+        && element.attributes.iter().any(|attribute| {
+            attribute.name == "encoding"
+                && (attribute.value.eq_ignore_ascii_case("text/html")
+                    || attribute
+                        .value
+                        .eq_ignore_ascii_case("application/xhtml+xml"))
         })
+}
+
+fn current_node_is_foreign_integration_point(
+    document: &Document,
+    open_elements: &[NodeId],
+) -> bool {
+    is_svg_html_integration_point(document, open_elements)
+        || current_node_element(document, open_elements).is_some_and(|element| {
+            is_mathml_text_integration_point_element(element)
+                || is_mathml_annotation_xml_html_integration_point(element)
+        })
+}
+
+fn current_node_uses_foreign_content_for_start_tag(
+    document: &Document,
+    open_elements: &[NodeId],
+    name: &str,
+) -> bool {
+    let Some(element) = current_node_element(document, open_elements) else {
+        return false;
+    };
+
+    match element.namespace {
+        katz_dom::ElementNamespace::Html => false,
+        katz_dom::ElementNamespace::Svg => !is_svg_html_integration_point(document, open_elements),
+        katz_dom::ElementNamespace::MathMl => {
+            if is_mathml_text_integration_point_element(element) {
+                matches!(name, "mglyph" | "malignmark")
+            } else if element.tag_name == "annotation-xml" && name == "svg" {
+                // The SVG start tag is handled using the HTML insertion rules.
+                false
+            } else {
+                !is_mathml_annotation_xml_html_integration_point(element)
+            }
+        }
+    }
 }
 
 fn adjust_svg_tag_name(name: &str) -> String {
@@ -1082,7 +1408,7 @@ fn adjust_svg_tag_name(name: &str) -> String {
     .to_owned()
 }
 
-fn is_svg_breakout_start_tag(name: &str, attributes: &[Attribute]) -> bool {
+fn is_foreign_breakout_start_tag(name: &str, attributes: &[Attribute]) -> bool {
     matches!(
         name,
         "b" | "big"
@@ -1345,6 +1671,87 @@ fn handle_table_start_tag(
         return false;
     };
 
+    let table_is_fragment_wrapper = document
+        .get(open_elements[table_position])
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.attributes.iter().any(|attribute| {
+                attribute.name == "data-katz-fragment-table"
+                    && attribute.value.starts_with("__katz_fragment_table_")
+            })
+        });
+
+    let caption_fragment_context_is_open = open_elements.iter().any(|id| {
+        document
+            .get(*id)
+            .and_then(|node| node.element())
+            .is_some_and(|element| {
+                element.namespace == katz_dom::ElementNamespace::Html
+                    && element.tag_name == "caption"
+                    && element.attributes.iter().any(|attribute| {
+                        attribute.name == "data-katz-fragment-context"
+                            && attribute.value.starts_with("__katz_fragment_context_")
+                    })
+            })
+    });
+
+    if table_is_fragment_wrapper {
+        let colgroup_context = has_synthetic_fragment_context(document, open_elements, "colgroup");
+        let tbody_context = has_synthetic_fragment_context(document, open_elements, "tbody");
+        let tr_context = has_synthetic_fragment_context(document, open_elements, "tr");
+        let td_context = has_synthetic_fragment_context(document, open_elements, "td");
+
+        // The column-group context accepts column elements; other start
+        // tags must not become children of the synthetic context.
+        if colgroup_context && name != "col" {
+            return true;
+        }
+
+        // These tags switch away from the table-body insertion mode in a
+        // full parser, but must not pop the synthetic fragment context.
+        if tbody_context
+            && matches!(
+                name,
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead"
+            )
+        {
+            return true;
+        }
+
+        // Keep the synthetic row in place so cells become its children.
+        if tr_context
+            && matches!(
+                name,
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr"
+            )
+        {
+            return true;
+        }
+
+        // Keep the synthetic cell in place. A real nested table is still
+        // handled normally because it has no fragment-wrapper marker.
+        if td_context
+            && matches!(
+                name,
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
+            )
+        {
+            return true;
+        }
+    }
+
+    // In a caption fragment, these table-structure tokens are ignored
+    // while the synthetic wrapper table remains the active table.
+    if table_is_fragment_wrapper
+        && caption_fragment_context_is_open
+        && matches!(
+            name,
+            "caption" | "col" | "colgroup" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+        )
+    {
+        return true;
+    }
+
     match name {
         "caption" => {
             close_table_cell(document, open_elements, active_formatting_elements);
@@ -1462,6 +1869,22 @@ fn handle_table_start_tag(
         }
 
         "table" => {
+            // In a table fragment context, an input table start tag must not
+            // close the synthetic context element.
+            let table_is_fragment_context = document
+                .get(open_elements[table_position])
+                .and_then(|node| node.element())
+                .is_some_and(|element| {
+                    element.attributes.iter().any(|attribute| {
+                        attribute.name == "data-katz-fragment-context"
+                            && attribute.value.starts_with("__katz_fragment_context_")
+                    })
+                });
+
+            if table_is_fragment_context {
+                return true;
+            }
+
             // A table inside an open cell is nested content. Keep the
             // outer table and let the normal insertion path add the new one.
             let cell_is_open = open_elements
@@ -1472,7 +1895,7 @@ fn handle_table_start_tag(
 
             // Outside a cell, close the previous table and reprocess
             // this start tag using the normal insertion path.
-            if !cell_is_open {
+            if !cell_is_open && !(table_is_fragment_wrapper && caption_fragment_context_is_open) {
                 open_elements.truncate(table_position);
             }
 
@@ -1489,9 +1912,74 @@ fn handle_table_end_tag(
     active_formatting_elements: &mut Vec<Option<NodeId>>,
     name: &str,
 ) -> bool {
+    // The marked caption is a fragment context, not a caption element
+    // that an input </caption> token may close.
+    if name == "caption"
+        && open_elements.iter().any(|id| {
+            document
+                .get(*id)
+                .and_then(|node| node.element())
+                .is_some_and(|element| {
+                    element.namespace == katz_dom::ElementNamespace::Html
+                        && element.tag_name == "caption"
+                        && element.attributes.iter().any(|attribute| {
+                            attribute.name == "data-katz-fragment-context"
+                                && attribute.value.starts_with("__katz_fragment_context_")
+                        })
+                })
+        })
+    {
+        return true;
+    }
+
     let Some(table_position) = last_table_position(document, open_elements) else {
         return false;
     };
+
+    if name == "table"
+        && document
+            .get(open_elements[table_position])
+            .and_then(|node| node.element())
+            .is_some_and(|element| {
+                element.attributes.iter().any(|attribute| {
+                    attribute.name == "data-katz-fragment-context"
+                        && attribute.value.starts_with("__katz_fragment_context_")
+                })
+            })
+    {
+        return true;
+    }
+
+    let table_is_fragment_wrapper = document
+        .get(open_elements[table_position])
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.attributes.iter().any(|attribute| {
+                attribute.name == "data-katz-fragment-table"
+                    && attribute.value.starts_with("__katz_fragment_table_")
+            })
+        });
+
+    if table_is_fragment_wrapper {
+        let colgroup_context = has_synthetic_fragment_context(document, open_elements, "colgroup");
+        let tbody_context = has_synthetic_fragment_context(document, open_elements, "tbody");
+        let tr_context = has_synthetic_fragment_context(document, open_elements, "tr");
+        let td_context = has_synthetic_fragment_context(document, open_elements, "td");
+        let caption_context = has_synthetic_fragment_context(document, open_elements, "caption");
+
+        if (caption_context && name == "table")
+            || (colgroup_context && matches!(name, "colgroup" | "table"))
+            || (tbody_context && matches!(name, "tbody" | "thead" | "tfoot" | "table"))
+            || (tr_context && matches!(name, "tr" | "table"))
+            || (td_context
+                && matches!(
+                    name,
+                    "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "table"
+                ))
+        {
+            return true;
+        }
+    }
 
     match name {
         "td" | "th" => {
@@ -2305,6 +2793,7 @@ fn is_void_element(name: &str) -> bool {
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"
@@ -2319,6 +2808,7 @@ enum TextMode {
     Rcdata,
     RawText,
     ScriptData,
+    PlainText,
 }
 
 fn parse_comment(chars: &[char], start: usize) -> (String, usize) {
@@ -2624,18 +3114,30 @@ fn tokenize(input: &str) -> Vec<Token> {
     let mut text_mode: Option<(String, TextMode)> = None;
 
     // (lowercase tag name, is SVG namespace, is HTML integration point)
-    let mut foreign_stack: Vec<(String, bool, bool)> = Vec::new();
+    use katz_dom::ElementNamespace;
+
+    // (lowercase tag name, namespace, HTML integration point, MathML text integration point)
+    let mut foreign_stack: Vec<(String, ElementNamespace, bool, bool)> = Vec::new();
 
     while cursor < chars.len() {
         // Handle text elements until their appropriate closing tag.
         if let Some((tag_name, mode)) = text_mode.clone() {
+            if matches!(mode, TextMode::PlainText) {
+                let raw: String = chars[cursor..].iter().collect();
+                if !raw.is_empty() {
+                    tokens.push(Token::Text(raw.replace('\0', "\u{FFFD}")));
+                }
+                cursor = chars.len();
+                continue;
+            }
+
             match find_appropriate_end_tag(&chars, cursor, &tag_name) {
                 Some(end) if end > cursor => {
                     let raw: String = chars[cursor..end].iter().collect();
 
                     let text = match mode {
                         TextMode::Rcdata => decode_entities(&raw, false),
-                        TextMode::RawText | TextMode::ScriptData => raw,
+                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => raw,
                     };
 
                     if !text.is_empty() {
@@ -2656,7 +3158,7 @@ fn tokenize(input: &str) -> Vec<Token> {
 
                     let text = match mode {
                         TextMode::Rcdata => decode_entities(&raw, false),
-                        TextMode::RawText | TextMode::ScriptData => raw,
+                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => raw,
                     };
 
                     if !text.is_empty() {
@@ -2790,7 +3292,7 @@ fn tokenize(input: &str) -> Vec<Token> {
 
             if let Some(position) = foreign_stack
                 .iter()
-                .rposition(|(open_name, _, _)| open_name == &name)
+                .rposition(|(open_name, _, _, _)| open_name == &name)
             {
                 foreign_stack.truncate(position);
             }
@@ -2810,24 +3312,57 @@ fn tokenize(input: &str) -> Vec<Token> {
 
         if let Some((token, next)) = parse_start_tag(&chars, cursor) {
             if let Token::StartTag {
-                name, self_closing, ..
+                name,
+                attributes,
+                self_closing,
+                ..
             } = &token
             {
-                let parent_is_svg_foreign = foreign_stack
+                let parent_namespace = foreign_stack
                     .last()
-                    .is_some_and(|(_, is_svg, integration)| *is_svg && !*integration);
+                    .map(|(_, namespace, _, _)| *namespace)
+                    .unwrap_or(ElementNamespace::Html);
 
-                let is_svg = name == "svg" || parent_is_svg_foreign;
+                let parent_is_html_integration_point = foreign_stack
+                    .last()
+                    .is_some_and(|(_, _, integration_point, _)| *integration_point);
 
-                let adjusted_name = if is_svg {
+                let parent_is_mathml_text_integration_point =
+                    foreign_stack
+                        .last()
+                        .is_some_and(|(_, namespace, _, text_point)| {
+                            *namespace == ElementNamespace::MathMl && *text_point
+                        });
+
+                let parent_is_annotation_xml =
+                    foreign_stack.last().is_some_and(|(tag, namespace, _, _)| {
+                        *namespace == ElementNamespace::MathMl && tag == "annotation-xml"
+                    });
+
+                let process_as_html = parent_namespace == ElementNamespace::Html
+                    || parent_is_html_integration_point
+                    || (parent_is_mathml_text_integration_point
+                        && !matches!(name.as_str(), "mglyph" | "malignmark"))
+                    || (parent_is_annotation_xml && name == "svg");
+
+                let namespace = if process_as_html {
+                    match name.as_str() {
+                        "svg" => ElementNamespace::Svg,
+                        "math" => ElementNamespace::MathMl,
+                        _ => ElementNamespace::Html,
+                    }
+                } else {
+                    parent_namespace
+                };
+
+                let adjusted_name = if namespace == ElementNamespace::Svg {
                     adjust_svg_tag_name(name).to_ascii_lowercase()
                 } else {
                     name.clone()
                 };
 
-                // SVG title is an integration point, not an HTML RCDATA
-                // element. Its children are processed using HTML rules.
-                text_mode = if is_svg {
+                // Text modes only apply to HTML-namespace elements.
+                text_mode = if namespace != ElementNamespace::Html {
                     None
                 } else {
                     match name.as_str() {
@@ -2838,16 +3373,40 @@ fn tokenize(input: &str) -> Vec<Token> {
                         }
 
                         "script" => Some((name.clone(), TextMode::ScriptData)),
+                        "plaintext" => Some((name.clone(), TextMode::PlainText)),
 
                         _ => None,
                     }
                 };
 
-                let integration_point =
-                    is_svg && matches!(adjusted_name.as_str(), "foreignobject" | "desc" | "title");
+                let integration_point = match namespace {
+                    ElementNamespace::Svg => {
+                        matches!(adjusted_name.as_str(), "foreignobject" | "desc" | "title")
+                    }
+                    ElementNamespace::MathMl => {
+                        name == "annotation-xml"
+                            && attributes.iter().any(|attribute| {
+                                attribute.name == "encoding"
+                                    && (attribute.value.eq_ignore_ascii_case("text/html")
+                                        || attribute
+                                            .value
+                                            .eq_ignore_ascii_case("application/xhtml+xml"))
+                            })
+                    }
+                    ElementNamespace::Html => false,
+                };
 
-                if !*self_closing && (is_svg || !is_void_element(name)) {
-                    foreign_stack.push((adjusted_name, is_svg, integration_point));
+                let mathml_text_integration_point = namespace == ElementNamespace::MathMl
+                    && matches!(name.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext");
+
+                if !*self_closing && (namespace != ElementNamespace::Html || !is_void_element(name))
+                {
+                    foreign_stack.push((
+                        adjusted_name,
+                        namespace,
+                        integration_point,
+                        mathml_text_integration_point,
+                    ));
                 }
             }
 

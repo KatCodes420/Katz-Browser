@@ -30,6 +30,7 @@ impl Attribute {
 pub enum ElementNamespace {
     Html,
     Svg,
+    MathMl,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
