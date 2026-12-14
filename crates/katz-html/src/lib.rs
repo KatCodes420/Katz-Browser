@@ -21,27 +21,53 @@ enum Token {
 pub fn parse(input: &str) -> Document {
     let tokens = tokenize(input);
     let mut document = Document::new();
+    let root = document.root();
 
-    let mut open_elements = vec![document.root()];
+    let mut structure: Option<(NodeId, NodeId, NodeId)> = None;
+    let mut open_elements = vec![root];
+    let mut in_body = false;
 
     for token in tokens {
         match token {
             Token::Doctype(name) => {
-                let id = document.create_document_type(name);
-                let root = document.root();
-                append(&mut document, root, id);
+                if structure.is_none() {
+                    let id = document.create_document_type(name);
+                    append(&mut document, root, id);
+                }
             }
 
             Token::Comment(text) => {
+                let parent = match structure {
+                    None => root,
+                    Some(_) => *open_elements.last().unwrap_or(&root),
+                };
+
                 let id = document.create_comment(text);
-                let parent = *open_elements.last().unwrap();
                 append(&mut document, parent, id);
             }
 
             Token::Text(text) => {
+                if structure.is_none() && text.trim().is_empty() {
+                    continue;
+                }
+
+                let (html, head, body) = ensure_document_structure(
+                    &mut document,
+                    root,
+                    &mut structure,
+                    &mut open_elements,
+                );
+
+                // Non-whitespace text directly inside the head starts
+                // the body. Text inside title/style/script stays there.
+                if !in_body && open_elements.last() == Some(&head) && !text.trim().is_empty() {
+                    open_elements = vec![root, html, body];
+                    in_body = true;
+                }
+
                 if !text.is_empty() {
+                    let parent = *open_elements.last().unwrap_or(&body);
                     let id = document.create_text(text);
-                    let parent = *open_elements.last().unwrap();
                     append(&mut document, parent, id);
                 }
             }
@@ -51,17 +77,85 @@ pub fn parse(input: &str) -> Document {
                 attributes,
                 self_closing,
             } => {
-                let id = document.create_element(&name, attributes);
-                let parent = *open_elements.last().unwrap();
+                // HTML ignores the self-closing flag on ordinary HTML
+                // elements. Preserve it for future foreign-content support.
+                let _self_closing_flag = self_closing;
 
-                append(&mut document, parent, id);
+                let (html, head, body) = ensure_document_structure(
+                    &mut document,
+                    root,
+                    &mut structure,
+                    &mut open_elements,
+                );
 
-                if !self_closing && !is_void_element(&name) {
-                    open_elements.push(id);
+                match name.as_str() {
+                    "html" => continue,
+
+                    "head" if !in_body => {
+                        open_elements = vec![root, html, head];
+                        continue;
+                    }
+
+                    "head" => continue,
+
+                    "body" => {
+                        in_body = true;
+                        open_elements = vec![root, html, body];
+                        continue;
+                    }
+
+                    _ => {}
+                }
+
+                if !in_body && open_elements.last() == Some(&head) && is_head_element(&name) {
+                    let id = document.create_element(&name, attributes);
+                    append(&mut document, head, id);
+
+                    if !is_void_element(&name) {
+                        open_elements.push(id);
+                    }
+                } else {
+                    if !in_body {
+                        open_elements = vec![root, html, body];
+                        in_body = true;
+                    }
+
+                    let parent = *open_elements.last().unwrap_or(&body);
+                    let id = document.create_element(&name, attributes);
+                    append(&mut document, parent, id);
+
+                    // In HTML syntax, the self-closing flag does not
+                    // close ordinary non-void HTML elements.
+                    if !is_void_element(&name) {
+                        open_elements.push(id);
+                    }
                 }
             }
 
             Token::EndTag(name) => {
+                let (html, _head, body) = ensure_document_structure(
+                    &mut document,
+                    root,
+                    &mut structure,
+                    &mut open_elements,
+                );
+
+                match name.as_str() {
+                    "head" => {
+                        in_body = true;
+                        open_elements = vec![root, html, body];
+                        continue;
+                    }
+
+                    "body" | "html" => {
+                        in_body = true;
+                        open_elements = vec![root, html, body];
+                        continue;
+                    }
+
+                    _ => {}
+                }
+
                 let matching = open_elements.iter().rposition(|id| {
                     document
                         .get(*id)
@@ -70,7 +164,7 @@ pub fn parse(input: &str) -> Document {
                 });
 
                 if let Some(position) = matching {
-                    if position > 0 {
+                    if position >= 3 {
                         open_elements.truncate(position);
                     }
                 }
@@ -78,7 +172,54 @@ pub fn parse(input: &str) -> Document {
         }
     }
 
+    // Even an empty document receives its required document elements.
+    ensure_document_structure(&mut document, root, &mut structure, &mut open_elements);
+
     document
+}
+
+fn ensure_document_structure(
+    document: &mut Document,
+    root: NodeId,
+    structure: &mut Option<(NodeId, NodeId, NodeId)>,
+    open_elements: &mut Vec<NodeId>,
+) -> (NodeId, NodeId, NodeId) {
+    if let Some(existing) = *structure {
+        return existing;
+    }
+
+    let html = document.create_element("html", Vec::new());
+    append(document, root, html);
+
+    let head = document.create_element("head", Vec::new());
+    let body = document.create_element("body", Vec::new());
+
+    append(document, html, head);
+    append(document, html, body);
+
+    let result = (html, head, body);
+
+    *structure = Some(result);
+    *open_elements = vec![root, html, head];
+
+    result
+}
+
+fn is_head_element(name: &str) -> bool {
+    matches!(
+        name,
+        "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "title"
+            | "noscript"
+            | "noframes"
+            | "style"
+            | "script"
+            | "template"
+    )
 }
 
 fn append(document: &mut Document, parent: NodeId, child: NodeId) {
@@ -444,20 +585,26 @@ mod tests {
     use katz_dom::NodeKind;
 
     fn first_element(document: &Document, parent: NodeId, tag_name: &str) -> NodeId {
-        document
-            .get(parent)
-            .unwrap()
-            .children()
-            .iter()
-            .copied()
-            .find(|id| {
-                document
-                    .get(*id)
-                    .unwrap()
+        fn search(document: &Document, parent: NodeId, tag_name: &str) -> Option<NodeId> {
+            for child in document.get(parent)?.children() {
+                let node = document.get(*child)?;
+
+                if node
                     .element()
                     .is_some_and(|element| element.tag_name == tag_name)
-            })
-            .unwrap()
+                {
+                    return Some(*child);
+                }
+
+                if let Some(found) = search(document, *child, tag_name) {
+                    return Some(found);
+                }
+            }
+
+            None
+        }
+
+        search(document, parent, tag_name).expect("Expected element was not found")
     }
 
     #[test]
