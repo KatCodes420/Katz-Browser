@@ -39,6 +39,7 @@ pub enum NodeKind {
     Element(ElementData),
     Text(String),
     Comment(String),
+    ProcessingInstruction { target: String, data: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub enum DomError {
     CannotContainChildren(NodeId),
     DocumentCannotBeChild,
     Cycle,
+    NotAChild(NodeId),
 }
 
 impl fmt::Display for DomError {
@@ -133,8 +135,117 @@ impl Document {
         self.create_node(NodeKind::Comment(text.into()))
     }
 
+    pub fn create_processing_instruction(
+        &mut self,
+        target: impl Into<String>,
+        data: impl Into<String>,
+    ) -> NodeId {
+        self.create_node(NodeKind::ProcessingInstruction {
+            target: target.into(),
+            data: data.into(),
+        })
+    }
+
     pub fn create_document_type(&mut self, name: impl Into<String>) -> NodeId {
         self.create_node(NodeKind::DocumentType { name: name.into() })
+    }
+
+    /// Append text to a parent, merging with its last child when that
+    /// child is already a text node.
+    pub fn append_text_child(
+        &mut self,
+        parent: NodeId,
+        text: impl AsRef<str>,
+    ) -> Result<NodeId, DomError> {
+        let text = text.as_ref();
+
+        let last_child = {
+            let parent_node = self
+                .nodes
+                .get(parent.0)
+                .ok_or(DomError::InvalidNode(parent))?;
+
+            if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+                return Err(DomError::CannotContainChildren(parent));
+            }
+
+            parent_node.children.last().copied()
+        };
+
+        if let Some(last_child) = last_child {
+            if let Some(node) = self.nodes.get_mut(last_child.0) {
+                if let NodeKind::Text(existing) = &mut node.kind {
+                    existing.push_str(text);
+                    return Ok(last_child);
+                }
+            }
+        }
+
+        let id = self.create_text(text);
+        self.append_child(parent, id)?;
+        Ok(id)
+    }
+
+    /// Insert text immediately before a child, merging with the preceding
+    /// text node when one exists. If `before` is None, insert at the end.
+    pub fn insert_text_before(
+        &mut self,
+        parent: NodeId,
+        before: Option<NodeId>,
+        text: impl AsRef<str>,
+    ) -> Result<NodeId, DomError> {
+        let text = text.as_ref();
+
+        let (position, previous) = {
+            let parent_node = self
+                .nodes
+                .get(parent.0)
+                .ok_or(DomError::InvalidNode(parent))?;
+
+            if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+                return Err(DomError::CannotContainChildren(parent));
+            }
+
+            let position = match before {
+                Some(reference) => {
+                    let reference_node = self
+                        .nodes
+                        .get(reference.0)
+                        .ok_or(DomError::InvalidNode(reference))?;
+
+                    if reference_node.parent != Some(parent) {
+                        return Err(DomError::NotAChild(reference));
+                    }
+
+                    parent_node
+                        .children
+                        .iter()
+                        .position(|id| *id == reference)
+                        .ok_or(DomError::NotAChild(reference))?
+                }
+                None => parent_node.children.len(),
+            };
+
+            let previous = position
+                .checked_sub(1)
+                .and_then(|index| parent_node.children.get(index))
+                .copied();
+
+            (position, previous)
+        };
+
+        if let Some(previous) = previous {
+            if let NodeKind::Text(existing) = &mut self.nodes[previous.0].kind {
+                existing.push_str(text);
+                return Ok(previous);
+            }
+        }
+
+        let id = self.create_text(text);
+        self.nodes[parent.0].children.insert(position, id);
+        self.nodes[id.0].parent = Some(parent);
+
+        Ok(id)
     }
 
     fn create_node(&mut self, kind: NodeKind) -> NodeId {
@@ -147,6 +258,144 @@ impl Document {
         });
 
         id
+    }
+
+    /// Remove a child from its parent and clear its parent reference.
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomError> {
+        let parent_node = self
+            .nodes
+            .get(parent.0)
+            .ok_or(DomError::InvalidNode(parent))?;
+
+        if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+            return Err(DomError::CannotContainChildren(parent));
+        }
+
+        let child_node = self
+            .nodes
+            .get(child.0)
+            .ok_or(DomError::InvalidNode(child))?;
+
+        if child_node.parent != Some(parent) {
+            return Err(DomError::NotAChild(child));
+        }
+
+        let position = parent_node
+            .children
+            .iter()
+            .position(|id| *id == child)
+            .ok_or(DomError::NotAChild(child))?;
+
+        self.nodes[parent.0].children.remove(position);
+        self.nodes[child.0].parent = None;
+
+        Ok(())
+    }
+
+    /// Move an existing node into `parent`, placing it immediately before
+    /// `before`. When `before` is None, move it to the end of the children.
+    ///
+    /// The operation validates the destination and cycle constraints before
+    /// detaching the node from its current parent.
+    pub fn move_child_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), DomError> {
+        let parent_node = self
+            .nodes
+            .get(parent.0)
+            .ok_or(DomError::InvalidNode(parent))?;
+
+        if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+            return Err(DomError::CannotContainChildren(parent));
+        }
+
+        let destination_children = parent_node.children.clone();
+
+        let child_node = self
+            .nodes
+            .get(child.0)
+            .ok_or(DomError::InvalidNode(child))?;
+
+        if matches!(child_node.kind, NodeKind::Document) {
+            return Err(DomError::DocumentCannotBeChild);
+        }
+
+        let old_parent = child_node.parent;
+
+        if let Some(reference) = before {
+            let reference_node = self
+                .nodes
+                .get(reference.0)
+                .ok_or(DomError::InvalidNode(reference))?;
+
+            if reference_node.parent != Some(parent) || !destination_children.contains(&reference) {
+                return Err(DomError::NotAChild(reference));
+            }
+
+            // Inserting a node immediately before itself changes nothing.
+            if reference == child && old_parent == Some(parent) {
+                return Ok(());
+            }
+        }
+
+        // A node cannot be moved into itself or one of its descendants.
+        let mut ancestor = Some(parent);
+
+        while let Some(current) = ancestor {
+            if current == child {
+                return Err(DomError::Cycle);
+            }
+
+            ancestor = self.nodes[current.0].parent;
+        }
+
+        // Verify that the current parent really contains the child.
+        let old_position = if let Some(old_parent) = old_parent {
+            Some(
+                self.nodes
+                    .get(old_parent.0)
+                    .ok_or(DomError::InvalidNode(old_parent))?
+                    .children
+                    .iter()
+                    .position(|id| *id == child)
+                    .ok_or(DomError::NotAChild(child))?,
+            )
+        } else {
+            None
+        };
+
+        // Calculate the insertion position before detaching the child.
+        let mut insertion_position = match before {
+            Some(reference) => destination_children
+                .iter()
+                .position(|id| *id == reference)
+                .ok_or(DomError::NotAChild(reference))?,
+            None => destination_children.len(),
+        };
+
+        // Removing an earlier sibling shifts the destination index left.
+        if old_parent == Some(parent)
+            && old_position.is_some_and(|position| position < insertion_position)
+        {
+            insertion_position -= 1;
+        }
+
+        // Detach from the current parent, if any.
+        if let (Some(old_parent), Some(old_position)) = (old_parent, old_position) {
+            self.nodes[old_parent.0].children.remove(old_position);
+        }
+
+        // Insert into the destination and update ownership.
+        self.nodes[parent.0]
+            .children
+            .insert(insertion_position, child);
+
+        self.nodes[child.0].parent = Some(parent);
+
+        Ok(())
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomError> {

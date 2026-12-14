@@ -17,6 +17,10 @@ enum Token {
     },
     EndTag(String),
     Comment(String),
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
     Text(String),
 }
 
@@ -27,7 +31,12 @@ pub fn parse(input: &str) -> Document {
 
     let mut structure: Option<(NodeId, NodeId, NodeId)> = None;
     let mut open_elements = vec![root];
+    let mut active_formatting_elements: Vec<Option<NodeId>> = Vec::new();
     let mut in_body = false;
+    let mut after_body = false;
+    let mut after_after_body = false;
+    let mut after_head = false;
+    let mut before_head = true;
 
     for token in tokens {
         match token {
@@ -39,12 +48,68 @@ pub fn parse(input: &str) -> Document {
             }
 
             Token::Comment(text) => {
+                // In the "before head" insertion mode, comments belong
+                // directly under html, before the implied head element.
+                if let Some((html, head, body)) = structure {
+                    if before_head && !in_body {
+                        let id = document.create_comment(text);
+                        append(&mut document, html, id);
+                        document
+                            .move_child_before(html, id, Some(head))
+                            .expect("Could not place comment before head");
+                        continue;
+                    }
+
+                    if after_head {
+                        let id = document.create_comment(text);
+                        append(&mut document, html, id);
+                        document
+                            .move_child_before(html, id, Some(body))
+                            .expect("Could not place comment after head");
+                        continue;
+                    }
+                }
+
                 let parent = match structure {
                     None => root,
+                    Some(_) if after_after_body => root,
+                    Some((html, _, _)) if after_body => html,
                     Some(_) => *open_elements.last().unwrap_or(&root),
                 };
 
                 let id = document.create_comment(text);
+                append(&mut document, parent, id);
+            }
+
+            Token::ProcessingInstruction { target, data } => {
+                if let Some((html, head, body)) = structure {
+                    if before_head && !in_body {
+                        let id = document.create_processing_instruction(target, data);
+                        append(&mut document, html, id);
+                        document
+                            .move_child_before(html, id, Some(head))
+                            .expect("Could not place processing instruction before head");
+                        continue;
+                    }
+
+                    if after_head {
+                        let id = document.create_processing_instruction(target, data);
+                        append(&mut document, html, id);
+                        document
+                            .move_child_before(html, id, Some(body))
+                            .expect("Could not place processing instruction after head");
+                        continue;
+                    }
+                }
+
+                let parent = match structure {
+                    None => root,
+                    Some(_) if after_after_body => root,
+                    Some((html, _, _)) if after_body => html,
+                    Some(_) => *open_elements.last().unwrap_or(&root),
+                };
+
+                let id = document.create_processing_instruction(target, data);
                 append(&mut document, parent, id);
             }
 
@@ -60,17 +125,64 @@ pub fn parse(input: &str) -> Document {
                     &mut open_elements,
                 );
 
-                // Non-whitespace text directly inside the head starts
-                // the body. Text inside title/style/script stays there.
-                if !in_body && open_elements.last() == Some(&head) && !text.trim().is_empty() {
+                if (after_body || after_after_body)
+                    && !text
+                        .chars()
+                        .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                {
+                    after_body = false;
+                    after_after_body = false;
                     open_elements = vec![root, html, body];
-                    in_body = true;
                 }
 
-                if !text.is_empty() {
-                    let parent = *open_elements.last().unwrap_or(&body);
-                    let id = document.create_text(text);
-                    append(&mut document, parent, id);
+                // Non-whitespace text directly inside the head starts
+                // the body. Text inside title/style/script stays there.
+                // In the head insertion mode, leading HTML whitespace
+                // belongs in the head even when followed by body content.
+                if !in_body && open_elements.last() == Some(&head) {
+                    let leading_whitespace_len = text
+                        .char_indices()
+                        .find_map(|(index, character)| {
+                            (!matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                                .then_some(index)
+                        })
+                        .unwrap_or(text.len());
+
+                    if leading_whitespace_len > 0 {
+                        document
+                            .append_text_child(head, &text[..leading_whitespace_len])
+                            .expect("Invalid head text insertion");
+                    }
+
+                    // A whitespace-only token stays entirely in the head.
+                    if leading_whitespace_len == text.len() {
+                        continue;
+                    }
+
+                    // Reprocess the remaining non-whitespace content in body.
+                    open_elements = vec![root, html, body];
+                    in_body = true;
+
+                    document
+                        .append_text_child(body, &text[leading_whitespace_len..])
+                        .expect("Invalid body text insertion");
+                } else if !text.is_empty() {
+                    let whitespace_in_table =
+                        current_node_is_table_target(&document, &open_elements)
+                            && is_html_whitespace(&text);
+
+                    if in_body
+                        && !is_text_mode_element(&document, &open_elements)
+                        && !whitespace_in_table
+                    {
+                        reconstruct_active_formatting_elements(
+                            &mut document,
+                            &mut open_elements,
+                            &mut active_formatting_elements,
+                        );
+                    }
+
+                    insert_text_at_appropriate_place(&mut document, &open_elements, &text);
                 }
             }
 
@@ -79,6 +191,16 @@ pub fn parse(input: &str) -> Document {
                 attributes,
                 self_closing,
             } => {
+                let name = if name == "image" {
+                    "img".to_string()
+                } else {
+                    name
+                };
+
+                if name == "head" || is_head_element(&name) {
+                    before_head = false;
+                }
+
                 // HTML ignores the self-closing flag on ordinary HTML
                 // elements. Preserve it for future foreign-content support.
                 let _self_closing_flag = self_closing;
@@ -89,6 +211,42 @@ pub fn parse(input: &str) -> Document {
                     &mut structure,
                     &mut open_elements,
                 );
+
+                if (after_body || after_after_body) && name != "html" {
+                    after_body = false;
+                    after_after_body = false;
+                    open_elements = vec![root, html, body];
+                }
+
+                if name == "frameset"
+                    && (!in_body || after_head)
+                    && document
+                        .get(body)
+                        .is_some_and(|node| node.children().is_empty())
+                {
+                    document
+                        .remove_child(html, body)
+                        .expect("Could not remove the empty body for frameset");
+
+                    let frameset = document.create_element("frameset", attributes);
+                    append(&mut document, html, frameset);
+
+                    open_elements = vec![root, html, frameset];
+                    in_body = true;
+                    before_head = false;
+                    after_head = false;
+                    continue;
+                }
+
+                if after_head && is_head_element(&name) && is_void_element(&name) {
+                    let id = document.create_element(&name, attributes);
+                    append(&mut document, head, id);
+                    continue;
+                }
+
+                if after_head {
+                    after_head = false;
+                }
 
                 match name.as_str() {
                     "html" => continue,
@@ -101,6 +259,7 @@ pub fn parse(input: &str) -> Document {
                     "head" => continue,
 
                     "body" => {
+                        before_head = false;
                         in_body = true;
                         open_elements = vec![root, html, body];
                         continue;
@@ -120,56 +279,374 @@ pub fn parse(input: &str) -> Document {
                     if !in_body {
                         open_elements = vec![root, html, body];
                         in_body = true;
+                        before_head = false;
                     }
 
-                    let parent = *open_elements.last().unwrap_or(&body);
-                    let id = document.create_element(&name, attributes);
-                    append(&mut document, parent, id);
+                    // Column-group elements are ignored in the "in body"
+                    // insertion mode unless a table is open.
+                    if matches!(name.as_str(), "col" | "colgroup")
+                        && last_table_position(&document, &open_elements).is_none()
+                    {
+                        continue;
+                    }
 
-                    // In HTML syntax, the self-closing flag does not
-                    // close ordinary non-void HTML elements.
+                    if handle_table_start_tag(
+                        &mut document,
+                        &mut open_elements,
+                        &mut active_formatting_elements,
+                        &name,
+                        &attributes,
+                    ) {
+                        continue;
+                    }
+
+                    if name == "li" {
+                        close_previous_list_item(&document, &mut open_elements);
+                    }
+
+                    if start_tag_closes_paragraph(&name) {
+                        close_paragraph_if_in_button_scope(&document, &mut open_elements);
+                    }
+
+                    if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                        close_current_heading(&document, &mut open_elements);
+                    }
+
+                    if name == "select" && has_element_in_scope(&document, &open_elements, "select")
+                    {
+                        if let Some(position) = open_elements
+                            .iter()
+                            .rposition(|id| element_tag(&document, *id) == Some("select"))
+                        {
+                            // Pop through the existing select. The nested
+                            // select start tag itself is ignored.
+                            open_elements.truncate(position);
+                        }
+
+                        continue;
+                    }
+
+                    if name == "option" {
+                        if has_element_in_scope(&document, &open_elements, "select") {
+                            generate_implied_end_tags(
+                                &document,
+                                &mut open_elements,
+                                Some("optgroup"),
+                            );
+                        } else if current_element_is(&document, &open_elements, "option") {
+                            open_elements.pop();
+                        }
+                    } else if name == "optgroup" {
+                        if has_element_in_scope(&document, &open_elements, "select") {
+                            generate_implied_end_tags(&document, &mut open_elements, None);
+                        } else if current_element_is(&document, &open_elements, "option") {
+                            open_elements.pop();
+                        }
+                    }
+
+                    if name == "a"
+                        && find_active_formatting_position(
+                            &document,
+                            &active_formatting_elements,
+                            "a",
+                        )
+                        .is_some()
+                    {
+                        let _ = run_adoption_agency_algorithm(
+                            &mut document,
+                            &mut open_elements,
+                            &mut active_formatting_elements,
+                            "a",
+                        );
+
+                        // The adoption agency algorithm may replace the
+                        // original anchor with a clone. Remove that entry
+                        // and its stack entry before inserting the new one.
+                        if let Some(position) = find_active_formatting_position(
+                            &document,
+                            &active_formatting_elements,
+                            "a",
+                        ) {
+                            if let Some(old_anchor) = active_formatting_elements.remove(position) {
+                                if let Some(stack_position) =
+                                    open_elements.iter().position(|id| *id == old_anchor)
+                                {
+                                    open_elements.remove(stack_position);
+                                }
+                            }
+                        }
+                    }
+
+                    if should_reconstruct_before_start_tag(&name) {
+                        reconstruct_active_formatting_elements(
+                            &mut document,
+                            &mut open_elements,
+                            &mut active_formatting_elements,
+                        );
+                    }
+
+                    let id = document.create_element(&name, attributes);
+                    insert_node_at_appropriate_place(&mut document, &open_elements, id);
+
+                    // Formatting elements are tracked separately from the
+                    // open-elements stack so they can be reconstructed later.
                     if !is_void_element(&name) {
                         open_elements.push(id);
+
+                        if is_formatting_element(&name) {
+                            push_active_formatting_element(
+                                &document,
+                                &mut active_formatting_elements,
+                                id,
+                            );
+                        }
+
+                        if matches!(name.as_str(), "applet" | "marquee" | "object") {
+                            active_formatting_elements.push(None);
+                        }
                     }
                 }
             }
 
             Token::EndTag(name) => {
-                let (html, _head, body) = ensure_document_structure(
+                let (html, head, body) = ensure_document_structure(
                     &mut document,
                     root,
                     &mut structure,
                     &mut open_elements,
                 );
 
+                if after_after_body {
+                    if name == "html" {
+                        continue;
+                    }
+
+                    after_after_body = false;
+                    open_elements = vec![root, html, body];
+                } else if after_body {
+                    if name == "html" {
+                        after_body = false;
+                        after_after_body = true;
+                        open_elements = vec![root, html];
+                        continue;
+                    }
+
+                    after_body = false;
+                    open_elements = vec![root, html, body];
+                }
+
+                // A body end tag is ignored while a table is open.
+                if name == "body" && last_table_position(&document, &open_elements).is_some() {
+                    continue;
+                }
+
+                // The HTML parser treats </br> as a <br> start tag.
+                if name == "br" {
+                    if after_body || after_after_body || !in_body {
+                        after_body = false;
+                        after_after_body = false;
+                        in_body = true;
+                        before_head = false;
+                        open_elements = vec![root, html, body];
+                    }
+
+                    reconstruct_active_formatting_elements(
+                        &mut document,
+                        &mut open_elements,
+                        &mut active_formatting_elements,
+                    );
+
+                    let br = document.create_element("br", Vec::new());
+                    insert_node_at_appropriate_place(&mut document, &open_elements, br);
+                    continue;
+                }
+
+                if handle_table_end_tag(
+                    &document,
+                    &mut open_elements,
+                    &mut active_formatting_elements,
+                    &name,
+                ) {
+                    continue;
+                }
+
+                if is_formatting_element(&name)
+                    && run_adoption_agency_algorithm(
+                        &mut document,
+                        &mut open_elements,
+                        &mut active_formatting_elements,
+                        &name,
+                    )
+                {
+                    continue;
+                }
+
                 match name.as_str() {
                     "head" => {
+                        before_head = false;
                         in_body = true;
+                        after_head = true;
                         open_elements = vec![root, html, body];
                         continue;
                     }
 
-                    "body" | "html" => {
+                    "body" => {
                         in_body = true;
-                        open_elements = vec![root, html, body];
+                        after_body = true;
+                        after_after_body = false;
+                        open_elements = vec![root, html];
+                        continue;
+                    }
+
+                    "html" => {
+                        in_body = true;
+                        after_body = false;
+                        after_after_body = true;
+                        open_elements = vec![root, html];
                         continue;
                     }
 
                     _ => {}
                 }
 
-                let matching = open_elements.iter().rposition(|id| {
-                    document
-                        .get(*id)
-                        .and_then(|node| node.element())
-                        .is_some_and(|element| element.tag_name == name)
-                });
-
-                if let Some(position) = matching {
-                    if position >= 3 {
-                        open_elements.truncate(position);
+                if name == "option" {
+                    if current_element_is(&document, &open_elements, "option") {
+                        open_elements.pop();
                     }
+                    continue;
                 }
+
+                if name == "optgroup" {
+                    if current_element_is(&document, &open_elements, "option")
+                        && open_elements.len() >= 2
+                    {
+                        let previous = open_elements[open_elements.len() - 2];
+                        let previous_is_optgroup = document
+                            .get(previous)
+                            .and_then(|node| node.element())
+                            .is_some_and(|element| element.tag_name == "optgroup");
+
+                        if previous_is_optgroup {
+                            open_elements.pop();
+                        }
+                    }
+
+                    if current_element_is(&document, &open_elements, "optgroup") {
+                        open_elements.pop();
+                    }
+                    continue;
+                }
+
+                if name == "li" {
+                    if find_in_list_item_scope(&document, &open_elements).is_some() {
+                        generate_implied_end_tags(&document, &mut open_elements, Some("li"));
+
+                        if let Some(position) = open_elements
+                            .iter()
+                            .rposition(|id| element_tag(&document, *id) == Some("li"))
+                        {
+                            open_elements.truncate(position);
+                        }
+                    }
+
+                    continue;
+                }
+
+                if matches!(name.as_str(), "ul" | "ol") {
+                    if has_element_in_scope(&document, &open_elements, &name) {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
+
+                        if let Some(position) = open_elements
+                            .iter()
+                            .rposition(|id| element_tag(&document, *id) == Some(name.as_str()))
+                        {
+                            open_elements.truncate(position);
+                        }
+                    }
+
+                    continue;
+                }
+
+                if name == "p" {
+                    if !in_body && open_elements.last() == Some(&head) {
+                        continue;
+                    }
+
+                    if !in_body {
+                        open_elements = vec![root, html, body];
+                        in_body = true;
+                    }
+
+                    if find_in_button_scope(&document, &open_elements, "p").is_none() {
+                        let parent = *open_elements.last().unwrap_or(&body);
+                        let paragraph = document.create_element("p", Vec::new());
+                        append(&mut document, parent, paragraph);
+                        open_elements.push(paragraph);
+                    }
+
+                    close_paragraph_if_in_button_scope(&document, &mut open_elements);
+                    continue;
+                }
+
+                if matches!(
+                    name.as_str(),
+                    "address"
+                        | "article"
+                        | "aside"
+                        | "blockquote"
+                        | "button"
+                        | "center"
+                        | "details"
+                        | "dir"
+                        | "div"
+                        | "dl"
+                        | "fieldset"
+                        | "figcaption"
+                        | "figure"
+                        | "footer"
+                        | "header"
+                        | "hgroup"
+                        | "listing"
+                        | "main"
+                        | "menu"
+                        | "nav"
+                        | "pre"
+                        | "search"
+                        | "section"
+                        | "summary"
+                ) {
+                    if has_element_in_scope(&document, &open_elements, &name) {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
+
+                        if let Some(position) = open_elements
+                            .iter()
+                            .rposition(|id| element_tag(&document, *id) == Some(name.as_str()))
+                        {
+                            open_elements.truncate(position);
+                        }
+                    }
+
+                    continue;
+                }
+
+                if matches!(name.as_str(), "applet" | "marquee" | "object") {
+                    if has_element_in_scope(&document, &open_elements, &name) {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
+
+                        if let Some(position) = open_elements
+                            .iter()
+                            .rposition(|id| element_tag(&document, *id) == Some(name.as_str()))
+                        {
+                            open_elements.truncate(position);
+                        }
+
+                        clear_active_formatting_to_last_marker(&mut active_formatting_elements);
+                    }
+
+                    continue;
+                }
+
+                handle_generic_end_tag(&document, &mut open_elements, &name);
             }
         }
     }
@@ -178,6 +655,1119 @@ pub fn parse(input: &str) -> Document {
     ensure_document_structure(&mut document, root, &mut structure, &mut open_elements);
 
     document
+}
+
+fn is_html_whitespace(text: &str) -> bool {
+    text.chars()
+        .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+}
+
+fn current_node_is_table_target(document: &Document, open_elements: &[NodeId]) -> bool {
+    open_elements
+        .last()
+        .and_then(|id| element_tag(document, *id))
+        .is_some_and(|tag| matches!(tag, "table" | "tbody" | "tfoot" | "thead" | "tr"))
+}
+
+fn foster_parent_location(
+    document: &Document,
+    open_elements: &[NodeId],
+) -> Option<(NodeId, Option<NodeId>)> {
+    let table_position = last_table_position(document, open_elements)?;
+    let table = open_elements[table_position];
+
+    if let Some(parent) = document.get(table).and_then(|node| node.parent()) {
+        return Some((parent, Some(table)));
+    }
+
+    // Fallback for a table without a DOM parent.
+    if table_position > 0 {
+        return Some((open_elements[table_position - 1], None));
+    }
+
+    None
+}
+
+fn insert_node_at_appropriate_place(
+    document: &mut Document,
+    open_elements: &[NodeId],
+    child: NodeId,
+) {
+    if current_node_is_table_target(document, open_elements) {
+        if let Some((parent, before)) = foster_parent_location(document, open_elements) {
+            if let Some(reference) = before {
+                document
+                    .move_child_before(parent, child, Some(reference))
+                    .expect("Could not insert foster-parented node before table");
+            } else {
+                append(document, parent, child);
+            }
+
+            return;
+        }
+    }
+
+    let parent = *open_elements
+        .last()
+        .expect("The open-elements stack must not be empty");
+
+    append(document, parent, child);
+}
+
+fn insert_text_at_appropriate_place(document: &mut Document, open_elements: &[NodeId], text: &str) {
+    if !is_html_whitespace(text) && current_node_is_table_target(document, open_elements) {
+        if let Some((parent, before)) = foster_parent_location(document, open_elements) {
+            document
+                .insert_text_before(parent, before, text)
+                .expect("Could not insert foster-parented table text");
+
+            return;
+        }
+    }
+
+    let parent = *open_elements
+        .last()
+        .expect("The open-elements stack must not be empty");
+
+    document
+        .append_text_child(parent, text)
+        .expect("HTML tree builder generated an invalid text insertion");
+}
+
+fn element_tag(document: &Document, id: NodeId) -> Option<&str> {
+    document
+        .get(id)
+        .and_then(|node| node.element())
+        .map(|element| element.tag_name.as_str())
+}
+
+fn last_table_position(document: &Document, open_elements: &[NodeId]) -> Option<usize> {
+    open_elements
+        .iter()
+        .rposition(|id| element_tag(document, *id) == Some("table"))
+}
+
+fn clear_active_formatting_to_last_marker(active_formatting_elements: &mut Vec<Option<NodeId>>) {
+    if let Some(position) = active_formatting_elements.iter().rposition(Option::is_none) {
+        active_formatting_elements.truncate(position);
+    }
+}
+
+fn close_table_cell(
+    document: &Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+) -> bool {
+    let Some(table_position) = last_table_position(document, open_elements) else {
+        return false;
+    };
+
+    let Some(cell_position) = open_elements
+        .iter()
+        .enumerate()
+        .skip(table_position + 1)
+        .filter(|(_, id)| matches!(element_tag(document, **id), Some("td" | "th")))
+        .map(|(position, _)| position)
+        .next_back()
+    else {
+        return false;
+    };
+
+    open_elements.truncate(cell_position);
+    clear_active_formatting_to_last_marker(active_formatting_elements);
+    true
+}
+
+fn close_table_row(document: &Document, open_elements: &mut Vec<NodeId>) -> bool {
+    let Some(table_position) = last_table_position(document, open_elements) else {
+        return false;
+    };
+
+    let Some(row_position) = open_elements
+        .iter()
+        .enumerate()
+        .skip(table_position + 1)
+        .filter(|(_, id)| element_tag(document, **id) == Some("tr"))
+        .map(|(position, _)| position)
+        .next_back()
+    else {
+        return false;
+    };
+
+    open_elements.truncate(row_position);
+    true
+}
+
+fn ensure_table_section(
+    document: &mut Document,
+    open_elements: &mut Vec<NodeId>,
+    table_position: usize,
+) -> NodeId {
+    if let Some(position) = open_elements
+        .iter()
+        .enumerate()
+        .skip(table_position + 1)
+        .find(|(_, id)| {
+            matches!(
+                element_tag(document, **id),
+                Some("tbody" | "thead" | "tfoot")
+            )
+        })
+        .map(|(position, _)| position)
+    {
+        // Reuse the section without removing an already-open row.
+        // Callers close rows explicitly when a new row is required.
+        return open_elements[position];
+    }
+
+    let table = open_elements[table_position];
+    open_elements.truncate(table_position + 1);
+
+    let section = document.create_element("tbody", Vec::new());
+    append(document, table, section);
+    open_elements.push(section);
+
+    section
+}
+
+fn ensure_table_row(
+    document: &mut Document,
+    open_elements: &mut Vec<NodeId>,
+    section: NodeId,
+) -> NodeId {
+    let section_position = open_elements
+        .iter()
+        .position(|id| *id == section)
+        .expect("Table section must be on the open-elements stack");
+
+    if let Some(position) = open_elements
+        .iter()
+        .enumerate()
+        .skip(section_position + 1)
+        .find(|(_, id)| element_tag(document, **id) == Some("tr"))
+        .map(|(position, _)| position)
+    {
+        let row = open_elements[position];
+        open_elements.truncate(position + 1);
+        return row;
+    }
+
+    open_elements.truncate(section_position + 1);
+
+    let row = document.create_element("tr", Vec::new());
+    append(document, section, row);
+    open_elements.push(row);
+
+    row
+}
+
+fn handle_table_start_tag(
+    document: &mut Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    name: &str,
+    attributes: &[Attribute],
+) -> bool {
+    let Some(table_position) = last_table_position(document, open_elements) else {
+        return false;
+    };
+
+    match name {
+        "caption" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+
+            let table_position = last_table_position(document, open_elements)
+                .expect("Table must remain on the stack");
+
+            open_elements.truncate(table_position + 1);
+
+            let table = open_elements[table_position];
+            let caption = document.create_element("caption", attributes.to_vec());
+            append(document, table, caption);
+            open_elements.push(caption);
+            active_formatting_elements.push(None);
+
+            true
+        }
+
+        "colgroup" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+
+            let table_position = last_table_position(document, open_elements)
+                .expect("Table must remain on the stack");
+
+            open_elements.truncate(table_position + 1);
+
+            let table = open_elements[table_position];
+            let group = document.create_element("colgroup", attributes.to_vec());
+            append(document, table, group);
+            open_elements.push(group);
+
+            true
+        }
+
+        "col" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+
+            let table_position = last_table_position(document, open_elements)
+                .expect("Table must remain on the stack");
+
+            let group = if let Some(position) = open_elements
+                .iter()
+                .enumerate()
+                .skip(table_position + 1)
+                .find(|(_, id)| element_tag(document, **id) == Some("colgroup"))
+                .map(|(position, _)| position)
+            {
+                open_elements.truncate(position + 1);
+                open_elements[position]
+            } else {
+                open_elements.truncate(table_position + 1);
+                let table = open_elements[table_position];
+                let group = document.create_element("colgroup", Vec::new());
+                append(document, table, group);
+                open_elements.push(group);
+                group
+            };
+
+            let column = document.create_element("col", attributes.to_vec());
+            append(document, group, column);
+
+            true
+        }
+
+        "tbody" | "thead" | "tfoot" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+
+            let table_position = last_table_position(document, open_elements)
+                .expect("Table must remain on the stack");
+
+            open_elements.truncate(table_position + 1);
+
+            let table = open_elements[table_position];
+            let section = document.create_element(name, attributes.to_vec());
+            append(document, table, section);
+            open_elements.push(section);
+
+            true
+        }
+
+        "tr" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+
+            let table_position = last_table_position(document, open_elements)
+                .expect("Table must remain on the stack");
+
+            let section = ensure_table_section(document, open_elements, table_position);
+            let row = document.create_element("tr", attributes.to_vec());
+            append(document, section, row);
+            open_elements.push(row);
+
+            true
+        }
+
+        "td" | "th" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+
+            let table_position = last_table_position(document, open_elements)
+                .expect("Table must remain on the stack");
+
+            let section = ensure_table_section(document, open_elements, table_position);
+            let row = ensure_table_row(document, open_elements, section);
+
+            let cell = document.create_element(name, attributes.to_vec());
+            append(document, row, cell);
+            open_elements.push(cell);
+            active_formatting_elements.push(None);
+
+            true
+        }
+
+        "table" => {
+            // A table inside an open cell is nested content. Keep the
+            // outer table and let the normal insertion path add the new one.
+            let cell_is_open = open_elements
+                .iter()
+                .enumerate()
+                .skip(table_position + 1)
+                .any(|(_, id)| matches!(element_tag(document, *id), Some("td" | "th")));
+
+            // Outside a cell, close the previous table and reprocess
+            // this start tag using the normal insertion path.
+            if !cell_is_open {
+                open_elements.truncate(table_position);
+            }
+
+            false
+        }
+
+        _ => false,
+    }
+}
+
+fn handle_table_end_tag(
+    document: &Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    name: &str,
+) -> bool {
+    let Some(table_position) = last_table_position(document, open_elements) else {
+        return false;
+    };
+
+    match name {
+        "td" | "th" => {
+            let matching_cell = open_elements
+                .iter()
+                .enumerate()
+                .skip(table_position + 1)
+                .rfind(|(_, id)| element_tag(document, **id) == Some(name))
+                .map(|(position, _)| position);
+
+            if let Some(position) = matching_cell {
+                open_elements.truncate(position);
+                clear_active_formatting_to_last_marker(active_formatting_elements);
+            }
+
+            true
+        }
+
+        "tr" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+            true
+        }
+
+        "tbody" | "thead" | "tfoot" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+            close_table_row(document, open_elements);
+
+            if let Some(position) = open_elements
+                .iter()
+                .enumerate()
+                .skip(table_position + 1)
+                .rfind(|(_, id)| element_tag(document, **id) == Some(name))
+                .map(|(position, _)| position)
+            {
+                open_elements.truncate(position);
+            }
+
+            true
+        }
+
+        "caption" => {
+            if let Some(position) = open_elements
+                .iter()
+                .enumerate()
+                .skip(table_position + 1)
+                .rfind(|(_, id)| element_tag(document, **id) == Some("caption"))
+                .map(|(position, _)| position)
+            {
+                open_elements.truncate(position);
+                clear_active_formatting_to_last_marker(active_formatting_elements);
+            }
+
+            true
+        }
+
+        "table" => {
+            close_table_cell(document, open_elements, active_formatting_elements);
+
+            if let Some(position) = last_table_position(document, open_elements) {
+                open_elements.truncate(position);
+            }
+
+            true
+        }
+
+        _ => false,
+    }
+}
+
+fn is_formatting_element(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+
+fn clone_element(document: &mut Document, original: NodeId) -> NodeId {
+    let element = document
+        .get(original)
+        .and_then(|node| node.element())
+        .cloned()
+        .expect("Formatting list entries must refer to elements");
+
+    document.create_element(element.tag_name, element.attributes)
+}
+
+fn push_active_formatting_element(
+    document: &Document,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    id: NodeId,
+) {
+    let new_element = document
+        .get(id)
+        .and_then(|node| node.element())
+        .expect("Formatting element must exist");
+
+    let start = active_formatting_elements
+        .iter()
+        .rposition(Option::is_none)
+        .map_or(0, |position| position + 1);
+
+    let mut identical = Vec::new();
+
+    for (position, existing) in active_formatting_elements.iter().enumerate().skip(start) {
+        let Some(existing_id) = *existing else {
+            continue;
+        };
+
+        let is_identical = document
+            .get(existing_id)
+            .and_then(|node| node.element())
+            .is_some_and(|element| element == new_element);
+
+        if is_identical {
+            identical.push(position);
+        }
+    }
+
+    // Noah's Ark condition: retain at most three identical entries
+    // between the most recent marker and the end of the list.
+    if identical.len() == 3 {
+        active_formatting_elements.remove(identical[0]);
+    }
+
+    active_formatting_elements.push(Some(id));
+}
+
+fn reconstruct_active_formatting_elements(
+    document: &mut Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut [Option<NodeId>],
+) {
+    let Some(mut position) = active_formatting_elements.len().checked_sub(1) else {
+        return;
+    };
+
+    let Some(last_entry) = active_formatting_elements[position] else {
+        return;
+    };
+
+    if open_elements.contains(&last_entry) {
+        return;
+    }
+
+    // Walk backwards to the first entry after a marker or an entry
+    // that is already on the stack of open elements.
+    while position > 0 {
+        match active_formatting_elements[position - 1] {
+            None => break,
+            Some(id) if open_elements.contains(&id) => break,
+            Some(_) => position -= 1,
+        }
+    }
+
+    while position < active_formatting_elements.len() {
+        let old_id = active_formatting_elements[position]
+            .expect("Formatting reconstruction cannot cross a marker");
+
+        let new_id = clone_element(document, old_id);
+        active_formatting_elements[position] = Some(new_id);
+
+        insert_node_at_appropriate_place(document, open_elements, new_id);
+        open_elements.push(new_id);
+
+        position += 1;
+    }
+}
+
+fn is_text_mode_element(document: &Document, open_elements: &[NodeId]) -> bool {
+    open_elements
+        .last()
+        .and_then(|id| document.get(*id))
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            matches!(
+                element.tag_name.as_str(),
+                "script"
+                    | "style"
+                    | "title"
+                    | "textarea"
+                    | "xmp"
+                    | "iframe"
+                    | "noembed"
+                    | "noframes"
+                    | "noscript"
+                    | "plaintext"
+            )
+        })
+}
+
+fn is_special_element(document: &Document, id: NodeId) -> bool {
+    document
+        .get(id)
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            matches!(
+                element.tag_name.as_str(),
+                "address"
+                    | "applet"
+                    | "area"
+                    | "article"
+                    | "aside"
+                    | "base"
+                    | "basefont"
+                    | "bgsound"
+                    | "blockquote"
+                    | "body"
+                    | "br"
+                    | "button"
+                    | "caption"
+                    | "center"
+                    | "col"
+                    | "colgroup"
+                    | "dd"
+                    | "details"
+                    | "dir"
+                    | "div"
+                    | "dl"
+                    | "dt"
+                    | "embed"
+                    | "fieldset"
+                    | "figcaption"
+                    | "figure"
+                    | "footer"
+                    | "form"
+                    | "frame"
+                    | "frameset"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "head"
+                    | "header"
+                    | "hgroup"
+                    | "hr"
+                    | "iframe"
+                    | "img"
+                    | "input"
+                    | "keygen"
+                    | "li"
+                    | "link"
+                    | "listing"
+                    | "main"
+                    | "marquee"
+                    | "menu"
+                    | "meta"
+                    | "nav"
+                    | "noembed"
+                    | "noframes"
+                    | "noscript"
+                    | "object"
+                    | "ol"
+                    | "p"
+                    | "param"
+                    | "plaintext"
+                    | "pre"
+                    | "script"
+                    | "search"
+                    | "section"
+                    | "select"
+                    | "source"
+                    | "style"
+                    | "summary"
+                    | "table"
+                    | "tbody"
+                    | "td"
+                    | "template"
+                    | "textarea"
+                    | "tfoot"
+                    | "th"
+                    | "thead"
+                    | "title"
+                    | "tr"
+                    | "track"
+                    | "ul"
+                    | "wbr"
+                    | "xmp"
+            )
+        })
+}
+
+fn run_adoption_agency_algorithm(
+    document: &mut Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    subject: &str,
+) -> bool {
+    // The current node can be a same-named element that is not in the
+    // active formatting list. In that case, the standard says to pop it.
+    if let Some(current) = open_elements.last().copied() {
+        let current_matches = document
+            .get(current)
+            .and_then(|node| node.element())
+            .is_some_and(|element| element.tag_name == subject);
+
+        if current_matches && !active_formatting_elements.contains(&Some(current)) {
+            open_elements.pop();
+            return true;
+        }
+    }
+
+    // The algorithm may repeat for the same end tag, but never more
+    // than eight outer iterations.
+    for _ in 0..8 {
+        let list_start = active_formatting_elements
+            .iter()
+            .rposition(Option::is_none)
+            .map_or(0, |position| position + 1);
+
+        let formatting_position =
+            (list_start..active_formatting_elements.len())
+                .rev()
+                .find(|position| {
+                    active_formatting_elements[*position].is_some_and(|id| {
+                        document
+                            .get(id)
+                            .and_then(|node| node.element())
+                            .is_some_and(|element| element.tag_name == subject)
+                    })
+                });
+
+        let Some(formatting_list_position) = formatting_position else {
+            // No formatting element: let the caller use generic end-tag
+            // handling instead.
+            return false;
+        };
+
+        let formatting_element = active_formatting_elements[formatting_list_position]
+            .expect("The selected formatting entry cannot be a marker");
+
+        let Some(formatting_stack_position) = open_elements
+            .iter()
+            .position(|id| *id == formatting_element)
+        else {
+            active_formatting_elements.remove(formatting_list_position);
+            return true;
+        };
+
+        if !has_element_in_scope(document, open_elements, subject) {
+            return true;
+        }
+
+        // In our root-to-current vector, entries after the formatting
+        // element are lower in the conceptual open-elements stack.
+        let furthest_position = ((formatting_stack_position + 1)..open_elements.len())
+            .rev()
+            .find(|position| is_special_element(document, open_elements[*position]));
+
+        let Some(furthest_position) = furthest_position else {
+            // No furthest block: pop the formatting element and everything
+            // above it from the stack, then remove its formatting entry.
+            open_elements.truncate(formatting_stack_position);
+            active_formatting_elements.remove(formatting_list_position);
+            return true;
+        };
+
+        let furthest_block = open_elements[furthest_position];
+        let common_ancestor = open_elements[formatting_stack_position - 1];
+
+        let mut bookmark = formatting_list_position;
+        let mut cursor_position = furthest_position;
+        let mut last_node = furthest_block;
+        let mut inner_loop_counter = 0usize;
+
+        loop {
+            inner_loop_counter += 1;
+
+            if cursor_position == 0 {
+                break;
+            }
+
+            let node_position = cursor_position - 1;
+            let node = open_elements[node_position];
+
+            if node == formatting_element {
+                break;
+            }
+
+            let mut active_position = active_formatting_elements
+                .iter()
+                .position(|entry| *entry == Some(node));
+
+            // Entries removed after the third inner-loop iteration must
+            // also be removed from the open-elements stack.
+            if inner_loop_counter > 3 {
+                if let Some(position) = active_position {
+                    if position < bookmark {
+                        bookmark -= 1;
+                    }
+
+                    active_formatting_elements.remove(position);
+                    active_position = None;
+                }
+            }
+
+            let Some(active_position) = active_position else {
+                open_elements.remove(node_position);
+                cursor_position = node_position;
+                continue;
+            };
+
+            let new_node = clone_element(document, node);
+
+            active_formatting_elements[active_position] = Some(new_node);
+            open_elements[node_position] = new_node;
+
+            if last_node == furthest_block {
+                bookmark = active_position + 1;
+            }
+
+            document
+                .move_child_before(new_node, last_node, None)
+                .expect("Adoption agency could not move a node into a formatting clone");
+
+            last_node = new_node;
+            cursor_position = node_position;
+        }
+
+        // Reparent the result of the inner loop under the common ancestor.
+        document
+            .move_child_before(common_ancestor, last_node, None)
+            .expect("Adoption agency could not reparent the furthest block");
+
+        // Create the replacement formatting element using the original
+        // element's tag name and attributes.
+        let new_formatting_element = clone_element(document, formatting_element);
+
+        let furthest_children = document
+            .get(furthest_block)
+            .expect("Furthest block must exist")
+            .children()
+            .to_vec();
+
+        for child in furthest_children {
+            document
+                .move_child_before(new_formatting_element, child, None)
+                .expect("Adoption agency could not move a furthest-block child");
+        }
+
+        document
+            .append_child(furthest_block, new_formatting_element)
+            .expect("Adoption agency could not append the replacement formatting element");
+
+        // Replace the old formatting entry at the bookmark.
+        let old_list_position = active_formatting_elements
+            .iter()
+            .position(|entry| *entry == Some(formatting_element))
+            .expect("Original formatting entry must remain in the list");
+
+        if old_list_position < bookmark {
+            bookmark -= 1;
+        }
+
+        active_formatting_elements.remove(old_list_position);
+        let insertion_position = bookmark.min(active_formatting_elements.len());
+
+        active_formatting_elements.insert(insertion_position, Some(new_formatting_element));
+
+        // Put the replacement immediately below the furthest block in the
+        // root-to-current representation of the open-elements stack.
+        let old_stack_position = open_elements
+            .iter()
+            .position(|id| *id == formatting_element)
+            .expect("Original formatting element must remain on the stack");
+
+        open_elements.remove(old_stack_position);
+
+        let new_furthest_position = open_elements
+            .iter()
+            .position(|id| *id == furthest_block)
+            .expect("Furthest block must remain on the stack");
+
+        open_elements.insert(new_furthest_position + 1, new_formatting_element);
+
+        // The outer loop repeats, as required by the parsing algorithm.
+    }
+
+    true
+}
+
+fn should_reconstruct_before_start_tag(name: &str) -> bool {
+    !start_tag_closes_paragraph(name)
+        && !matches!(
+            name,
+            "li" | "dd"
+                | "dt"
+                | "table"
+                | "caption"
+                | "col"
+                | "colgroup"
+                | "tbody"
+                | "tfoot"
+                | "thead"
+                | "tr"
+                | "td"
+                | "th"
+        )
+}
+
+fn find_active_formatting_position(
+    document: &Document,
+    active_formatting_elements: &[Option<NodeId>],
+    target: &str,
+) -> Option<usize> {
+    let start = active_formatting_elements
+        .iter()
+        .rposition(Option::is_none)
+        .map_or(0, |position| position + 1);
+
+    (start..active_formatting_elements.len())
+        .rev()
+        .find(|position| {
+            active_formatting_elements[*position].is_some_and(|id| {
+                document
+                    .get(id)
+                    .and_then(|node| node.element())
+                    .is_some_and(|element| element.tag_name == target)
+            })
+        })
+}
+
+fn handle_generic_end_tag(document: &Document, open_elements: &mut Vec<NodeId>, target: &str) {
+    for position in (0..open_elements.len()).rev() {
+        let id = open_elements[position];
+
+        let Some(element) = document.get(id).and_then(|node| node.element()) else {
+            continue;
+        };
+
+        if element.tag_name == target {
+            generate_implied_end_tags(document, open_elements, Some(target));
+            open_elements.truncate(position);
+            return;
+        }
+
+        // A generic end tag cannot close an element across a special
+        // element that is higher in the open-elements stack.
+        if is_special_element(document, id) {
+            return;
+        }
+    }
+}
+
+fn current_element_is(document: &Document, open_elements: &[NodeId], target: &str) -> bool {
+    open_elements
+        .last()
+        .and_then(|id| document.get(*id))
+        .and_then(|node| node.element())
+        .is_some_and(|element| element.tag_name == target)
+}
+
+fn has_element_in_scope(document: &Document, open_elements: &[NodeId], target: &str) -> bool {
+    for id in open_elements.iter().rev() {
+        let Some(element) = document.get(*id).and_then(|node| node.element()) else {
+            continue;
+        };
+
+        let name = element.tag_name.as_str();
+
+        if name == target {
+            return true;
+        }
+
+        if matches!(
+            name,
+            "applet"
+                | "caption"
+                | "html"
+                | "table"
+                | "td"
+                | "th"
+                | "marquee"
+                | "object"
+                | "template"
+        ) {
+            return false;
+        }
+    }
+
+    false
+}
+
+fn generate_implied_end_tags(
+    document: &Document,
+    open_elements: &mut Vec<NodeId>,
+    except: Option<&str>,
+) {
+    while let Some(name) = open_elements
+        .last()
+        .and_then(|id| document.get(*id))
+        .and_then(|node| node.element())
+        .map(|element| element.tag_name.as_str())
+    {
+        if except == Some(name)
+            || !matches!(
+                name,
+                "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
+            )
+        {
+            break;
+        }
+
+        open_elements.pop();
+    }
+}
+
+fn close_previous_list_item(document: &Document, open_elements: &mut Vec<NodeId>) {
+    if let Some(position) = find_in_list_item_scope(document, open_elements) {
+        open_elements.truncate(position);
+    }
+}
+
+fn find_in_list_item_scope(document: &Document, open_elements: &[NodeId]) -> Option<usize> {
+    for position in (0..open_elements.len()).rev() {
+        let Some(element) = document
+            .get(open_elements[position])
+            .and_then(|node| node.element())
+        else {
+            continue;
+        };
+
+        match element.tag_name.as_str() {
+            "li" => return Some(position),
+            "ol" | "ul" | "html" | "template" => return None,
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_in_button_scope(
+    document: &Document,
+    open_elements: &[NodeId],
+    target: &str,
+) -> Option<usize> {
+    for position in (0..open_elements.len()).rev() {
+        let Some(element) = document
+            .get(open_elements[position])
+            .and_then(|node| node.element())
+        else {
+            continue;
+        };
+
+        if element.tag_name == target {
+            return Some(position);
+        }
+
+        if matches!(
+            element.tag_name.as_str(),
+            "applet"
+                | "caption"
+                | "html"
+                | "marquee"
+                | "object"
+                | "table"
+                | "td"
+                | "th"
+                | "template"
+                | "button"
+        ) {
+            return None;
+        }
+    }
+
+    None
+}
+
+fn close_paragraph_if_in_button_scope(document: &Document, open_elements: &mut Vec<NodeId>) {
+    if let Some(position) = find_in_button_scope(document, open_elements, "p") {
+        // Remove the paragraph and anything nested inside it from the
+        // stack. The DOM nodes themselves remain in their existing tree.
+        open_elements.truncate(position);
+    }
+}
+
+fn start_tag_closes_paragraph(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+            | "xmp"
+    )
+}
+
+fn close_current_heading(document: &Document, open_elements: &mut Vec<NodeId>) {
+    let is_heading = open_elements
+        .last()
+        .and_then(|id| document.get(*id))
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            matches!(
+                element.tag_name.as_str(),
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            )
+        });
+
+    if is_heading {
+        open_elements.pop();
+    }
 }
 
 fn ensure_document_structure(
@@ -238,6 +1828,7 @@ fn is_void_element(name: &str) -> bool {
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
@@ -255,6 +1846,54 @@ enum TextMode {
     Rcdata,
     RawText,
     ScriptData,
+}
+
+fn parse_comment(chars: &[char], start: usize) -> (String, usize) {
+    let content_start = start + 4;
+
+    // The comment-start and comment-start-dash states both
+    // permit an abrupt closing of an empty comment.
+    if chars.get(content_start) == Some(&'>') {
+        return (String::new(), content_start + 1);
+    }
+
+    if starts_with(chars, content_start, "->") {
+        return (String::new(), content_start + 2);
+    }
+
+    let comment_data = |end: usize| -> String {
+        chars[content_start..end]
+            .iter()
+            .map(|character| {
+                if *character == '\0' {
+                    '\u{FFFD}'
+                } else {
+                    *character
+                }
+            })
+            .collect()
+    };
+
+    let mut cursor = content_start;
+
+    while cursor < chars.len() {
+        let closing_length = if starts_with(chars, cursor, "-->") {
+            Some(3)
+        } else if starts_with(chars, cursor, "--!>") {
+            Some(4)
+        } else {
+            None
+        };
+
+        if let Some(length) = closing_length {
+            return (comment_data(cursor), cursor + length);
+        }
+
+        cursor += 1;
+    }
+
+    // An unterminated comment consumes the rest of the input.
+    (comment_data(chars.len()), chars.len())
 }
 
 fn tokenize(input: &str) -> Vec<Token> {
@@ -319,22 +1958,9 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
 
         if starts_with(&chars, cursor, "<!--") {
-            cursor += 4;
-            let start = cursor;
-
-            while cursor + 2 < chars.len() && !starts_with(&chars, cursor, "-->") {
-                cursor += 1;
-            }
-
-            let text: String = chars[start..cursor].iter().collect();
-
-            if cursor + 2 < chars.len() {
-                cursor += 3;
-            } else {
-                cursor = chars.len();
-            }
-
+            let (text, next) = parse_comment(&chars, cursor);
             tokens.push(Token::Comment(text));
+            cursor = next;
             continue;
         }
 
@@ -372,60 +1998,90 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
 
         if starts_with(&chars, cursor, "<?") {
-            cursor += 2;
-            let start = cursor;
-
-            while cursor < chars.len() && chars[cursor] != '>' {
-                cursor += 1;
-            }
-
-            let text: String = chars[start..cursor].iter().collect();
-            tokens.push(Token::Comment(text));
-
-            if cursor < chars.len() {
-                cursor += 1;
+            match parse_processing_instruction(&chars, cursor) {
+                Some((token, next)) => {
+                    tokens.push(token);
+                    cursor = next;
+                }
+                None => {
+                    // Incomplete processing instructions at EOF are ignored.
+                    cursor = chars.len();
+                }
             }
 
             continue;
         }
 
         if starts_with(&chars, cursor, "</") {
-            let mut next = cursor + 2;
+            let next = cursor + 2;
 
-            while next < chars.len() && chars[next].is_ascii_whitespace() {
-                next += 1;
-            }
-
-            let start = next;
-
-            while next < chars.len()
-                && !chars[next].is_ascii_whitespace()
-                && !matches!(chars[next], '>' | '/')
-            {
-                next += 1;
-            }
-
-            if next == start {
-                tokens.push(Token::Text("<".into()));
-                cursor += 1;
+            // EOF immediately after "</": emit both characters as text.
+            if next >= chars.len() {
+                tokens.push(Token::Text("</".into()));
+                cursor = chars.len();
                 continue;
             }
 
-            let name: String = chars[start..next]
+            // "</>" is a missing-end-tag-name parse error.
+            // Ignore the malformed opener.
+            if chars[next] == '>' {
+                cursor = next + 1;
+                continue;
+            }
+
+            // A non-letter after "</" starts a bogus comment.
+            if !chars[next].is_ascii_alphabetic() {
+                let mut end = next;
+
+                while end < chars.len() && chars[end] != '>' {
+                    end += 1;
+                }
+
+                let text: String = chars[next..end]
+                    .iter()
+                    .collect::<String>()
+                    .replace('\0', "\u{FFFD}");
+
+                tokens.push(Token::Comment(text));
+
+                cursor = if end < chars.len() { end + 1 } else { end };
+
+                continue;
+            }
+
+            // A valid end tag starts with an ASCII letter.
+            let mut end = next;
+
+            while end < chars.len()
+                && !chars[end].is_ascii_whitespace()
+                && !matches!(chars[end], '>' | '/')
+            {
+                end += 1;
+            }
+
+            let name: String = chars[next..end]
                 .iter()
                 .collect::<String>()
                 .to_ascii_lowercase();
 
-            while next < chars.len() && chars[next] != '>' {
-                next += 1;
+            while end < chars.len() && chars[end] != '>' {
+                end += 1;
             }
 
-            if next < chars.len() {
-                next += 1;
+            if end < chars.len() {
+                end += 1;
             }
 
             tokens.push(Token::EndTag(name));
-            cursor = next;
+            cursor = end;
+            continue;
+        }
+
+        // A start tag must begin with an ASCII alphabetic character.
+        // Otherwise emit '<' as text and reconsume the following character.
+        if cursor + 1 >= chars.len() || !chars[cursor + 1].is_ascii_alphabetic() {
+            tokens.push(Token::Text("<".into()));
+            cursor += 1;
             continue;
         }
 
@@ -453,6 +2109,119 @@ fn tokenize(input: &str) -> Vec<Token> {
     }
 
     tokens
+}
+
+fn parse_processing_instruction(chars: &[char], start: usize) -> Option<(Token, usize)> {
+    let mut cursor = start + 2;
+
+    if cursor >= chars.len() {
+        return None;
+    }
+
+    let target_start = cursor;
+
+    // Processing instruction targets must start with an ASCII letter
+    // or underscore.
+    if !(chars[cursor].is_ascii_alphabetic() || chars[cursor] == '_') {
+        return Some(bogus_processing_instruction_comment(
+            chars,
+            cursor,
+            "?".to_owned(),
+        ));
+    }
+
+    cursor += 1;
+
+    // Consume the remainder of the target.
+    while cursor < chars.len()
+        && (chars[cursor].is_ascii_alphanumeric() || matches!(chars[cursor], '-' | '_'))
+    {
+        cursor += 1;
+    }
+
+    let target: String = chars[target_start..cursor].iter().collect();
+
+    // EOF before the target delimiter means the PI is ignored.
+    if cursor >= chars.len() {
+        return None;
+    }
+
+    // XML processing-instruction targets remain comments for compatibility.
+    if target.eq_ignore_ascii_case("xml") || target.eq_ignore_ascii_case("xml-stylesheet") {
+        return Some(bogus_processing_instruction_comment(
+            chars,
+            cursor,
+            format!("?{target}"),
+        ));
+    }
+
+    // Only whitespace, '?' and '>' terminate a valid target.
+    if !matches!(
+        chars[cursor],
+        '\t' | '\n' | '\u{000C}' | '\r' | ' ' | '?' | '>'
+    ) {
+        return Some(bogus_processing_instruction_comment(
+            chars,
+            cursor,
+            format!("?{target}"),
+        ));
+    }
+
+    // The after-target state ignores ASCII whitespace.
+    while cursor < chars.len() && matches!(chars[cursor], '\t' | '\n' | '\u{000C}' | '\r' | ' ') {
+        cursor += 1;
+    }
+
+    let mut data = String::new();
+
+    // A processing instruction ends at '>' or '?>'.
+    // A question mark not followed by '>' becomes data.
+    while cursor < chars.len() {
+        match chars[cursor] {
+            '>' => {
+                return Some((Token::ProcessingInstruction { target, data }, cursor + 1));
+            }
+
+            '?' if cursor + 1 < chars.len() && chars[cursor + 1] == '>' => {
+                return Some((Token::ProcessingInstruction { target, data }, cursor + 2));
+            }
+
+            '?' => {
+                data.push('?');
+                cursor += 1;
+            }
+
+            character => {
+                data.push(character);
+                cursor += 1;
+            }
+        }
+    }
+
+    // EOF inside the PI: discard it.
+    None
+}
+
+fn bogus_processing_instruction_comment(
+    chars: &[char],
+    mut cursor: usize,
+    mut data: String,
+) -> (Token, usize) {
+    while cursor < chars.len() && chars[cursor] != '>' {
+        let character = chars[cursor];
+        data.push(if character == '\0' {
+            '\u{FFFD}'
+        } else {
+            character
+        });
+        cursor += 1;
+    }
+
+    if cursor < chars.len() {
+        cursor += 1;
+    }
+
+    (Token::Comment(data), cursor)
 }
 
 fn find_appropriate_end_tag(chars: &[char], from: usize, tag_name: &str) -> Option<usize> {
@@ -883,5 +2652,65 @@ mod tests {
             document.get(children[1]).unwrap().kind(),
             &NodeKind::Comment(" Katz ".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod comment_tokenizer_tests {
+    use super::{Token, tokenize};
+
+    #[test]
+    fn abrupt_empty_comments_close_immediately() {
+        for input in ["<!-->", "<!--->"] {
+            let tokens = tokenize(input);
+
+            assert_eq!(tokens.len(), 1);
+            assert!(matches!(
+                tokens.first(),
+                Some(Token::Comment(data)) if data.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn abrupt_comment_closures_do_not_swallow_following_markup() {
+        let tokens = tokenize("<!--><div>--<!-->");
+
+        assert_eq!(tokens.len(), 4);
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Comment(data)) if data.is_empty()
+        ));
+        assert!(matches!(
+            tokens.get(1),
+            Some(Token::StartTag { name, .. }) if name == "div"
+        ));
+        assert!(matches!(
+            tokens.get(2),
+            Some(Token::Text(text)) if text == "--"
+        ));
+        assert!(matches!(
+            tokens.get(3),
+            Some(Token::Comment(data)) if data.is_empty()
+        ));
+    }
+
+    #[test]
+    fn comment_end_bang_closes_the_comment() {
+        let tokens = tokenize("FOO<!-- BAR --!>BAZ");
+
+        assert_eq!(tokens.len(), 3);
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Text(text)) if text == "FOO"
+        ));
+        assert!(matches!(
+            tokens.get(1),
+            Some(Token::Comment(data)) if data == " BAR "
+        ));
+        assert!(matches!(
+            tokens.get(2),
+            Some(Token::Text(text)) if text == "BAZ"
+        ));
     }
 }

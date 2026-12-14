@@ -1,0 +1,323 @@
+use katz_dom::{Document, NodeId, NodeKind};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct FixtureCase {
+    description: String,
+    input: String,
+    expected_tree: String,
+    unsupported: Option<String>,
+}
+
+#[test]
+#[ignore = "Requires external WPT fixtures; set KATZ_WPT_DIR"]
+fn compares_wpt_tree_construction_fixtures() {
+    let directory =
+        env::var("KATZ_WPT_DIR").expect("Set KATZ_WPT_DIR to the WPT parsing/resources directory");
+
+    let directory = PathBuf::from(directory);
+
+    let files =
+        env::var("KATZ_WPT_FILES").unwrap_or_else(|_| "tests1.dat,comments01.dat".to_owned());
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut total = 0usize;
+    let mut diagnostics = Vec::new();
+
+    for filename in files.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        // Only accept filenames, not arbitrary paths.
+        if Path::new(filename).file_name().and_then(|s| s.to_str()) != Some(filename) {
+            panic!("Invalid WPT fixture filename: {filename}");
+        }
+
+        let path = directory.join(filename);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("Cannot read {}: {error}", path.display()));
+
+        let cases = parse_fixture_file(&source);
+
+        println!("{filename}: {} cases found", cases.len());
+
+        for (case_index, case) in cases.iter().enumerate() {
+            total += 1;
+
+            if let Some(reason) = &case.unsupported {
+                skipped += 1;
+
+                if diagnostics.len() < 12 {
+                    diagnostics.push(format!(
+                        "SKIPPED {filename} case {}: {} ({})",
+                        case_index + 1,
+                        case.description,
+                        reason
+                    ));
+                }
+
+                continue;
+            }
+
+            let document = katz_html::parse(&case.input);
+            let actual_tree = dump_document(&document);
+
+            if actual_tree == case.expected_tree {
+                passed += 1;
+            } else {
+                failed += 1;
+
+                if diagnostics.len() < 12 {
+                    diagnostics.push(format!(
+                        "\nFAILED {filename} case {}\nDescription: {}\nInput: {:?}\n{}",
+                        case_index + 1,
+                        case.description,
+                        case.input,
+                        first_difference(&case.expected_tree, &actual_tree)
+                    ));
+                }
+            }
+        }
+    }
+
+    println!("\n========== KATZ WPT TREE RESULTS ==========");
+    println!("Total cases:  {total}");
+    println!("Passed:       {passed}");
+    println!("Failed:       {failed}");
+    println!("Skipped:      {skipped}");
+    println!("============================================");
+
+    for diagnostic in diagnostics {
+        println!("{diagnostic}");
+    }
+
+    assert!(
+        total > 0,
+        "No WPT cases were discovered. Check KATZ_WPT_DIR and KATZ_WPT_FILES."
+    );
+
+    assert_eq!(
+        failed, 0,
+        "{failed} WPT DOM tree comparisons failed. See diagnostics above."
+    );
+}
+
+fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut cases = Vec::new();
+    let mut index = 0;
+
+    while index < lines.len() {
+        while index < lines.len() && lines[index].is_empty() {
+            index += 1;
+        }
+
+        if index >= lines.len() {
+            break;
+        }
+
+        let mut description = String::new();
+
+        if lines[index] == "#description" {
+            index += 1;
+            let mut description_lines = Vec::new();
+
+            while index < lines.len() && lines[index] != "#data" {
+                description_lines.push(lines[index]);
+                index += 1;
+            }
+
+            description = description_lines.join("\n");
+        }
+
+        if index >= lines.len() || lines[index] != "#data" {
+            index += 1;
+            continue;
+        }
+
+        index += 1;
+
+        let mut input_lines = Vec::new();
+
+        while index < lines.len() && lines[index] != "#errors" {
+            input_lines.push(lines[index]);
+            index += 1;
+        }
+
+        if index >= lines.len() {
+            break;
+        }
+
+        let input = input_lines.join("\n");
+        index += 1; // Skip #errors.
+
+        // The errors section contains expected parse-error descriptions.
+        // Katz does not expose parse-error reporting yet.
+        while index < lines.len() && !is_metadata_marker(lines[index]) {
+            index += 1;
+        }
+
+        let mut unsupported = None;
+        let mut expected_lines = Vec::new();
+        let mut found_document = false;
+
+        while index < lines.len() {
+            match lines[index] {
+                "#new-errors" => {
+                    index += 1;
+
+                    while index < lines.len() && !is_metadata_marker(lines[index]) {
+                        index += 1;
+                    }
+                }
+
+                "#document-fragment" => {
+                    unsupported = Some("document-fragment parsing is not implemented".to_owned());
+
+                    index += 1;
+
+                    // The next line identifies the fragment context element.
+                    if index < lines.len() {
+                        index += 1;
+                    }
+                }
+
+                "#script-off" | "#script-on" => {
+                    unsupported = Some("WPT scripting-mode control is not implemented".to_owned());
+                    index += 1;
+                }
+
+                "#document" => {
+                    found_document = true;
+                    index += 1;
+
+                    while index < lines.len() && !lines[index].is_empty() {
+                        expected_lines.push(lines[index]);
+                        index += 1;
+                    }
+
+                    break;
+                }
+
+                "" => {
+                    index += 1;
+                }
+
+                _ => {
+                    index += 1;
+                }
+            }
+        }
+
+        if found_document {
+            cases.push(FixtureCase {
+                description,
+                input,
+                expected_tree: expected_lines.join("\n"),
+                unsupported,
+            });
+        }
+    }
+
+    cases
+}
+
+fn is_metadata_marker(line: &str) -> bool {
+    matches!(
+        line,
+        "#new-errors" | "#document-fragment" | "#script-off" | "#script-on" | "#document"
+    )
+}
+
+fn dump_document(document: &Document) -> String {
+    let mut lines = Vec::new();
+
+    let root = document.root();
+
+    if let Some(root_node) = document.get(root) {
+        for child in root_node.children() {
+            dump_node(document, *child, 0, &mut lines);
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn dump_node(document: &Document, id: NodeId, depth: usize, lines: &mut Vec<String>) {
+    let Some(node) = document.get(id) else {
+        return;
+    };
+
+    let indentation = " ".repeat(depth * 2);
+
+    match node.kind() {
+        NodeKind::Document => {
+            for child in node.children() {
+                dump_node(document, *child, depth, lines);
+            }
+        }
+
+        NodeKind::DocumentType { name } => {
+            lines.push(format!("| {indentation}<!DOCTYPE {name}>"));
+        }
+
+        NodeKind::Element(element) => {
+            lines.push(format!("| {indentation}<{}>", element.tag_name));
+
+            // WPT sorts attributes lexicographically by UTF-16 code units.
+            let mut attributes: Vec<_> = element.attributes.iter().collect();
+
+            attributes
+                .sort_by(|left, right| left.name.encode_utf16().cmp(right.name.encode_utf16()));
+
+            let attribute_indentation = " ".repeat((depth + 1) * 2);
+
+            for attribute in attributes {
+                lines.push(format!(
+                    "| {attribute_indentation}{}=\"{}\"",
+                    attribute.name, attribute.value
+                ));
+            }
+
+            for child in node.children() {
+                dump_node(document, *child, depth + 1, lines);
+            }
+        }
+
+        NodeKind::Text(text) => {
+            lines.push(format!("| {indentation}\"{text}\""));
+        }
+
+        NodeKind::Comment(text) => {
+            lines.push(format!("| {indentation}<!-- {text} -->"));
+        }
+        NodeKind::ProcessingInstruction { target, data } => {
+            lines.push(format!("| {indentation}<?{target} {data}?>"));
+        }
+    }
+}
+
+fn first_difference(expected: &str, actual: &str) -> String {
+    let expected_lines: Vec<&str> = expected.split('\n').collect();
+    let actual_lines: Vec<&str> = actual.split('\n').collect();
+
+    let maximum = expected_lines.len().max(actual_lines.len());
+
+    for index in 0..maximum {
+        let expected_line = expected_lines.get(index);
+        let actual_line = actual_lines.get(index);
+
+        if expected_line != actual_line {
+            return format!(
+                "First tree difference at line {}:\nExpected: {:?}\nActual:   {:?}\n\nExpected tree:\n{}\n\nActual tree:\n{}",
+                index + 1,
+                expected_line,
+                actual_line,
+                expected,
+                actual
+            );
+        }
+    }
+
+    "Trees differ, but no individual line difference was found.".to_owned()
+}
