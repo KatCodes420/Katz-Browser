@@ -61,4 +61,4 @@ No executable browser implementation is included in this blueprint. The first im
 
 ## License
 
-No license has been selected yet. Do not assume the project is open-source licensed until the repository owner chooses and adds a license.
+Katz Browser is licensed under the MIT License. See the [LICENSE](LICENSE) file for the full license text.
