@@ -35,11 +35,19 @@ pub struct ElementData {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
-    DocumentType { name: String },
+    DocumentType {
+        name: String,
+        public_identifier: Option<String>,
+        system_identifier: Option<String>,
+        force_quirks: bool,
+    },
     Element(ElementData),
     Text(String),
     Comment(String),
-    ProcessingInstruction { target: String, data: String },
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,7 +155,22 @@ impl Document {
     }
 
     pub fn create_document_type(&mut self, name: impl Into<String>) -> NodeId {
-        self.create_node(NodeKind::DocumentType { name: name.into() })
+        self.create_document_type_with_identifiers(name, None, None, false)
+    }
+
+    pub fn create_document_type_with_identifiers(
+        &mut self,
+        name: impl Into<String>,
+        public_identifier: Option<String>,
+        system_identifier: Option<String>,
+        force_quirks: bool,
+    ) -> NodeId {
+        self.create_node(NodeKind::DocumentType {
+            name: name.into(),
+            public_identifier,
+            system_identifier,
+            force_quirks,
+        })
     }
 
     /// Append text to a parent, merging with its last child when that

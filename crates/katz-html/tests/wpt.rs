@@ -257,8 +257,23 @@ fn dump_node(document: &Document, id: NodeId, depth: usize, lines: &mut Vec<Stri
             }
         }
 
-        NodeKind::DocumentType { name } => {
-            lines.push(format!("| {indentation}<!DOCTYPE {name}>"));
+        NodeKind::DocumentType {
+            name,
+            public_identifier,
+            system_identifier,
+            ..
+        } => {
+            let serialized = if public_identifier.is_some() || system_identifier.is_some() {
+                format!(
+                    "<!DOCTYPE {name} \"{}\" \"{}\">",
+                    public_identifier.as_deref().unwrap_or(""),
+                    system_identifier.as_deref().unwrap_or("")
+                )
+            } else {
+                format!("<!DOCTYPE {name}>")
+            };
+
+            lines.push(format!("| {indentation}{serialized}"));
         }
 
         NodeKind::Element(element) => {

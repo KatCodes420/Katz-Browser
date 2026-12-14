@@ -32,7 +32,7 @@ fn preserves_doctype_before_html() {
 
     assert!(matches!(
         document.get(children[0]).unwrap().kind(),
-        NodeKind::DocumentType { name } if name == "html"
+        NodeKind::DocumentType { name, .. } if name == "html"
     ));
 
     assert_eq!(

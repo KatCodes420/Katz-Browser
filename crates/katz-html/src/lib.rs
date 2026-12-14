@@ -9,7 +9,12 @@ use katz_dom::{Attribute, Document, NodeId};
 
 #[derive(Debug)]
 enum Token {
-    Doctype(String),
+    Doctype {
+        name: String,
+        public_identifier: Option<String>,
+        system_identifier: Option<String>,
+        force_quirks: bool,
+    },
     StartTag {
         name: String,
         attributes: Vec<Attribute>,
@@ -40,9 +45,19 @@ pub fn parse(input: &str) -> Document {
 
     for token in tokens {
         match token {
-            Token::Doctype(name) => {
+            Token::Doctype {
+                name,
+                public_identifier,
+                system_identifier,
+                force_quirks,
+            } => {
                 if structure.is_none() {
-                    let id = document.create_document_type(name);
+                    let id = document.create_document_type_with_identifiers(
+                        name,
+                        public_identifier,
+                        system_identifier,
+                        force_quirks,
+                    );
                     append(&mut document, root, id);
                 }
             }
@@ -114,9 +129,19 @@ pub fn parse(input: &str) -> Document {
             }
 
             Token::Text(text) => {
-                if structure.is_none() && text.trim().is_empty() {
-                    continue;
-                }
+                let text = if structure.is_none() {
+                    let remaining = text.trim_start_matches(|character| {
+                        matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+                    });
+
+                    if remaining.is_empty() {
+                        continue;
+                    }
+
+                    remaining.to_string()
+                } else {
+                    text
+                };
 
                 let (html, head, body) = ensure_document_structure(
                     &mut document,
@@ -1896,6 +1921,254 @@ fn parse_comment(chars: &[char], start: usize) -> (String, usize) {
     (comment_data(chars.len()), chars.len())
 }
 
+fn is_doctype_whitespace(character: char) -> bool {
+    matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+}
+
+fn skip_doctype_whitespace(chars: &[char], cursor: &mut usize) {
+    while chars
+        .get(*cursor)
+        .is_some_and(|character| is_doctype_whitespace(*character))
+    {
+        *cursor += 1;
+    }
+}
+
+fn make_doctype_token(
+    name: String,
+    public_identifier: Option<String>,
+    system_identifier: Option<String>,
+    force_quirks: bool,
+) -> Token {
+    Token::Doctype {
+        name,
+        public_identifier,
+        system_identifier,
+        force_quirks,
+    }
+}
+
+fn consume_quoted_doctype_identifier(chars: &[char], cursor: usize) -> (String, usize, bool) {
+    let quote = chars[cursor];
+    let mut position = cursor + 1;
+    let mut value = String::new();
+
+    while position < chars.len() && chars[position] != quote {
+        let character = chars[position];
+
+        value.push(if character == '\0' {
+            '\u{FFFD}'
+        } else {
+            character
+        });
+
+        position += 1;
+    }
+
+    let closed = position < chars.len();
+
+    if closed {
+        position += 1;
+    }
+
+    (value, position, closed)
+}
+
+fn consume_bogus_doctype(
+    chars: &[char],
+    mut cursor: usize,
+    name: String,
+    public_identifier: Option<String>,
+    system_identifier: Option<String>,
+    force_quirks: bool,
+) -> (Token, usize) {
+    while cursor < chars.len() && chars[cursor] != '>' {
+        cursor += 1;
+    }
+
+    if cursor < chars.len() {
+        cursor += 1;
+    }
+
+    (
+        make_doctype_token(name, public_identifier, system_identifier, force_quirks),
+        cursor,
+    )
+}
+
+fn parse_doctype(chars: &[char], keyword_start: usize) -> (Token, usize) {
+    // keyword_start points at the D in DOCTYPE.
+    let mut cursor = keyword_start + 7;
+    let mut name = String::new();
+    let mut public_identifier = None;
+    let mut system_identifier = None;
+
+    skip_doctype_whitespace(chars, &mut cursor);
+
+    if cursor >= chars.len() {
+        return (
+            make_doctype_token(name, public_identifier, system_identifier, true),
+            cursor,
+        );
+    }
+
+    if chars[cursor] == '>' {
+        return (
+            make_doctype_token(name, public_identifier, system_identifier, true),
+            cursor + 1,
+        );
+    }
+
+    // Before DOCTYPE name / DOCTYPE name states.
+    while cursor < chars.len() && !is_doctype_whitespace(chars[cursor]) && chars[cursor] != '>' {
+        let character = chars[cursor];
+
+        name.push(if character == '\0' {
+            '\u{FFFD}'
+        } else {
+            character.to_ascii_lowercase()
+        });
+
+        cursor += 1;
+    }
+
+    if cursor >= chars.len() {
+        return (
+            make_doctype_token(name, public_identifier, system_identifier, true),
+            cursor,
+        );
+    }
+
+    if chars[cursor] == '>' {
+        return (
+            make_doctype_token(name, public_identifier, system_identifier, false),
+            cursor + 1,
+        );
+    }
+
+    skip_doctype_whitespace(chars, &mut cursor);
+
+    if cursor >= chars.len() {
+        return (
+            make_doctype_token(name, public_identifier, system_identifier, true),
+            cursor,
+        );
+    }
+
+    if chars[cursor] == '>' {
+        return (
+            make_doctype_token(name, public_identifier, system_identifier, false),
+            cursor + 1,
+        );
+    }
+
+    // After DOCTYPE name state.
+    if starts_with_ascii_case(chars, cursor, "PUBLIC") {
+        cursor += 6;
+        skip_doctype_whitespace(chars, &mut cursor);
+
+        if cursor >= chars.len() {
+        } else if matches!(chars[cursor], '"' | '\'') {
+            let (identifier, next, closed) = consume_quoted_doctype_identifier(chars, cursor);
+
+            public_identifier = Some(identifier);
+            cursor = next;
+
+            if !closed {
+            } else {
+                skip_doctype_whitespace(chars, &mut cursor);
+
+                if cursor >= chars.len() {
+                } else if chars[cursor] == '>' {
+                    return (
+                        make_doctype_token(name, public_identifier, system_identifier, false),
+                        cursor + 1,
+                    );
+                } else if matches!(chars[cursor], '"' | '\'') {
+                    // A system identifier may immediately follow the
+                    // public identifier, without intervening whitespace.
+                    let (identifier, next, system_closed) =
+                        consume_quoted_doctype_identifier(chars, cursor);
+
+                    system_identifier = Some(identifier);
+                    cursor = next;
+
+                    if !system_closed {
+                    } else {
+                        skip_doctype_whitespace(chars, &mut cursor);
+
+                        if cursor >= chars.len() {
+                        } else if chars[cursor] == '>' {
+                            return (
+                                make_doctype_token(
+                                    name,
+                                    public_identifier,
+                                    system_identifier,
+                                    false,
+                                ),
+                                cursor + 1,
+                            );
+                        } else {
+                            // Unexpected characters after a system
+                            // identifier enter the bogus DOCTYPE state.
+                            return consume_bogus_doctype(
+                                chars,
+                                cursor,
+                                name,
+                                public_identifier,
+                                system_identifier,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    } else if starts_with_ascii_case(chars, cursor, "SYSTEM") {
+        cursor += 6;
+        skip_doctype_whitespace(chars, &mut cursor);
+
+        if cursor >= chars.len() {
+        } else if matches!(chars[cursor], '"' | '\'') {
+            let (identifier, next, closed) = consume_quoted_doctype_identifier(chars, cursor);
+
+            system_identifier = Some(identifier);
+            cursor = next;
+
+            if !closed {
+            } else {
+                skip_doctype_whitespace(chars, &mut cursor);
+
+                if cursor >= chars.len() {
+                } else if chars[cursor] == '>' {
+                    return (
+                        make_doctype_token(name, public_identifier, system_identifier, false),
+                        cursor + 1,
+                    );
+                } else {
+                    return consume_bogus_doctype(
+                        chars,
+                        cursor,
+                        name,
+                        public_identifier,
+                        system_identifier,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    consume_bogus_doctype(
+        chars,
+        cursor,
+        name,
+        public_identifier,
+        system_identifier,
+        true,
+    )
+}
+
 fn tokenize(input: &str) -> Vec<Token> {
     let chars: Vec<char> = input.chars().collect();
     let mut cursor = 0;
@@ -1964,6 +2237,13 @@ fn tokenize(input: &str) -> Vec<Token> {
             continue;
         }
 
+        if starts_with_ascii_case(&chars, cursor, "<!DOCTYPE") {
+            let (token, next) = parse_doctype(&chars, cursor + 2);
+            tokens.push(token);
+            cursor = next;
+            continue;
+        }
+
         if starts_with_ascii_case(&chars, cursor, "<!") {
             cursor += 2;
             let start = cursor;
@@ -1973,22 +2253,7 @@ fn tokenize(input: &str) -> Vec<Token> {
             }
 
             let body: String = chars[start..cursor].iter().collect();
-            let trimmed = body.trim();
-
-            if trimmed
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("doctype"))
-            {
-                let name = trimmed[7..]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("html")
-                    .to_ascii_lowercase();
-
-                tokens.push(Token::Doctype(name));
-            } else {
-                tokens.push(Token::Comment(body));
-            }
+            tokens.push(Token::Comment(body));
 
             if cursor < chars.len() {
                 cursor += 1;
@@ -2644,7 +2909,10 @@ mod tests {
         assert_eq!(
             document.get(children[0]).unwrap().kind(),
             &NodeKind::DocumentType {
-                name: "html".into()
+                name: "html".into(),
+                public_identifier: None,
+                system_identifier: None,
+                force_quirks: false,
             }
         );
 
