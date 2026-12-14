@@ -1,0 +1,25 @@
+name: Documentation checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  markdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check required project documents
+        run: |
+          test -s README.md
+          test -s SECURITY.md
+          test -s docs/competitive-analysis.md
+          test -s docs/product-spec.md
+          test -s docs/architecture.md
+          test -s docs/compatibility-system.md
+          test -s docs/standards-and-conformance.md
+          test -s docs/decisions/0001-independent-engine.md
+          test -s docs/privacy-threat-model.md
+          test -s docs/performance-and-benchmarking.md
+          test -s docs/roadmap.md

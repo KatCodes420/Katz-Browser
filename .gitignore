@@ -1,0 +1,40 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+*.obj
+*.o
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+*.exe
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local profiles and user data
+profiles/
+userdata/
+*.log
+*.dmp
+
+# Rust
+/target/
+/dist/
+*.profraw
+*.profdata
+
+# Test and fuzz output
+/test-results/
+/fuzz/artifacts/
+
+# Local Git metadata backups
+.git-sha1-backup-*/
+
+# Windows metadata
+*:Zone.Identifier
