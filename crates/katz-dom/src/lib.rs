@@ -26,8 +26,15 @@ impl Attribute {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElementNamespace {
+    Html,
+    Svg,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementData {
+    pub namespace: ElementNamespace,
     pub tag_name: String,
     pub attributes: Vec<Attribute>,
 }
@@ -129,7 +136,17 @@ impl Document {
         tag_name: impl Into<String>,
         attributes: Vec<Attribute>,
     ) -> NodeId {
+        self.create_element_in_namespace(ElementNamespace::Html, tag_name, attributes)
+    }
+
+    pub fn create_element_in_namespace(
+        &mut self,
+        namespace: ElementNamespace,
+        tag_name: impl Into<String>,
+        attributes: Vec<Attribute>,
+    ) -> NodeId {
         self.create_node(NodeKind::Element(ElementData {
+            namespace,
             tag_name: tag_name.into(),
             attributes,
         }))

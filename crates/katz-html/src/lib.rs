@@ -150,6 +150,19 @@ pub fn parse(input: &str) -> Document {
                     &mut open_elements,
                 );
 
+                // In the "in column group" insertion mode, a non-whitespace
+                // character token closes the colgroup and is reprocessed
+                // using the table insertion mode.
+                if !is_html_whitespace(&text)
+                    && last_table_position(&document, &open_elements).is_some()
+                    && open_elements
+                        .last()
+                        .and_then(|id| element_tag(&document, *id))
+                        == Some("colgroup")
+                {
+                    open_elements.pop();
+                }
+
                 if (after_body || after_after_body)
                     && !text
                         .chars()
@@ -216,7 +229,11 @@ pub fn parse(input: &str) -> Document {
                 attributes,
                 self_closing,
             } => {
-                let name = if name == "image" {
+                let current_is_foreign_content =
+                    current_node_is_svg_element(&document, &open_elements)
+                        && !is_svg_html_integration_point(&document, &open_elements);
+
+                let name = if name == "image" && !current_is_foreign_content {
                     "img".to_string()
                 } else {
                     name
@@ -236,6 +253,37 @@ pub fn parse(input: &str) -> Document {
                     &mut structure,
                     &mut open_elements,
                 );
+
+                // SVG foreign-content handling. Integration points such as
+                // desc and foreignObject intentionally use HTML processing.
+                let current_is_foreign_content =
+                    current_node_is_svg_element(&document, &open_elements)
+                        && !is_svg_html_integration_point(&document, &open_elements);
+
+                if current_is_foreign_content {
+                    if is_svg_breakout_start_tag(&name, &attributes) {
+                        while current_node_is_svg_element(&document, &open_elements)
+                            && !is_svg_html_integration_point(&document, &open_elements)
+                        {
+                            open_elements.pop();
+                        }
+                    } else {
+                        let adjusted_name = adjust_svg_tag_name(&name);
+                        let id = document.create_element_in_namespace(
+                            katz_dom::ElementNamespace::Svg,
+                            adjusted_name,
+                            attributes,
+                        );
+
+                        insert_node_at_appropriate_place(&mut document, &open_elements, id);
+
+                        if !self_closing {
+                            open_elements.push(id);
+                        }
+
+                        continue;
+                    }
+                }
 
                 if (after_body || after_after_body) && name != "html" {
                     after_body = false;
@@ -410,7 +458,16 @@ pub fn parse(input: &str) -> Document {
                         );
                     }
 
-                    let id = document.create_element(&name, attributes);
+                    let id = if name == "svg" {
+                        document.create_element_in_namespace(
+                            katz_dom::ElementNamespace::Svg,
+                            &name,
+                            attributes,
+                        )
+                    } else {
+                        document.create_element(&name, attributes)
+                    };
+
                     insert_node_at_appropriate_place(&mut document, &open_elements, id);
 
                     // Formatting elements are tracked separately from the
@@ -440,6 +497,51 @@ pub fn parse(input: &str) -> Document {
                     &mut structure,
                     &mut open_elements,
                 );
+
+                // SVG end tags are matched within foreign content.
+                // At an HTML integration point, use normal HTML handling.
+                if current_node_is_svg_element(&document, &open_elements)
+                    && !is_svg_html_integration_point(&document, &open_elements)
+                {
+                    let target_name = adjust_svg_tag_name(&name);
+                    let mut matched_position = None;
+                    let mut reached_html_namespace = false;
+
+                    for position in (0..open_elements.len()).rev() {
+                        let Some(element) = document
+                            .get(open_elements[position])
+                            .and_then(|node| node.element())
+                        else {
+                            continue;
+                        };
+
+                        if element.namespace == katz_dom::ElementNamespace::Html {
+                            reached_html_namespace = true;
+                            break;
+                        }
+
+                        if element.tag_name == target_name {
+                            matched_position = Some(position);
+                            break;
+                        }
+                    }
+
+                    if let Some(position) = matched_position {
+                        open_elements.truncate(position);
+                        continue;
+                    }
+
+                    if !reached_html_namespace {
+                        continue;
+                    }
+                }
+
+                // An </html> token is ignored while a table is open.
+                // Do not let the generic after-body handling reset the
+                // open-elements stack and detach subsequent table content.
+                if name == "html" && last_table_position(&document, &open_elements).is_some() {
+                    continue;
+                }
 
                 if after_after_body {
                     if name == "html" {
@@ -687,6 +789,124 @@ fn is_html_whitespace(text: &str) -> bool {
         .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
 }
 
+fn current_node_is_svg_element(document: &Document, open_elements: &[NodeId]) -> bool {
+    open_elements
+        .last()
+        .and_then(|id| document.get(*id))
+        .and_then(|node| node.element())
+        .is_some_and(|element| element.namespace == katz_dom::ElementNamespace::Svg)
+}
+
+fn is_svg_html_integration_point(document: &Document, open_elements: &[NodeId]) -> bool {
+    open_elements
+        .last()
+        .and_then(|id| document.get(*id))
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.namespace == katz_dom::ElementNamespace::Svg
+                && matches!(
+                    element.tag_name.as_str(),
+                    "foreignObject" | "desc" | "title"
+                )
+        })
+}
+
+fn adjust_svg_tag_name(name: &str) -> String {
+    match name {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => name,
+    }
+    .to_owned()
+}
+
+fn is_svg_breakout_start_tag(name: &str, attributes: &[Attribute]) -> bool {
+    matches!(
+        name,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    ) || (name == "font"
+        && attributes
+            .iter()
+            .any(|attribute| matches!(attribute.name.as_str(), "color" | "face" | "size")))
+}
+
 fn current_node_is_table_target(document: &Document, open_elements: &[NodeId]) -> bool {
     open_elements
         .last()
@@ -763,6 +983,7 @@ fn element_tag(document: &Document, id: NodeId) -> Option<&str> {
     document
         .get(id)
         .and_then(|node| node.element())
+        .filter(|element| element.namespace == katz_dom::ElementNamespace::Html)
         .map(|element| element.tag_name.as_str())
 }
 
@@ -1140,7 +1361,7 @@ fn clone_element(document: &mut Document, original: NodeId) -> NodeId {
         .cloned()
         .expect("Formatting list entries must refer to elements");
 
-    document.create_element(element.tag_name, element.attributes)
+    document.create_element_in_namespace(element.namespace, element.tag_name, element.attributes)
 }
 
 fn push_active_formatting_element(

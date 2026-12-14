@@ -277,7 +277,13 @@ fn dump_node(document: &Document, id: NodeId, depth: usize, lines: &mut Vec<Stri
         }
 
         NodeKind::Element(element) => {
-            lines.push(format!("| {indentation}<{}>", element.tag_name));
+            let serialized_name = if element.namespace == katz_dom::ElementNamespace::Svg {
+                format!("svg {}", element.tag_name)
+            } else {
+                element.tag_name.clone()
+            };
+
+            lines.push(format!("| {indentation}<{serialized_name}>"));
 
             // WPT sorts attributes lexicographically by UTF-16 code units.
             let mut attributes: Vec<_> = element.attributes.iter().collect();
