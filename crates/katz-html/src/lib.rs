@@ -248,12 +248,62 @@ fn is_void_element(name: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TextMode {
+    Rcdata,
+    RawText,
+    ScriptData,
+}
+
 fn tokenize(input: &str) -> Vec<Token> {
     let chars: Vec<char> = input.chars().collect();
     let mut cursor = 0;
     let mut tokens = Vec::new();
+    let mut text_mode: Option<(String, TextMode)> = None;
 
     while cursor < chars.len() {
+        // Handle text elements until their appropriate closing tag.
+        if let Some((tag_name, mode)) = text_mode.clone() {
+            match find_appropriate_end_tag(&chars, cursor, &tag_name) {
+                Some(end) if end > cursor => {
+                    let raw: String = chars[cursor..end].iter().collect();
+
+                    let text = match mode {
+                        TextMode::Rcdata => decode_entities(&raw),
+                        TextMode::RawText | TextMode::ScriptData => raw,
+                    };
+
+                    if !text.is_empty() {
+                        tokens.push(Token::Text(text));
+                    }
+
+                    cursor = end;
+                    text_mode = None;
+                    continue;
+                }
+
+                Some(_) => {
+                    text_mode = None;
+                }
+
+                None => {
+                    let raw: String = chars[cursor..].iter().collect();
+
+                    let text = match mode {
+                        TextMode::Rcdata => decode_entities(&raw),
+                        TextMode::RawText | TextMode::ScriptData => raw,
+                    };
+
+                    if !text.is_empty() {
+                        tokens.push(Token::Text(text));
+                    }
+
+                    cursor = chars.len();
+                    continue;
+                }
+            }
+        }
+
         if chars[cursor] != '<' {
             let start = cursor;
 
@@ -346,7 +396,10 @@ fn tokenize(input: &str) -> Vec<Token> {
 
             let start = next;
 
-            while next < chars.len() && !chars[next].is_ascii_whitespace() && chars[next] != '>' {
+            while next < chars.len()
+                && !chars[next].is_ascii_whitespace()
+                && !matches!(chars[next], '>' | '/')
+            {
                 next += 1;
             }
 
@@ -375,6 +428,20 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
 
         if let Some((token, next)) = parse_start_tag(&chars, cursor) {
+            if let Token::StartTag { name, .. } = &token {
+                text_mode = match name.as_str() {
+                    "title" | "textarea" => Some((name.clone(), TextMode::Rcdata)),
+
+                    "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                        Some((name.clone(), TextMode::RawText))
+                    }
+
+                    "script" => Some((name.clone(), TextMode::ScriptData)),
+
+                    _ => None,
+                };
+            }
+
             tokens.push(token);
             cursor = next;
         } else {
@@ -384,6 +451,41 @@ fn tokenize(input: &str) -> Vec<Token> {
     }
 
     tokens
+}
+
+fn find_appropriate_end_tag(chars: &[char], from: usize, tag_name: &str) -> Option<usize> {
+    let name: Vec<char> = tag_name.chars().collect();
+
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut cursor = from;
+
+    while cursor + 2 + name.len() <= chars.len() {
+        if chars[cursor] == '<'
+            && chars[cursor + 1] == '/'
+            && chars[cursor + 2..cursor + 2 + name.len()]
+                .iter()
+                .zip(name.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            let after_name = cursor + 2 + name.len();
+
+            if after_name == chars.len()
+                || matches!(
+                    chars[after_name],
+                    '>' | '/' | '\t' | '\n' | '\u{000C}' | '\r' | ' '
+                )
+            {
+                return Some(cursor);
+            }
+        }
+
+        cursor += 1;
+    }
+
+    None
 }
 
 fn parse_start_tag(chars: &[char], start: usize) -> Option<(Token, usize)> {
