@@ -7,6 +7,7 @@ struct FixtureCase {
     description: String,
     input: String,
     expected_tree: String,
+    fragment_context: Option<String>,
     unsupported: Option<String>,
 }
 
@@ -59,7 +60,10 @@ fn compares_wpt_tree_construction_fixtures() {
                 continue;
             }
 
-            let document = katz_html::parse(&case.input);
+            let document = match &case.fragment_context {
+                Some(context) => katz_html::parse_fragment(&case.input, context),
+                None => katz_html::parse(&case.input),
+            };
             let actual_tree = dump_document(&document);
 
             if actual_tree == case.expected_tree {
@@ -158,6 +162,7 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
         }
 
         let mut unsupported = None;
+        let mut fragment_context = None;
         let mut expected_lines = Vec::new();
         let mut found_document = false;
 
@@ -172,12 +177,10 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
                 }
 
                 "#document-fragment" => {
-                    unsupported = Some("document-fragment parsing is not implemented".to_owned());
-
                     index += 1;
 
-                    // The next line identifies the fragment context element.
                     if index < lines.len() {
+                        fragment_context = Some(lines[index].trim().to_owned());
                         index += 1;
                     }
                 }
@@ -214,6 +217,7 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
                 description,
                 input,
                 expected_tree: expected_lines.join("\n"),
+                fragment_context,
                 unsupported,
             });
         }

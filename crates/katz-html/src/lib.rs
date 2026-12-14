@@ -784,6 +784,233 @@ pub fn parse(input: &str) -> Document {
     document
 }
 
+/// Parse HTML fragment contents using an HTML element as the context.
+pub fn parse_fragment(input: &str, context_tag: &str) -> Document {
+    parse_fragment_in_namespace(input, katz_dom::ElementNamespace::Html, context_tag)
+}
+
+/// Parse fragment contents using an explicit context namespace.
+pub fn parse_fragment_in_namespace(
+    input: &str,
+    namespace: katz_dom::ElementNamespace,
+    context_tag: &str,
+) -> Document {
+    let mut tag = context_tag.trim().to_ascii_lowercase();
+
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        || (namespace == katz_dom::ElementNamespace::Html && is_void_element(&tag))
+    {
+        tag = "div".to_owned();
+    }
+
+    if namespace == katz_dom::ElementNamespace::Svg {
+        tag = adjust_svg_tag_name(&tag);
+    }
+
+    let attribute_name = "data-katz-fragment-context";
+    let table_attribute_name = "data-katz-fragment-table";
+
+    let mut marker_value = "__katz_fragment_context_0__".to_owned();
+    let mut marker_index = 0usize;
+
+    while input.contains(&marker_value) {
+        marker_index += 1;
+        marker_value = format!("__katz_fragment_context_{marker_index}__");
+    }
+
+    let mut table_marker_value = "__katz_fragment_table_0__".to_owned();
+    let mut table_marker_index = 0usize;
+
+    while input.contains(&table_marker_value) || table_marker_value == marker_value {
+        table_marker_index += 1;
+        table_marker_value = format!("__katz_fragment_table_{table_marker_index}__");
+    }
+
+    let marker = format!("{attribute_name}=\"{marker_value}\"");
+    let table_marker = format!("{table_attribute_name}=\"{table_marker_value}\"");
+
+    let (prefix, opening, closing, suffix) =
+        fragment_wrapper(&tag, namespace, &marker, &table_marker);
+
+    let wrapped = format!("{prefix}{opening}{input}{closing}{suffix}");
+    let mut document = parse(&wrapped);
+    let root = document.root();
+
+    let Some(context) = find_fragment_context(&document, root, attribute_name, &marker_value)
+    else {
+        return Document::new();
+    };
+
+    let mut fragment_nodes = Vec::new();
+
+    // Table insertion modes can foster-parent fragment nodes before the
+    // synthetic table. Those nodes still belong to the fragment result.
+    if let Some(table) =
+        find_fragment_context(&document, root, table_attribute_name, &table_marker_value)
+    {
+        if let Some(parent) = document.get(table).and_then(|node| node.parent()) {
+            let siblings = document
+                .get(parent)
+                .map(|node| node.children().to_vec())
+                .unwrap_or_default();
+
+            if let Some(position) = siblings.iter().position(|id| *id == table) {
+                fragment_nodes.extend_from_slice(&siblings[..position]);
+            }
+        }
+    }
+
+    // Nodes remaining inside the marked context follow foster-parented nodes.
+    fragment_nodes.extend(
+        document
+            .get(context)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default(),
+    );
+
+    for child in fragment_nodes {
+        document
+            .move_child_before(root, child, None)
+            .expect("Could not extract parsed fragment child");
+    }
+
+    // Remove the temporary full-document HTML tree.
+    let root_children = document
+        .get(root)
+        .map(|node| node.children().to_vec())
+        .unwrap_or_default();
+
+    for child in root_children {
+        let is_html_root = document
+            .get(child)
+            .and_then(|node| node.element())
+            .is_some_and(|element| {
+                element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == "html"
+            });
+
+        if is_html_root {
+            document
+                .remove_child(root, child)
+                .expect("Could not remove temporary HTML root");
+        }
+    }
+
+    document
+}
+
+fn fragment_wrapper(
+    tag: &str,
+    namespace: katz_dom::ElementNamespace,
+    marker: &str,
+    table_marker: &str,
+) -> (String, String, String, String) {
+    use katz_dom::ElementNamespace;
+
+    if namespace == ElementNamespace::Svg {
+        if tag == "svg" {
+            return (
+                String::new(),
+                format!("<svg {marker}>"),
+                "</svg>".to_owned(),
+                String::new(),
+            );
+        }
+
+        return (
+            "<svg>".to_owned(),
+            format!("<{tag} {marker}>"),
+            format!("</{tag}>"),
+            "</svg>".to_owned(),
+        );
+    }
+
+    let table_open = format!("<table {table_marker}>");
+
+    match tag {
+        "td" | "th" => (
+            format!("{table_open}<tbody><tr>"),
+            format!("<{tag} {marker}>"),
+            format!("</{tag}></tr></tbody></table>"),
+            String::new(),
+        ),
+        "tr" => (
+            format!("{table_open}<tbody>"),
+            format!("<tr {marker}>"),
+            "</tr></tbody></table>".to_owned(),
+            String::new(),
+        ),
+        "tbody" | "thead" | "tfoot" => (
+            table_open,
+            format!("<{tag} {marker}>"),
+            format!("</{tag}></table>"),
+            String::new(),
+        ),
+        "caption" | "colgroup" => (
+            table_open,
+            format!("<{tag} {marker}>"),
+            format!("</{tag}></table>"),
+            String::new(),
+        ),
+        "table" => (
+            String::new(),
+            format!("<table {marker} {table_marker}>"),
+            "</table>".to_owned(),
+            String::new(),
+        ),
+        "select" => (
+            String::new(),
+            format!("<select {marker}>"),
+            "</select>".to_owned(),
+            String::new(),
+        ),
+        "option" | "optgroup" => (
+            "<select>".to_owned(),
+            format!("<{tag} {marker}>"),
+            format!("</{tag}></select>"),
+            String::new(),
+        ),
+        _ => (
+            String::new(),
+            format!("<{tag} {marker}>"),
+            format!("</{tag}>"),
+            String::new(),
+        ),
+    }
+}
+
+fn find_fragment_context(
+    document: &Document,
+    current: NodeId,
+    attribute_name: &str,
+    marker_value: &str,
+) -> Option<NodeId> {
+    let node = document.get(current)?;
+
+    let matches = node.element().is_some_and(|element| {
+        element
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name == attribute_name && attribute.value == marker_value)
+    });
+
+    if matches {
+        return Some(current);
+    }
+
+    let children = node.children().to_vec();
+
+    for child in children {
+        if let Some(found) = find_fragment_context(document, child, attribute_name, marker_value) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
 fn is_html_whitespace(text: &str) -> bool {
     text.chars()
         .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
@@ -2396,6 +2623,9 @@ fn tokenize(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut text_mode: Option<(String, TextMode)> = None;
 
+    // (lowercase tag name, is SVG namespace, is HTML integration point)
+    let mut foreign_stack: Vec<(String, bool, bool)> = Vec::new();
+
     while cursor < chars.len() {
         // Handle text elements until their appropriate closing tag.
         if let Some((tag_name, mode)) = text_mode.clone() {
@@ -2558,6 +2788,13 @@ fn tokenize(input: &str) -> Vec<Token> {
                 end += 1;
             }
 
+            if let Some(position) = foreign_stack
+                .iter()
+                .rposition(|(open_name, _, _)| open_name == &name)
+            {
+                foreign_stack.truncate(position);
+            }
+
             tokens.push(Token::EndTag(name));
             cursor = end;
             continue;
@@ -2572,18 +2809,46 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
 
         if let Some((token, next)) = parse_start_tag(&chars, cursor) {
-            if let Token::StartTag { name, .. } = &token {
-                text_mode = match name.as_str() {
-                    "title" | "textarea" => Some((name.clone(), TextMode::Rcdata)),
+            if let Token::StartTag {
+                name, self_closing, ..
+            } = &token
+            {
+                let parent_is_svg_foreign = foreign_stack
+                    .last()
+                    .is_some_and(|(_, is_svg, integration)| *is_svg && !*integration);
 
-                    "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
-                        Some((name.clone(), TextMode::RawText))
-                    }
+                let is_svg = name == "svg" || parent_is_svg_foreign;
 
-                    "script" => Some((name.clone(), TextMode::ScriptData)),
-
-                    _ => None,
+                let adjusted_name = if is_svg {
+                    adjust_svg_tag_name(name).to_ascii_lowercase()
+                } else {
+                    name.clone()
                 };
+
+                // SVG title is an integration point, not an HTML RCDATA
+                // element. Its children are processed using HTML rules.
+                text_mode = if is_svg {
+                    None
+                } else {
+                    match name.as_str() {
+                        "title" | "textarea" => Some((name.clone(), TextMode::Rcdata)),
+
+                        "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                            Some((name.clone(), TextMode::RawText))
+                        }
+
+                        "script" => Some((name.clone(), TextMode::ScriptData)),
+
+                        _ => None,
+                    }
+                };
+
+                let integration_point =
+                    is_svg && matches!(adjusted_name.as_str(), "foreignobject" | "desc" | "title");
+
+                if !*self_closing && (is_svg || !is_void_element(name)) {
+                    foreign_stack.push((adjusted_name, is_svg, integration_point));
+                }
             }
 
             tokens.push(token);
