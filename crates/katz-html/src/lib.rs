@@ -3,6 +3,8 @@
 //! This is an incremental implementation, not yet a complete
 //! WHATWG HTML parsing algorithm.
 
+mod entities;
+
 use katz_dom::{Attribute, Document, NodeId};
 
 #[derive(Debug)]
@@ -269,7 +271,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                     let raw: String = chars[cursor..end].iter().collect();
 
                     let text = match mode {
-                        TextMode::Rcdata => decode_entities(&raw),
+                        TextMode::Rcdata => decode_entities(&raw, false),
                         TextMode::RawText | TextMode::ScriptData => raw,
                     };
 
@@ -290,7 +292,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                     let raw: String = chars[cursor..].iter().collect();
 
                     let text = match mode {
-                        TextMode::Rcdata => decode_entities(&raw),
+                        TextMode::Rcdata => decode_entities(&raw, false),
                         TextMode::RawText | TextMode::ScriptData => raw,
                     };
 
@@ -312,7 +314,7 @@ fn tokenize(input: &str) -> Vec<Token> {
             }
 
             let text: String = chars[start..cursor].iter().collect();
-            tokens.push(Token::Text(decode_entities(&text)));
+            tokens.push(Token::Text(decode_entities(&text, false)));
             continue;
         }
 
@@ -592,7 +594,7 @@ fn parse_start_tag(chars: &[char], start: usize) -> Option<(Token, usize)> {
         }
 
         if !attributes.iter().any(|a: &Attribute| a.name == attr_name) {
-            attributes.push(Attribute::new(attr_name, decode_entities(&value)));
+            attributes.push(Attribute::new(attr_name, decode_entities(&value, true)));
         }
     }
 
@@ -622,63 +624,162 @@ fn starts_with_ascii_case(chars: &[char], position: usize, needle: &str) -> bool
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
-fn decode_entities(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let mut output = String::new();
+fn decode_entities(input: &str, in_attribute: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
 
-    while cursor < chars.len() {
-        if chars[cursor] != '&' {
-            output.push(chars[cursor]);
-            cursor += 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'&' {
+            let ch = input[cursor..]
+                .chars()
+                .next()
+                .expect("cursor always points into valid UTF-8");
+
+            output.push(ch);
+            cursor += ch.len_utf8();
             continue;
         }
 
-        let search_end = (cursor + 18).min(chars.len());
-
-        let semicolon = (cursor + 1..search_end).find(|&index| chars[index] == ';');
-
-        let Some(end) = semicolon else {
-            output.push('&');
-            cursor += 1;
+        if let Some((end, character)) = consume_numeric_reference(bytes, cursor) {
+            output.push(character);
+            cursor = end;
             continue;
-        };
+        }
 
-        let entity: String = chars[cursor + 1..end].iter().collect();
+        if let Some((end, replacement)) = find_named_reference(bytes, cursor) {
+            let has_semicolon = bytes.get(end.saturating_sub(1)) == Some(&b';');
 
-        let decoded = if let Some(number) = entity
-            .strip_prefix("#x")
-            .or_else(|| entity.strip_prefix("#X"))
-        {
-            u32::from_str_radix(number, 16).ok()
-        } else if let Some(number) = entity.strip_prefix('#') {
-            number.parse::<u32>().ok()
-        } else {
-            match entity.as_str() {
-                "amp" => Some(38),
-                "lt" => Some(60),
-                "gt" => Some(62),
-                "quot" => Some(34),
-                "apos" => Some(39),
-                _ => None,
+            let ambiguous_attribute_reference = in_attribute
+                && !has_semicolon
+                && bytes
+                    .get(end)
+                    .is_some_and(|next| *next == b'=' || next.is_ascii_alphanumeric());
+
+            if ambiguous_attribute_reference {
+                output.push('&');
+                cursor += 1;
+                continue;
             }
-        };
 
-        if let Some(codepoint) = decoded {
-            output.push(
-                char::from_u32(codepoint)
-                    .filter(|ch| *ch != '\0')
-                    .unwrap_or('\u{FFFD}'),
-            );
-
-            cursor = end + 1;
-        } else {
-            output.push('&');
-            cursor += 1;
+            output.push_str(replacement);
+            cursor = end;
+            continue;
         }
+
+        output.push('&');
+        cursor += 1;
     }
 
     output
+}
+
+fn find_named_reference(bytes: &[u8], start: usize) -> Option<(usize, &'static str)> {
+    let name_start = start + 1;
+
+    let limit = name_start
+        .saturating_add(entities::MAX_NAMED_REFERENCE_LEN)
+        .min(bytes.len());
+
+    let mut scan_end = name_start;
+
+    while scan_end < limit && (bytes[scan_end].is_ascii_alphanumeric() || bytes[scan_end] == b';') {
+        scan_end += 1;
+    }
+
+    // Longest match wins. The generated table is sorted by name.
+    for end in (name_start + 1..=scan_end).rev() {
+        let candidate = &bytes[name_start..end];
+
+        if let Ok(index) = entities::NAMED_CHARACTER_REFERENCES
+            .binary_search_by(|(name, _)| name.as_bytes().cmp(candidate))
+        {
+            return Some((end, entities::NAMED_CHARACTER_REFERENCES[index].1));
+        }
+    }
+
+    None
+}
+
+fn consume_numeric_reference(bytes: &[u8], start: usize) -> Option<(usize, char)> {
+    if bytes.get(start + 1) != Some(&b'#') {
+        return None;
+    }
+
+    let mut cursor = start + 2;
+    let mut radix = 10u64;
+
+    if matches!(bytes.get(cursor), Some(b'x' | b'X')) {
+        radix = 16;
+        cursor += 1;
+    }
+
+    let digits_start = cursor;
+    let mut codepoint = 0u64;
+
+    while cursor < bytes.len() {
+        let digit = match bytes[cursor] {
+            b'0'..=b'9' => (bytes[cursor] - b'0') as u64,
+            b'a'..=b'f' if radix == 16 => (bytes[cursor] - b'a' + 10) as u64,
+            b'A'..=b'F' if radix == 16 => (bytes[cursor] - b'A' + 10) as u64,
+            _ => break,
+        };
+
+        codepoint = codepoint.saturating_mul(radix).saturating_add(digit);
+
+        cursor += 1;
+    }
+
+    if cursor == digits_start {
+        return None;
+    }
+
+    // A semicolon is optional for numeric references.
+    if bytes.get(cursor) == Some(&b';') {
+        cursor += 1;
+    }
+
+    Some((cursor, numeric_reference_character(codepoint)))
+}
+
+fn numeric_reference_character(codepoint: u64) -> char {
+    // HTML's Windows-1252 compatibility replacements.
+    let codepoint = match codepoint {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        other => other,
+    };
+
+    if codepoint == 0 || codepoint > 0x10FFFF || (0xD800..=0xDFFF).contains(&codepoint) {
+        return '\u{FFFD}';
+    }
+
+    char::from_u32(codepoint as u32).unwrap_or('\u{FFFD}')
 }
 
 #[cfg(test)]
