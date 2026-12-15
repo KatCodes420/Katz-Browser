@@ -14,11 +14,13 @@ pub struct ArrayValue {
 }
 
 type HostCallback = dyn Fn(&[Value]) -> Result<Value, JsError>;
+type ContextHostCallback = dyn for<'a> Fn(&[Value], &mut CallContext<'a>) -> Result<Value, JsError>;
 
 enum NativeFunctionKind {
     ArrayPush(Rc<ArrayValue>),
     ArrayPop(Rc<ArrayValue>),
     Host(Rc<HostCallback>),
+    HostWithContext(Rc<ContextHostCallback>),
 }
 
 pub struct NativeFunctionValue {
@@ -109,6 +111,30 @@ impl Value {
             name: name.into(),
             kind: NativeFunctionKind::Host(Rc::new(callback)),
         }))
+    }
+
+    /// Creates a native function that can invoke interpreted JavaScript.
+    ///
+    /// Calls made through its context share the active execution budget and
+    /// the runtime's normal function-call depth checks.
+    pub fn native_function_with_context<F>(name: impl Into<String>, callback: F) -> Self
+    where
+        F: for<'a> Fn(&[Value], &mut CallContext<'a>) -> Result<Value, JsError> + 'static,
+    {
+        Self::NativeFunction(Rc::new(NativeFunctionValue {
+            name: name.into(),
+            kind: NativeFunctionKind::HostWithContext(Rc::new(callback)),
+        }))
+    }
+
+    /// Read an own data property from a plain JavaScript object.
+    ///
+    /// This deliberately does not invoke accessors or expose internal storage.
+    pub fn get_own_property(&self, property: &str) -> Option<Value> {
+        match self {
+            Self::Object(object) => object.try_borrow().ok()?.properties.get(property).cloned(),
+            _ => None,
+        }
     }
 
     pub fn to_number(&self) -> f64 {
@@ -472,6 +498,7 @@ enum Expr {
     Variable(String),
     Object(Vec<(String, Expr)>),
     Array(Vec<Expr>),
+    Function(Vec<String>, Vec<Stmt>),
     Member(Box<Expr>, String),
     ComputedMember(Box<Expr>, Box<Expr>),
     Unary(Token, Box<Expr>),
@@ -950,6 +977,48 @@ impl Parser {
         Ok(Expr::Array(elements))
     }
 
+    fn function_expression(&mut self) -> Result<Expr, JsError> {
+        self.consume(Token::LeftParen)?;
+
+        let mut parameters = Vec::new();
+
+        if *self.current() != Token::RightParen {
+            loop {
+                let parameter = match self.advance() {
+                    Token::Identifier(name) => name,
+                    other => {
+                        return Err(JsError::Syntax(format!(
+                            "Expected parameter name, found {other:?}"
+                        )));
+                    }
+                };
+
+                if parameters.contains(&parameter) {
+                    return Err(JsError::Syntax(format!(
+                        "Duplicate parameter name: {parameter}"
+                    )));
+                }
+
+                parameters.push(parameter);
+
+                if parameters.len() > 255 {
+                    return Err(JsError::LimitExceeded("function parameters"));
+                }
+
+                if *self.current() != Token::Comma {
+                    break;
+                }
+
+                self.advance();
+            }
+        }
+
+        self.consume(Token::RightParen)?;
+        let body = self.block_contents()?;
+
+        Ok(Expr::Function(parameters, body))
+    }
+
     fn primary(&mut self) -> Result<Expr, JsError> {
         match self.advance() {
             Token::Number(value) => Ok(Expr::Literal(Value::Number(value))),
@@ -959,6 +1028,7 @@ impl Parser {
             Token::Null => Ok(Expr::Literal(Value::Null)),
             Token::Undefined => Ok(Expr::Literal(Value::Undefined)),
             Token::Identifier(name) => Ok(Expr::Variable(name)),
+            Token::Function => self.function_expression(),
 
             Token::LeftParen => {
                 let expression = self.expression()?;
@@ -1000,6 +1070,15 @@ pub struct Runtime {
     binding_limit: usize,
     object_property_limit: usize,
     call_depth: usize,
+}
+
+/// Restricted access to the active runtime while a trusted host callback runs.
+///
+/// The context intentionally exposes function invocation rather than mutable
+/// runtime internals. Nested calls consume the originating script's budget.
+pub struct CallContext<'a> {
+    runtime: &'a mut Runtime,
+    budget: &'a mut usize,
 }
 
 impl Default for Runtime {
@@ -1080,6 +1159,52 @@ impl Runtime {
         let value = Value::NativeFunction(Rc::new(NativeFunctionValue {
             name: name.clone(),
             kind: NativeFunctionKind::Host(Rc::new(callback)),
+        }));
+
+        self.globals.insert(
+            name,
+            Rc::new(RefCell::new(Binding {
+                value,
+                constant: true,
+            })),
+        );
+
+        Ok(())
+    }
+
+    /// Registers a host callback that may invoke interpreted JavaScript.
+    ///
+    /// The callback receives a restricted context. Calls through that context
+    /// share this runtime's active instruction budget and call-depth limits.
+    pub fn register_native_function_with_context<F>(
+        &mut self,
+        name: impl Into<String>,
+        callback: F,
+    ) -> Result<(), JsError>
+    where
+        F: for<'a> Fn(&[Value], &mut CallContext<'a>) -> Result<Value, JsError> + 'static,
+    {
+        let name = name.into();
+
+        if !is_valid_native_name(&name) {
+            return Err(JsError::Syntax(format!(
+                "Invalid native function name: {name}"
+            )));
+        }
+
+        if self.globals.contains_key(&name) {
+            return Err(JsError::Syntax(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+
+        if self.globals.len() >= self.binding_limit {
+            return Err(JsError::LimitExceeded("bindings per scope"));
+        }
+
+        let value = Value::NativeFunction(Rc::new(NativeFunctionValue {
+            name: name.clone(),
+            kind: NativeFunctionKind::HostWithContext(Rc::new(callback)),
         }));
 
         self.globals.insert(
@@ -1414,6 +1539,13 @@ impl Runtime {
                 })))
             }
 
+            Expr::Function(parameters, body) => Ok(Value::Function(Rc::new(FunctionValue {
+                name: String::new(),
+                parameters: parameters.clone(),
+                body: body.clone(),
+                closure: self.scopes.clone(),
+            }))),
+
             Expr::Variable(name) => self
                 .find_binding(name)
                 .map(|binding| binding.borrow().value.clone())
@@ -1479,7 +1611,9 @@ impl Runtime {
 
                 match callee {
                     Value::Function(function) => self.call_function(function, values, budget),
-                    Value::NativeFunction(function) => call_native_function(function, values),
+                    Value::NativeFunction(function) => {
+                        call_native_function(function, values, self, budget)
+                    }
                     _ => Err(JsError::Type("Value is not callable".into())),
                 }
             }
@@ -1723,9 +1857,26 @@ fn set_property(
     }
 }
 
+impl<'a> CallContext<'a> {
+    /// Invoke an interpreted or native function with the current execution budget.
+    pub fn call_value(&mut self, callee: Value, arguments: Vec<Value>) -> Result<Value, JsError> {
+        match callee {
+            Value::Function(function) => {
+                self.runtime.call_function(function, arguments, self.budget)
+            }
+            Value::NativeFunction(function) => {
+                call_native_function(function, arguments, self.runtime, self.budget)
+            }
+            _ => Err(JsError::Type("Value is not callable".into())),
+        }
+    }
+}
+
 fn call_native_function(
     function: Rc<NativeFunctionValue>,
     arguments: Vec<Value>,
+    runtime: &mut Runtime,
+    budget: &mut usize,
 ) -> Result<Value, JsError> {
     match &function.kind {
         NativeFunctionKind::ArrayPush(array) => {
@@ -1745,6 +1896,10 @@ fn call_native_function(
             .pop()
             .unwrap_or(Value::Undefined)),
         NativeFunctionKind::Host(callback) => callback(&arguments),
+        NativeFunctionKind::HostWithContext(callback) => {
+            let mut context = CallContext { runtime, budget };
+            callback(&arguments, &mut context)
+        }
     }
 }
 
@@ -1869,6 +2024,42 @@ mod tests {
             runtime.evaluate("missing + 1"),
             Err(JsError::Reference(_))
         ));
+    }
+
+    #[test]
+    fn supports_anonymous_function_expressions_and_closures() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let offset = 10; \
+                 let callback = function(value) { return value + offset; }; \
+                 callback(32)",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(42.0));
+    }
+
+    #[test]
+    fn supports_anonymous_function_expressions_as_arguments() {
+        let mut runtime = Runtime::new();
+
+        runtime
+            .register_native_function_with_context("invoke", |arguments, context| {
+                let callback = arguments
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| JsError::Type("missing callback".into()))?;
+                context.call_value(callback, vec![Value::Number(21.0)])
+            })
+            .unwrap();
+
+        let result = runtime
+            .evaluate("invoke(function(value) { return value * 2; })")
+            .unwrap();
+
+        assert_eq!(result, Value::Number(42.0));
     }
 
     #[test]
@@ -2305,6 +2496,67 @@ mod tests {
         assert!(matches!(
             runtime.register_native_function("let", |_arguments| Ok(Value::Undefined)),
             Err(JsError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn plain_object_own_properties_can_be_read_by_host_integrations() {
+        let mut runtime = Runtime::new();
+        let options = runtime
+            .evaluate("({ capture: true, once: false })")
+            .unwrap();
+
+        assert_eq!(
+            options.get_own_property("capture"),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(
+            options.get_own_property("once"),
+            Some(Value::Boolean(false))
+        );
+        assert_eq!(options.get_own_property("missing"), None);
+        assert_eq!(Value::Null.get_own_property("capture"), None);
+    }
+
+    #[test]
+    fn context_aware_host_callback_can_invoke_javascript_functions() {
+        let mut runtime = Runtime::new();
+
+        runtime
+            .register_native_function_with_context("invoke", |arguments, context| {
+                let callback = arguments
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| JsError::Type("missing callback".into()))?;
+                let value = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                context.call_value(callback, vec![value])
+            })
+            .unwrap();
+
+        let result = runtime
+            .evaluate("function double(value) { return value * 2; } invoke(double, 21)")
+            .unwrap();
+
+        assert_eq!(result, Value::Number(42.0));
+    }
+
+    #[test]
+    fn context_aware_calls_share_the_active_instruction_budget() {
+        let mut runtime = Runtime::new().with_instruction_limit(50);
+
+        runtime
+            .register_native_function_with_context("invoke", |arguments, context| {
+                let callback = arguments
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| JsError::Type("missing callback".into()))?;
+                context.call_value(callback, Vec::new())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("function spin() { while (true) { 1; } } invoke(spin)"),
+            Err(JsError::LimitExceeded("instruction count"))
         ));
     }
 

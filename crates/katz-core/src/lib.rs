@@ -1,11 +1,11 @@
 //! Main orchestration entry point for Katz Browser.
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
-use katz_js::HostObject;
+use katz_js::{CallContext, HostObject};
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
 
@@ -17,6 +17,43 @@ struct DomEnvironment {
     document: RefCell<Document>,
     nodes: RefCell<HashMap<NodeId, Weak<DomNode>>>,
     collections: RefCell<HashMap<(NodeId, CollectionQuery), Weak<DomCollection>>>,
+    events: Weak<EventRegistry>,
+}
+
+#[derive(Debug)]
+struct EventRegistry {
+    listeners: RefCell<HashMap<NodeId, Vec<DomEventListener>>>,
+    next_listener_id: Cell<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct DomEventListener {
+    id: u64,
+    event_type: String,
+    callback: JsValue,
+    capture: bool,
+    once: bool,
+}
+
+#[derive(Debug)]
+struct DomEventState {
+    event_type: String,
+    bubbles: bool,
+    cancelable: bool,
+    default_prevented: bool,
+    initialized: bool,
+    dispatching: bool,
+    target: Option<NodeId>,
+    current_target: Option<NodeId>,
+    event_phase: u8,
+    stop_propagation: bool,
+    stop_immediate: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DomEvent {
+    environment: Rc<DomEnvironment>,
+    state: Rc<RefCell<DomEventState>>,
 }
 
 /// A JavaScript runtime connected to one shared Katz DOM document.
@@ -26,6 +63,7 @@ struct DomEnvironment {
 pub struct KatzDomRuntime {
     runtime: JsRuntime,
     environment: Rc<DomEnvironment>,
+    _events: Rc<EventRegistry>,
 }
 
 impl KatzDomRuntime {
@@ -80,10 +118,15 @@ impl KatzEngine {
 
     fn dom_runtime(&self, document: Document) -> Result<KatzDomRuntime, JsError> {
         let root = document.root();
+        let events = Rc::new(EventRegistry {
+            listeners: RefCell::new(HashMap::new()),
+            next_listener_id: Cell::new(1),
+        });
         let environment = Rc::new(DomEnvironment {
             document: RefCell::new(document),
             nodes: RefCell::new(HashMap::new()),
             collections: RefCell::new(HashMap::new()),
+            events: Rc::downgrade(&events),
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -99,6 +142,7 @@ impl KatzEngine {
         Ok(KatzDomRuntime {
             runtime,
             environment,
+            _events: events,
         })
     }
 }
@@ -293,6 +337,38 @@ impl HostObject for DomNode {
                     },
                 ))
             }
+            "createEvent" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+                Ok(JsValue::native_function("createEvent", move |arguments| {
+                    let interface = argument_string(arguments, 0, "createEvent")?;
+                    if !interface.eq_ignore_ascii_case("Event")
+                        && !interface.eq_ignore_ascii_case("Events")
+                    {
+                        return Err(JsError::Unsupported(format!(
+                            "document.createEvent('{interface}') is not supported"
+                        )));
+                    }
+
+                    let state = DomEventState {
+                        event_type: String::new(),
+                        bubbles: false,
+                        cancelable: false,
+                        default_prevented: false,
+                        initialized: false,
+                        dispatching: false,
+                        target: None,
+                        current_target: None,
+                        event_phase: 0,
+                        stop_propagation: false,
+                        stop_immediate: false,
+                    };
+
+                    Ok(JsValue::HostObject(Rc::new(DomEvent {
+                        environment: environment.clone(),
+                        state: Rc::new(RefCell::new(state)),
+                    })))
+                }))
+            }
             "getElementById" if matches!(&kind, NodeKind::Document) => {
                 let environment = self.environment.clone();
                 Ok(JsValue::native_function(
@@ -307,6 +383,136 @@ impl HostObject for DomNode {
                 ))
             }
 
+            "addEventListener" => {
+                let events = self.environment.events.clone();
+                let target = self.id;
+                Ok(JsValue::native_function(
+                    "addEventListener",
+                    move |arguments| {
+                        let event_type = argument_string(arguments, 0, "addEventListener")?;
+                        let callback = required_argument(arguments, 1, "addEventListener")?.clone();
+
+                        if !matches!(&callback, JsValue::Function(_) | JsValue::NativeFunction(_)) {
+                            return Err(JsError::Type(
+                                "addEventListener requires a callable listener".into(),
+                            ));
+                        }
+
+                        if event_type.is_empty() {
+                            return Ok(JsValue::Undefined);
+                        }
+
+                        let (capture, once) = listener_options(arguments.get(2));
+                        let events = events.upgrade().ok_or_else(|| {
+                            JsError::Type("DOM event registry is unavailable".into())
+                        })?;
+                        let mut registry = events.listeners.try_borrow_mut().map_err(|_| {
+                            JsError::Type("DOM event registry is already borrowed".into())
+                        })?;
+
+                        let listeners = registry.entry(target).or_default();
+                        if listeners.iter().any(|listener| {
+                            listener.event_type == event_type
+                                && listener.capture == capture
+                                && listener.callback == callback
+                        }) {
+                            return Ok(JsValue::Undefined);
+                        }
+
+                        if listeners.len() >= 10_000 {
+                            return Err(JsError::LimitExceeded("event listeners per target"));
+                        }
+
+                        let id = events.next_listener_id.get();
+                        let next_id = id
+                            .checked_add(1)
+                            .ok_or(JsError::LimitExceeded("event listener identifiers"))?;
+                        events.next_listener_id.set(next_id);
+                        listeners.push(DomEventListener {
+                            id,
+                            event_type,
+                            callback,
+                            capture,
+                            once,
+                        });
+
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "removeEventListener" => {
+                let events = self.environment.events.clone();
+                let target = self.id;
+                Ok(JsValue::native_function(
+                    "removeEventListener",
+                    move |arguments| {
+                        let event_type = argument_string(arguments, 0, "removeEventListener")?;
+                        let callback =
+                            required_argument(arguments, 1, "removeEventListener")?.clone();
+                        let (capture, _) = listener_options(arguments.get(2));
+
+                        let Some(events) = events.upgrade() else {
+                            return Ok(JsValue::Undefined);
+                        };
+                        let mut registry = events.listeners.try_borrow_mut().map_err(|_| {
+                            JsError::Type("DOM event registry is already borrowed".into())
+                        })?;
+
+                        let remove_entry = if let Some(listeners) = registry.get_mut(&target) {
+                            listeners.retain(|listener| {
+                                !(listener.event_type == event_type
+                                    && listener.capture == capture
+                                    && listener.callback == callback)
+                            });
+                            listeners.is_empty()
+                        } else {
+                            false
+                        };
+
+                        if remove_entry {
+                            registry.remove(&target);
+                        }
+
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "dispatchEvent" => {
+                let environment = self.environment.clone();
+                let events = self.environment.events.clone();
+                let target = self.id;
+                Ok(JsValue::native_function_with_context(
+                    "dispatchEvent",
+                    move |arguments, context| {
+                        let event_value = required_argument(arguments, 0, "dispatchEvent")?.clone();
+                        let JsValue::HostObject(host) = &event_value else {
+                            return Err(JsError::Type(
+                                "dispatchEvent requires an Event object".into(),
+                            ));
+                        };
+                        let event = host
+                            .as_any()
+                            .downcast_ref::<DomEvent>()
+                            .filter(|event| Rc::ptr_eq(&event.environment, &environment))
+                            .ok_or_else(|| {
+                                JsError::Type("Event belongs to a different DOM document".into())
+                            })?;
+
+                        let events = events.upgrade().ok_or_else(|| {
+                            JsError::Type("DOM event registry is unavailable".into())
+                        })?;
+
+                        dispatch_dom_event(
+                            &environment,
+                            &events,
+                            target,
+                            event.state.clone(),
+                            &event_value,
+                            context,
+                        )
+                    },
+                ))
+            }
             "contains" => {
                 let node = (*self).clone();
                 Ok(JsValue::native_function("contains", move |arguments| {
@@ -504,6 +710,423 @@ impl HostObject for DomNode {
             ))),
         }
     }
+}
+
+impl HostObject for DomEvent {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn get(&self, property: &str) -> Result<JsValue, JsError> {
+        match property {
+            "type" => Ok(JsValue::String(
+                self.state
+                    .try_borrow()
+                    .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                    .event_type
+                    .clone(),
+            )),
+            "bubbles" => Ok(JsValue::Boolean(
+                self.state
+                    .try_borrow()
+                    .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                    .bubbles,
+            )),
+            "cancelable" => Ok(JsValue::Boolean(
+                self.state
+                    .try_borrow()
+                    .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                    .cancelable,
+            )),
+            "defaultPrevented" => Ok(JsValue::Boolean(
+                self.state
+                    .try_borrow()
+                    .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                    .default_prevented,
+            )),
+            "eventPhase" => Ok(JsValue::Number(
+                self.state
+                    .try_borrow()
+                    .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                    .event_phase as f64,
+            )),
+            "target" | "currentTarget" => {
+                let id = {
+                    let state = self
+                        .state
+                        .try_borrow()
+                        .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+                    if property == "target" {
+                        state.target
+                    } else {
+                        state.current_target
+                    }
+                };
+
+                match id {
+                    Some(id) => wrap_node(&self.environment, id),
+                    None => Ok(JsValue::Null),
+                }
+            }
+            "preventDefault" => {
+                let state = self.state.clone();
+                Ok(JsValue::native_function(
+                    "preventDefault",
+                    move |_arguments| {
+                        let mut state = state
+                            .try_borrow_mut()
+                            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+                        if state.cancelable && state.dispatching {
+                            state.default_prevented = true;
+                        }
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "stopPropagation" => {
+                let state = self.state.clone();
+                Ok(JsValue::native_function(
+                    "stopPropagation",
+                    move |_arguments| {
+                        let mut state = state
+                            .try_borrow_mut()
+                            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+                        if state.dispatching {
+                            state.stop_propagation = true;
+                        }
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "stopImmediatePropagation" => {
+                let state = self.state.clone();
+                Ok(JsValue::native_function(
+                    "stopImmediatePropagation",
+                    move |_arguments| {
+                        let mut state = state
+                            .try_borrow_mut()
+                            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+                        if state.dispatching {
+                            state.stop_propagation = true;
+                            state.stop_immediate = true;
+                        }
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "initEvent" => {
+                let state = self.state.clone();
+                Ok(JsValue::native_function("initEvent", move |arguments| {
+                    let event_type = argument_string(arguments, 0, "initEvent")?;
+                    let bubbles = arguments.get(1).is_some_and(JsValue::is_truthy);
+                    let cancelable = arguments.get(2).is_some_and(JsValue::is_truthy);
+                    let mut state = state
+                        .try_borrow_mut()
+                        .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+
+                    if state.dispatching {
+                        return Err(JsError::Type(
+                            "Cannot initialize an event while dispatching".into(),
+                        ));
+                    }
+
+                    state.event_type = event_type;
+                    state.bubbles = bubbles;
+                    state.cancelable = cancelable;
+                    state.default_prevented = false;
+                    state.initialized = true;
+                    state.target = None;
+                    state.current_target = None;
+                    state.event_phase = 0;
+                    state.stop_propagation = false;
+                    state.stop_immediate = false;
+                    Ok(JsValue::Undefined)
+                }))
+            }
+            _ => Ok(JsValue::Undefined),
+        }
+    }
+
+    fn set(&self, property: &str, _value: JsValue) -> Result<(), JsError> {
+        Err(JsError::Type(format!(
+            "Event property '{property}' is read-only or unavailable"
+        )))
+    }
+}
+
+fn listener_options(options: Option<&JsValue>) -> (bool, bool) {
+    match options {
+        Some(JsValue::Boolean(capture)) => (*capture, false),
+        Some(value) => (
+            value
+                .get_own_property("capture")
+                .is_some_and(|value| value.is_truthy()),
+            value
+                .get_own_property("once")
+                .is_some_and(|value| value.is_truthy()),
+        ),
+        None => (false, false),
+    }
+}
+
+fn dispatch_dom_event(
+    environment: &Rc<DomEnvironment>,
+    events: &Rc<EventRegistry>,
+    target: NodeId,
+    state: Rc<RefCell<DomEventState>>,
+    event_value: &JsValue,
+    context: &mut CallContext<'_>,
+) -> Result<JsValue, JsError> {
+    let path = {
+        let document = borrow_document(environment)?;
+        let mut path = vec![target];
+        let mut current = document
+            .get(target)
+            .ok_or_else(|| JsError::Type("Invalid event target".into()))?
+            .parent();
+
+        while let Some(id) = current {
+            path.push(id);
+            current = document
+                .get(id)
+                .ok_or_else(|| JsError::Type("Invalid event path node".into()))?
+                .parent();
+        }
+        path
+    };
+
+    let (event_type, bubbles) = {
+        let state = state
+            .try_borrow()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+        if !state.initialized || state.event_type.is_empty() {
+            return Err(JsError::Type(
+                "Cannot dispatch an uninitialized Event".into(),
+            ));
+        }
+        if state.dispatching {
+            return Err(JsError::Type("Event is already being dispatched".into()));
+        }
+        (state.event_type.clone(), state.bubbles)
+    };
+
+    {
+        let mut state = state
+            .try_borrow_mut()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+        state.dispatching = true;
+        state.target = Some(target);
+        state.current_target = None;
+        state.event_phase = 0;
+        state.stop_propagation = false;
+        state.stop_immediate = false;
+    }
+
+    let result = (|| {
+        let mut reached_target = true;
+
+        // Capture travels from the outermost ancestor down to the target's parent.
+        for current in path.iter().skip(1).rev().copied() {
+            set_event_position(&state, current, 1)?;
+            invoke_event_listeners(
+                events,
+                current,
+                &event_type,
+                true,
+                &state,
+                event_value,
+                context,
+            )?;
+
+            if state
+                .try_borrow()
+                .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                .stop_propagation
+            {
+                reached_target = false;
+                break;
+            }
+        }
+
+        if reached_target {
+            // At-target capture listeners run before at-target non-capture listeners.
+            set_event_position(&state, target, 2)?;
+            invoke_event_listeners(
+                events,
+                target,
+                &event_type,
+                true,
+                &state,
+                event_value,
+                context,
+            )?;
+
+            let stop_immediate = state
+                .try_borrow()
+                .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                .stop_immediate;
+            if !stop_immediate {
+                invoke_event_listeners(
+                    events,
+                    target,
+                    &event_type,
+                    false,
+                    &state,
+                    event_value,
+                    context,
+                )?;
+            }
+
+            let stopped = state
+                .try_borrow()
+                .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                .stop_propagation;
+            if bubbles && !stopped {
+                for current in path.iter().skip(1).copied() {
+                    set_event_position(&state, current, 3)?;
+                    invoke_event_listeners(
+                        events,
+                        current,
+                        &event_type,
+                        false,
+                        &state,
+                        event_value,
+                        context,
+                    )?;
+
+                    if state
+                        .try_borrow()
+                        .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+                        .stop_propagation
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let default_prevented = state
+            .try_borrow()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+            .default_prevented;
+
+        Ok(JsValue::Boolean(!default_prevented))
+    })();
+
+    {
+        let mut state = state
+            .try_borrow_mut()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+        state.dispatching = false;
+        state.current_target = None;
+        state.event_phase = 0;
+        state.stop_propagation = false;
+        state.stop_immediate = false;
+    }
+
+    result
+}
+
+fn set_event_position(
+    state: &Rc<RefCell<DomEventState>>,
+    current_target: NodeId,
+    event_phase: u8,
+) -> Result<(), JsError> {
+    let mut state = state
+        .try_borrow_mut()
+        .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+    state.current_target = Some(current_target);
+    state.event_phase = event_phase;
+    Ok(())
+}
+
+fn remove_event_listener_by_id(
+    events: &Rc<EventRegistry>,
+    target: NodeId,
+    id: u64,
+) -> Result<(), JsError> {
+    let mut registry = events
+        .listeners
+        .try_borrow_mut()
+        .map_err(|_| JsError::Type("DOM event registry is already borrowed".into()))?;
+
+    let remove_entry = if let Some(listeners) = registry.get_mut(&target) {
+        listeners.retain(|listener| listener.id != id);
+        listeners.is_empty()
+    } else {
+        false
+    };
+
+    if remove_entry {
+        registry.remove(&target);
+    }
+
+    Ok(())
+}
+
+fn invoke_event_listeners(
+    events: &Rc<EventRegistry>,
+    target: NodeId,
+    event_type: &str,
+    capture: bool,
+    state: &Rc<RefCell<DomEventState>>,
+    event_value: &JsValue,
+    context: &mut CallContext<'_>,
+) -> Result<(), JsError> {
+    let listener_ids = {
+        let registry = events
+            .listeners
+            .try_borrow()
+            .map_err(|_| JsError::Type("DOM event registry is already borrowed".into()))?;
+
+        registry
+            .get(&target)
+            .map(|listeners| {
+                listeners
+                    .iter()
+                    .filter(|listener| {
+                        listener.event_type == event_type && listener.capture == capture
+                    })
+                    .map(|listener| listener.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    for id in listener_ids {
+        if state
+            .try_borrow()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?
+            .stop_immediate
+        {
+            break;
+        }
+
+        // Re-check the live registry so a removed listener is not invoked.
+        let listener = {
+            let registry = events
+                .listeners
+                .try_borrow()
+                .map_err(|_| JsError::Type("DOM event registry is already borrowed".into()))?;
+
+            registry
+                .get(&target)
+                .and_then(|listeners| listeners.iter().find(|listener| listener.id == id))
+                .cloned()
+        };
+
+        let Some(listener) = listener else {
+            continue;
+        };
+
+        if listener.once {
+            remove_event_listener_by_id(events, target, id)?;
+        }
+
+        context.call_value(listener.callback, vec![event_value.clone()])?;
+    }
+
+    Ok(())
 }
 
 /// Query represented by a live DOM collection.
@@ -1067,6 +1690,154 @@ fn dom_error(error: DomError) -> JsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_dispatch_runs_capture_target_and_bubble_phases_in_order() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("div");
+                let child = document.createElement("button");
+                parent.appendChild(child);
+                document.appendChild(parent);
+                let order = "";
+
+                parent.addEventListener("ping", function(event) {
+                    order = order + "parent-capture,";
+                }, true);
+                child.addEventListener("ping", function(event) {
+                    order = order + "target-capture,";
+                    if (event.target != child || event.currentTarget != child || event.eventPhase != 2) {
+                        order = order + "bad-target,";
+                    }
+                }, { capture: true });
+                child.addEventListener("ping", function(event) {
+                    order = order + "target-bubble,";
+                });
+                parent.addEventListener("ping", function(event) {
+                    order = order + "parent-bubble,";
+                });
+
+                let event = document.createEvent("Event");
+                event.initEvent("ping", true, true);
+                child.dispatchEvent(event);
+                order;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            result,
+            JsValue::String("parent-capture,target-capture,target-bubble,parent-bubble,".into())
+        );
+    }
+
+    #[test]
+    fn event_once_listener_and_cancellation_work() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let button = document.createElement("button");
+                document.appendChild(button);
+                let calls = 0;
+                function cancel(event) {
+                    calls = calls + 1;
+                    event.preventDefault();
+                }
+
+                button.addEventListener("submit", cancel, { once: true });
+                let event = document.createEvent("Event");
+                event.initEvent("submit", false, true);
+                let first = button.dispatchEvent(event);
+                event.initEvent("submit", false, true);
+                let second = button.dispatchEvent(event);
+
+                calls == 1 && first == false && second == true
+                    && event.defaultPrevented == false
+                    && event.target == button
+                    && event.currentTarget == null
+                    && event.eventPhase == 0;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn event_listener_removal_and_stop_propagation_work() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let outer = document.createElement("div");
+                let inner = document.createElement("button");
+                outer.appendChild(inner);
+                document.appendChild(outer);
+                let calls = "";
+
+                function removed(event) {
+                    calls = calls + "removed,";
+                }
+                outer.addEventListener("ping", removed);
+                outer.removeEventListener("ping", removed);
+
+                outer.addEventListener("ping", function(event) {
+                    calls = calls + "outer,";
+                });
+                inner.addEventListener("ping", function(event) {
+                    calls = calls + "inner,";
+                    event.stopPropagation();
+                });
+
+                let event = document.createEvent("Event");
+                event.initEvent("ping", true, false);
+                inner.dispatchEvent(event);
+                calls;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("inner,".into()));
+    }
+
+    #[test]
+    fn event_stop_immediate_propagation_skips_remaining_target_listeners() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let target = document.createElement("button");
+                document.appendChild(target);
+                let calls = "";
+                target.addEventListener("ping", function(event) {
+                    calls = calls + "first,";
+                    event.stopImmediatePropagation();
+                });
+                target.addEventListener("ping", function(event) {
+                    calls = calls + "second,";
+                });
+
+                let event = document.createEvent("Event");
+                event.initEvent("ping", true, false);
+                target.dispatchEvent(event);
+                calls;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("first,".into()));
+    }
 
     #[test]
     fn engine_parses_html() {
