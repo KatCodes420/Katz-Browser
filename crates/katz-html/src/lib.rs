@@ -27,6 +27,7 @@ enum Token {
         data: String,
     },
     Text(String),
+    Cdata(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +271,15 @@ fn parse_tokens_with_fragment_context(
                 system_identifier,
                 force_quirks,
             } => {
-                if structure.is_none() {
+                let already_has_doctype = document.get(root).is_some_and(|node| {
+                    node.children().iter().any(|child_id| {
+                        document.get(*child_id).is_some_and(|child| {
+                            matches!(child.kind(), katz_dom::NodeKind::DocumentType { .. })
+                        })
+                    })
+                });
+
+                if structure.is_none() && !already_has_doctype {
                     let id = document.create_document_type_with_identifiers(
                         name,
                         public_identifier,
@@ -363,7 +372,37 @@ fn parse_tokens_with_fragment_context(
                 append(&mut document, parent, id);
             }
 
+            Token::Cdata(text) => {
+                let frameset_text = text.replace('\0', "");
+                let text = if current_node_uses_foreign_content_for_character_tokens(
+                    &document,
+                    &open_elements,
+                    fragment_context_node,
+                ) {
+                    text.replace('\0', "\u{FFFD}")
+                } else {
+                    text.replace('\0', "")
+                };
+
+                if template_stack.is_empty()
+                    && !is_text_mode_element(&document, &open_elements)
+                    && !is_html_whitespace(&frameset_text)
+                {
+                    frameset_ok = false;
+                }
+
+                if !text.is_empty() {
+                    insert_text_at_appropriate_place(
+                        &mut document,
+                        &open_elements,
+                        &text,
+                        fragment_context_node,
+                    );
+                }
+            }
+
             Token::Text(text) => {
+                let frameset_text = text.replace('\0', "");
                 let mut text = if structure.is_none() {
                     let remaining = text.trim_start_matches(|character| {
                         matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
@@ -384,6 +423,20 @@ fn parse_tokens_with_fragment_context(
                     &mut structure,
                     &mut open_elements,
                 );
+
+                text = if current_node_uses_foreign_content_for_character_tokens(
+                    &document,
+                    &open_elements,
+                    fragment_context_node,
+                ) {
+                    text.replace('\0', "\u{FFFD}")
+                } else {
+                    text.replace('\0', "")
+                };
+
+                if text.is_empty() {
+                    continue;
+                }
 
                 // In an HTML fragment with an html context, the initial
                 // insertion mode is before head. Whitespace belongs before
@@ -419,9 +472,30 @@ fn parse_tokens_with_fragment_context(
                     before_head = false;
                 }
 
+                // In the document before-head mode, whitespace character
+                // tokens are ignored. They must not become head text.
+                if before_head
+                    && !in_body
+                    && fragment_context_node != Some(html)
+                    && open_elements.last() == Some(&head)
+                {
+                    let remaining = text
+                        .trim_start_matches(|character| {
+                            matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+                        })
+                        .to_owned();
+
+                    if remaining.is_empty() {
+                        continue;
+                    }
+
+                    text = remaining;
+                    before_head = false;
+                }
+
                 if template_stack.is_empty()
                     && !is_text_mode_element(&document, &open_elements)
-                    && !is_html_whitespace(&text)
+                    && !is_html_whitespace(&frameset_text)
                 {
                     frameset_ok = false;
                 }
@@ -458,6 +532,30 @@ fn parse_tokens_with_fragment_context(
                         .and_then(|id| element_tag(&document, *id))
                         == Some("colgroup")
                 {
+                    let leading_whitespace_len = text
+                        .char_indices()
+                        .find_map(|(index, character)| {
+                            (!matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                                .then_some(index)
+                        })
+                        .unwrap_or(text.len());
+
+                    if leading_whitespace_len > 0 {
+                        let colgroup = *open_elements
+                            .last()
+                            .expect("Colgroup should be on the open-elements stack");
+
+                        document
+                            .append_text_child(colgroup, &text[..leading_whitespace_len])
+                            .expect("Could not insert whitespace in colgroup");
+                    }
+
+                    text = text[leading_whitespace_len..].to_owned();
+
+                    if text.is_empty() {
+                        continue;
+                    }
+
                     open_elements.pop();
                 }
 
@@ -1594,6 +1692,7 @@ fn parse_tokens_with_fragment_context(
                         | "button"
                         | "center"
                         | "details"
+                        | "dialog"
                         | "dir"
                         | "div"
                         | "dl"
@@ -2329,6 +2428,23 @@ fn current_node_is_foreign_integration_point(
                 is_mathml_text_integration_point_element(element)
                     || is_mathml_annotation_xml_html_integration_point(element)
             },
+        )
+}
+
+fn current_node_uses_foreign_content_for_character_tokens(
+    document: &Document,
+    open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
+) -> bool {
+    let Some(element) = current_node_element(document, open_elements, fragment_context_node) else {
+        return false;
+    };
+
+    element.namespace != katz_dom::ElementNamespace::Html
+        && !current_node_is_foreign_integration_point(
+            document,
+            open_elements,
+            fragment_context_node,
         )
 }
 
@@ -3206,6 +3322,17 @@ fn handle_table_start_tag(
             "caption" | "col" | "colgroup" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
         )
     {
+        return true;
+    }
+
+    if name == "input"
+        && attributes.iter().any(|attribute| {
+            attribute.name == "type" && attribute.value.eq_ignore_ascii_case("hidden")
+        })
+    {
+        let parent = current_insertion_target(document, open_elements);
+        let input = document.create_element("input", attributes.to_vec());
+        append(document, parent, input);
         return true;
     }
 
@@ -4704,7 +4831,8 @@ fn tokenize(input: &str) -> Vec<Token> {
 }
 
 fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> Vec<Token> {
-    let chars: Vec<char> = input.chars().collect();
+    let normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
+    let chars: Vec<char> = normalized_input.chars().collect();
     let mut cursor = 0;
     let mut tokens = Vec::new();
     let mut text_mode = context.and_then(initial_tokenizer_text_mode);
@@ -4727,13 +4855,21 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 continue;
             }
 
-            match find_appropriate_end_tag(&chars, cursor, &tag_name) {
+            let appropriate_end_tag = if matches!(mode, TextMode::ScriptData) {
+                find_script_data_end_tag(&chars, cursor, &tag_name)
+            } else {
+                find_appropriate_end_tag(&chars, cursor, &tag_name)
+            };
+
+            match appropriate_end_tag {
                 Some(end) if end > cursor => {
                     let raw: String = chars[cursor..end].iter().collect();
 
                     let text = match mode {
-                        TextMode::Rcdata => decode_entities(&raw, false),
-                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => raw,
+                        TextMode::Rcdata => decode_entities(&raw, false).replace('\0', "\u{FFFD}"),
+                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => {
+                            raw.replace('\0', "\u{FFFD}")
+                        }
                     };
 
                     if !text.is_empty() {
@@ -4753,8 +4889,10 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                     let raw: String = chars[cursor..].iter().collect();
 
                     let text = match mode {
-                        TextMode::Rcdata => decode_entities(&raw, false),
-                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => raw,
+                        TextMode::Rcdata => decode_entities(&raw, false).replace('\0', "\u{FFFD}"),
+                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => {
+                            raw.replace('\0', "\u{FFFD}")
+                        }
                     };
 
                     if !text.is_empty() {
@@ -4793,6 +4931,30 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
             continue;
         }
 
+        if starts_with(&chars, cursor, "<![CDATA[")
+            && foreign_stack
+                .last()
+                .is_some_and(|(_, namespace, _, _)| *namespace != ElementNamespace::Html)
+        {
+            let content_start = cursor + "<![CDATA[".len();
+            let mut end = content_start;
+
+            while end + 2 < chars.len() && !starts_with(&chars, end, "]]>") {
+                end += 1;
+            }
+
+            if content_start < end {
+                tokens.push(Token::Cdata(chars[content_start..end].iter().collect()));
+            }
+
+            cursor = if end + 2 < chars.len() {
+                end + 3
+            } else {
+                chars.len()
+            };
+            continue;
+        }
+
         if starts_with_ascii_case(&chars, cursor, "<!") {
             cursor += 2;
             let start = cursor;
@@ -4801,7 +4963,10 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 cursor += 1;
             }
 
-            let body: String = chars[start..cursor].iter().collect();
+            let body: String = chars[start..cursor]
+                .iter()
+                .collect::<String>()
+                .replace('\0', "\u{FFFD}");
             tokens.push(Token::Comment(body));
 
             if cursor < chars.len() {
@@ -4907,6 +5072,8 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
         }
 
         if let Some((token, next)) = parse_start_tag(&chars, cursor) {
+            let mut ignore_initial_line_feed = false;
+
             if let Token::StartTag {
                 name,
                 attributes,
@@ -4950,6 +5117,9 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 } else {
                     parent_namespace
                 };
+
+                ignore_initial_line_feed = namespace == ElementNamespace::Html
+                    && matches!(name.as_str(), "pre" | "listing" | "textarea");
 
                 let adjusted_name = if namespace == ElementNamespace::Svg {
                     adjust_svg_tag_name(name).to_ascii_lowercase()
@@ -5008,6 +5178,10 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
 
             tokens.push(token);
             cursor = next;
+
+            if ignore_initial_line_feed && chars.get(cursor) == Some(&'\n') {
+                cursor += 1;
+            }
         } else {
             tokens.push(Token::Text("<".into()));
             cursor += 1;
@@ -5128,6 +5302,111 @@ fn bogus_processing_instruction_comment(
     }
 
     (Token::Comment(data), cursor)
+}
+
+fn is_appropriate_end_tag_at(chars: &[char], cursor: usize, tag_name: &str) -> bool {
+    if tag_name.is_empty()
+        || cursor + 2 + tag_name.len() > chars.len()
+        || chars[cursor] != '<'
+        || chars[cursor + 1] != '/'
+    {
+        return false;
+    }
+
+    if !chars[cursor + 2..cursor + 2 + tag_name.len()]
+        .iter()
+        .zip(tag_name.chars())
+        .all(|(actual, expected)| actual.eq_ignore_ascii_case(&expected))
+    {
+        return false;
+    }
+
+    let after_name = cursor + 2 + tag_name.len();
+
+    after_name == chars.len()
+        || matches!(
+            chars[after_name],
+            '>' | '/' | '\t' | '\n' | '\u{000C}' | '\r' | ' '
+        )
+}
+
+fn find_script_data_end_tag(chars: &[char], from: usize, tag_name: &str) -> Option<usize> {
+    if tag_name.is_empty() {
+        return None;
+    }
+
+    // 0 = Script Data, 1 = Escaped, 2 = Double Escaped.
+    let mut state = 0u8;
+    let mut cursor = from;
+
+    while cursor < chars.len() {
+        match state {
+            0 => {
+                if starts_with(chars, cursor, "<!--") {
+                    state = 1;
+                    cursor += 4;
+                } else if is_appropriate_end_tag_at(chars, cursor, tag_name) {
+                    return Some(cursor);
+                } else {
+                    cursor += 1;
+                }
+            }
+
+            1 => {
+                if starts_with_ascii_case(chars, cursor, "<script") {
+                    let after_name = cursor + "<script".len();
+
+                    if after_name == chars.len()
+                        || matches!(
+                            chars[after_name],
+                            '>' | '/' | '\t' | '\n' | '\u{000C}' | '\r' | ' '
+                        )
+                    {
+                        state = 2;
+                        cursor = after_name;
+                    } else {
+                        cursor += 1;
+                    }
+                } else if is_appropriate_end_tag_at(chars, cursor, tag_name) {
+                    return Some(cursor);
+                } else if starts_with(chars, cursor, "-->") {
+                    state = 0;
+                    cursor += 3;
+                } else {
+                    cursor += 1;
+                }
+            }
+
+            2 => {
+                if starts_with_ascii_case(chars, cursor, "</script") {
+                    let after_name = cursor + "</script".len();
+
+                    if after_name == chars.len()
+                        || matches!(
+                            chars[after_name],
+                            '>' | '/' | '\t' | '\n' | '\u{000C}' | '\r' | ' '
+                        )
+                    {
+                        // This closing tag is text in the double-escaped
+                        // state. It returns the tokenizer to escaped state.
+                        state = 1;
+                        cursor = after_name;
+                    } else {
+                        cursor += 1;
+                    }
+                } else if starts_with(chars, cursor, "-->") {
+                    state = 0;
+                    cursor += 3;
+                } else {
+                    cursor += 1;
+                }
+            }
+
+            _ => unreachable!("Unknown script tokenizer state"),
+        }
+    }
+
+    None
 }
 
 fn find_appropriate_end_tag(chars: &[char], from: usize, tag_name: &str) -> Option<usize> {
@@ -6498,5 +6777,371 @@ mod native_fragment_regression_tests {
             .unwrap();
 
         assert_eq!(span.tag_name, "span");
+    }
+}
+
+#[cfg(test)]
+mod null_character_and_cdata_tests {
+    use super::{
+        Token, TokenizerContext, parse, parse_fragment_native, tokenize, tokenize_with_context,
+    };
+    use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
+
+    fn first_root_text(document: &Document) -> String {
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let first = *root.children().first().expect("Text node should exist");
+
+        match document.get(first).expect("Root child should exist").kind() {
+            NodeKind::Text(text) => text.clone(),
+            other => panic!("Expected a root text node, got {other:?}"),
+        }
+    }
+
+    fn collect_text(document: &Document, id: NodeId, output: &mut Vec<String>) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+
+        if let NodeKind::Text(text) = node.kind() {
+            output.push(text.clone());
+        }
+
+        for child in node.children() {
+            collect_text(document, *child, output);
+        }
+
+        if let Some(fragment) = node.element().and_then(|element| element.template_contents) {
+            collect_text(document, fragment, output);
+        }
+    }
+
+    #[test]
+    fn text_modes_replace_null_characters() {
+        for tag_name in ["title", "textarea", "style", "xmp", "script", "plaintext"] {
+            let context = TokenizerContext {
+                namespace: ElementNamespace::Html,
+                tag_name,
+            };
+            let tokens = tokenize_with_context("a\0b", Some(context));
+
+            assert!(
+                matches!(tokens.first(), Some(Token::Text(text)) if text == "a\u{FFFD}b"),
+                "wrong NUL handling for {tag_name}: {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_data_context_ignores_null_characters() {
+        let document = parse_fragment_native("\0filler\0text", ElementNamespace::Html, "div");
+
+        assert_eq!(first_root_text(&document), "fillertext");
+    }
+
+    #[test]
+    fn foreign_data_context_replaces_null_characters() {
+        let document = parse_fragment_native("\0filler\0text", ElementNamespace::Svg, "path");
+
+        assert_eq!(first_root_text(&document), "\u{FFFD}filler\u{FFFD}text");
+    }
+
+    #[test]
+    fn svg_and_mathml_character_integration_points_ignore_nulls() {
+        let svg_title = parse_fragment_native("\0filler\0text", ElementNamespace::Svg, "title");
+        assert_eq!(first_root_text(&svg_title), "fillertext");
+
+        let math_text = parse_fragment_native("\0filler\0text", ElementNamespace::MathMl, "ms");
+        assert_eq!(first_root_text(&math_text), "fillertext");
+    }
+
+    #[test]
+    fn mathml_annotation_xml_character_data_replaces_nulls() {
+        let document = parse_fragment_native("\0x", ElementNamespace::MathMl, "annotation-xml");
+
+        assert_eq!(first_root_text(&document), "\u{FFFD}x");
+    }
+
+    #[test]
+    fn foreign_cdata_is_text_and_input_newlines_are_normalized() {
+        let document = parse("<svg><![CDATA[foo\rbar]]></svg>");
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let mut text_nodes = Vec::new();
+
+        for child in root.children() {
+            collect_text(&document, *child, &mut text_nodes);
+        }
+
+        assert!(text_nodes.iter().any(|text| text == "foo\nbar"));
+    }
+
+    #[test]
+    fn foreign_fragment_cdata_replaces_null_characters() {
+        let document =
+            parse_fragment_native("<![CDATA[\0filler\0text]]>", ElementNamespace::Svg, "path");
+
+        assert_eq!(first_root_text(&document), "\u{FFFD}filler\u{FFFD}text");
+    }
+
+    #[test]
+    fn bogus_markup_declaration_comments_replace_null_characters() {
+        let tokens = tokenize("<!\0>");
+
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Comment(text)) if text == "\u{FFFD}"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod html_recovery_edge_tests {
+    use super::{Token, element_tag, parse, tokenize};
+    use katz_dom::{Document, NodeId, NodeKind};
+
+    fn collect_text(document: &Document, id: NodeId, output: &mut Vec<String>) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+
+        if let NodeKind::Text(text) = node.kind() {
+            output.push(text.clone());
+        }
+
+        for child in node.children() {
+            collect_text(document, *child, output);
+        }
+    }
+
+    #[test]
+    fn pre_listing_and_textarea_skip_their_initial_line_feed() {
+        for input in [
+            "<pre>\r\nA</pre>",
+            "<listing>\rA</listing>",
+            "<textarea>\nA</textarea>",
+        ] {
+            let tokens = tokenize(input);
+            assert!(
+                matches!(
+                    tokens.iter().find(|token| matches!(token, Token::Text(_))),
+                    Some(Token::Text(text)) if text == "A"
+                ),
+                "initial LF was not skipped for {input:?}: {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_double_escaped_end_tag_does_not_close_script() {
+        let tokens = tokenize("<script><!--<script></script></script>");
+
+        assert!(
+            matches!(
+                tokens.iter().find(|token| matches!(token, Token::Text(_))),
+                Some(Token::Text(text)) if text == "<!--<script></script>"
+            ),
+            "double-escaped script content was closed too early: {tokens:?}"
+        );
+
+        assert!(matches!(
+            tokens.last(),
+            Some(Token::EndTag(name)) if name == "script"
+        ));
+    }
+
+    #[test]
+    fn script_double_escape_handles_type_data_attribute() {
+        let tokens = tokenize("<script type=\"data\"><!--<script></script></script>");
+
+        assert!(
+            matches!(
+                tokens.iter().find(|token| matches!(token, Token::Text(_))),
+                Some(Token::Text(text)) if text == "<!--<script></script>"
+            ),
+            "double-escaped script with type=data closed too early: {tokens:?}"
+        );
+
+        assert!(matches!(
+            tokens.last(),
+            Some(Token::EndTag(name)) if name == "script"
+        ));
+    }
+
+    #[test]
+    fn nul_only_foreign_text_does_not_disable_frameset() {
+        let document = parse("<svg>\0</svg><frameset></frameset>");
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let html_id = *root.children().first().expect("HTML should exist");
+        let html = document.get(html_id).expect("HTML should exist");
+
+        let child_tags = html
+            .children()
+            .iter()
+            .filter_map(|id| document.get(*id))
+            .filter_map(|node| node.element())
+            .map(|element| element.tag_name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(child_tags, vec!["head", "frameset"]);
+    }
+
+    #[test]
+    fn non_null_foreign_text_after_nul_disables_frameset() {
+        let document = parse("<svg>\0a</svg><frameset></frameset>");
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let html_id = *root.children().first().expect("HTML should exist");
+        let html = document.get(html_id).expect("HTML should exist");
+
+        let body_id = *html.children().get(1).expect("Body should exist");
+        let body = document.get(body_id).expect("Body should exist");
+
+        assert_eq!(
+            body.element().map(|element| element.tag_name.as_str()),
+            Some("body")
+        );
+
+        let svg_id = *body.children().first().expect("SVG should exist");
+        let svg = document.get(svg_id).expect("SVG should exist");
+        let text_id = *svg.children().first().expect("SVG text should exist");
+
+        assert!(matches!(
+            document.get(text_id).unwrap().kind(),
+            NodeKind::Text(text) if text == "\u{FFFD}a"
+        ));
+    }
+
+    #[test]
+    fn nul_only_foreign_cdata_does_not_disable_frameset() {
+        let document = parse("<svg><![CDATA[\0]]></svg><frameset></frameset>");
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let html_id = *root.children().first().expect("HTML should exist");
+        let html = document.get(html_id).expect("HTML should exist");
+
+        let child_tags = html
+            .children()
+            .iter()
+            .filter_map(|id| document.get(*id))
+            .filter_map(|node| node.element())
+            .map(|element| element.tag_name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(child_tags, vec!["head", "frameset"]);
+    }
+
+    #[test]
+    fn dialog_end_tag_closes_nested_paragraph_before_following_text() {
+        let document = parse("<!doctype html><dialog><p>foo</dialog>bar");
+
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let html_id = *root
+            .children()
+            .iter()
+            .find(|id| element_tag(&document, **id) == Some("html"))
+            .expect("HTML should exist");
+        let html = document.get(html_id).expect("HTML should exist");
+        let body_id = *html
+            .children()
+            .iter()
+            .find(|id| element_tag(&document, **id) == Some("body"))
+            .expect("Body should exist");
+        let body = document.get(body_id).expect("Body should exist");
+
+        assert_eq!(body.children().len(), 2);
+
+        let dialog_id = body.children()[0];
+        assert_eq!(element_tag(&document, dialog_id), Some("dialog"));
+
+        assert!(matches!(
+            document.get(body.children()[1]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == "bar"
+        ));
+
+        let dialog = document.get(dialog_id).expect("Dialog should exist");
+        let paragraph_id = *dialog.children().first().expect("Paragraph should exist");
+        assert_eq!(element_tag(&document, paragraph_id), Some("p"));
+
+        let paragraph = document.get(paragraph_id).expect("Paragraph should exist");
+        assert!(matches!(
+            document.get(paragraph.children()[0]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == "foo"
+        ));
+    }
+
+    #[test]
+    fn hidden_input_in_table_stays_in_table_while_other_input_is_foster_parented() {
+        let document = parse("<table><form><input type=hidden><input></form><div></div></table>");
+
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let html_id = *root.children().first().expect("HTML should exist");
+        let html = document.get(html_id).expect("HTML should exist");
+        let body_id = *html.children().get(1).expect("Body should exist");
+        let body = document.get(body_id).expect("Body should exist");
+
+        let body_tags = body
+            .children()
+            .iter()
+            .map(|id| element_tag(&document, *id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(body_tags, vec![Some("input"), Some("div"), Some("table")]);
+
+        let table_id = body.children()[2];
+        let table = document.get(table_id).expect("Table should exist");
+
+        let table_tags = table
+            .children()
+            .iter()
+            .map(|id| element_tag(&document, *id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(table_tags, vec![Some("form"), Some("input")]);
+
+        let hidden_id = table.children()[1];
+        let hidden = document.get(hidden_id).expect("Hidden input should exist");
+        assert!(hidden.element().is_some_and(|element| {
+            element.attributes.iter().any(|attribute| {
+                attribute.name == "type" && attribute.value.eq_ignore_ascii_case("hidden")
+            })
+        }));
+    }
+
+    #[test]
+    fn mathml_annotation_xml_html_encoding_ignores_null_characters() {
+        let document =
+            parse("<math><annotation-xml encoding=\"text/html\">\0x</annotation-xml></math>");
+
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+        let mut text_nodes = Vec::new();
+
+        for child in root.children() {
+            collect_text(&document, *child, &mut text_nodes);
+        }
+
+        assert!(
+            text_nodes.iter().any(|text| text == "x"),
+            "HTML integration-point text should not retain or replace NUL: {text_nodes:?}"
+        );
+
+        assert!(
+            text_nodes
+                .iter()
+                .all(|text| !text.contains('\0') && !text.contains('\u{FFFD}')),
+            "Unexpected NUL or replacement character: {text_nodes:?}"
+        );
     }
 }

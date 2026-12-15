@@ -43,7 +43,12 @@ fn compares_wpt_tree_construction_fixtures() {
     let mut failed = 0usize;
     let mut skipped = 0usize;
     let mut total = 0usize;
+    let mut fragment_passed = 0usize;
+    let mut fragment_failed = 0usize;
+    let mut document_passed = 0usize;
+    let mut document_failed = 0usize;
     let mut diagnostics = Vec::new();
+    let mut fragment_diagnostics = Vec::new();
 
     for filename in files.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         // Only accept filenames, not arbitrary paths.
@@ -57,6 +62,12 @@ fn compares_wpt_tree_construction_fixtures() {
 
         let cases = parse_fixture_file(&source);
 
+        let mut file_fragment_passed = 0usize;
+        let mut file_fragment_failed = 0usize;
+        let mut file_document_passed = 0usize;
+        let mut file_document_failed = 0usize;
+        let mut file_skipped = 0usize;
+
         println!("{filename}: {} cases found", cases.len());
 
         for (case_index, case) in cases.iter().enumerate() {
@@ -64,6 +75,7 @@ fn compares_wpt_tree_construction_fixtures() {
 
             if let Some(reason) = &case.unsupported {
                 skipped += 1;
+                file_skipped += 1;
 
                 if diagnostics.len() < 12 {
                     diagnostics.push(format!(
@@ -82,8 +94,35 @@ fn compares_wpt_tree_construction_fixtures() {
 
             if actual_tree == case.expected_tree {
                 passed += 1;
+
+                if case.fragment_context.is_some() {
+                    fragment_passed += 1;
+                    file_fragment_passed += 1;
+                } else {
+                    document_passed += 1;
+                    file_document_passed += 1;
+                }
             } else {
                 failed += 1;
+
+                if case.fragment_context.is_some() {
+                    fragment_failed += 1;
+                    file_fragment_failed += 1;
+                } else {
+                    document_failed += 1;
+                    file_document_failed += 1;
+                }
+
+                if case.fragment_context.is_some() && fragment_diagnostics.len() < 50 {
+                    fragment_diagnostics.push(format!(
+                        "\nFRAGMENT FAILED {filename} case {}\nDescription: {}\nContext: {:?}\nInput: {:?}\n{}",
+                        case_index + 1,
+                        case.description,
+                        case.fragment_context,
+                        case.input,
+                        first_difference(&case.expected_tree, &actual_tree)
+                    ));
+                }
 
                 if diagnostics.len() < 12 {
                     diagnostics.push(format!(
@@ -96,6 +135,10 @@ fn compares_wpt_tree_construction_fixtures() {
                 }
             }
         }
+
+        println!(
+            "{filename}: fragments {file_fragment_passed} passed /              {file_fragment_failed} failed; documents {file_document_passed}              passed / {file_document_failed} failed; skipped {file_skipped}"
+        );
     }
 
     println!("\n========== KATZ WPT TREE RESULTS ==========");
@@ -103,9 +146,16 @@ fn compares_wpt_tree_construction_fixtures() {
     println!("Passed:       {passed}");
     println!("Failed:       {failed}");
     println!("Skipped:      {skipped}");
+    println!("Fragment cases: {fragment_passed} passed, {fragment_failed} failed");
+    println!("Document cases: {document_passed} passed, {document_failed} failed");
     println!("============================================");
 
     for diagnostic in diagnostics {
+        println!("{diagnostic}");
+    }
+
+    println!("\n========== FRAGMENT FAILURE DETAILS ==========");
+    for diagnostic in fragment_diagnostics {
         println!("{diagnostic}");
     }
 
