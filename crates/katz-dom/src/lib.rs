@@ -473,6 +473,110 @@ impl Document {
         Ok(())
     }
 
+    /// Insert a node before a reference child, expanding DocumentFragments.
+    ///
+    /// All fragment children are validated before either tree is mutated.
+    pub fn insert_node_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), DomError> {
+        let (parent_kind, destination_children) = {
+            let parent_node = self
+                .nodes
+                .get(parent.0)
+                .ok_or(DomError::InvalidNode(parent))?;
+            (parent_node.kind.clone(), parent_node.children.clone())
+        };
+
+        if !matches!(
+            parent_kind,
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+        ) {
+            return Err(DomError::CannotContainChildren(parent));
+        }
+
+        let child_kind = self
+            .nodes
+            .get(child.0)
+            .ok_or(DomError::InvalidNode(child))?
+            .kind
+            .clone();
+
+        match child_kind {
+            NodeKind::Document => Err(DomError::DocumentCannotBeChild),
+
+            NodeKind::DocumentFragment => {
+                if parent == child {
+                    return Err(DomError::Cycle);
+                }
+
+                let fragment_children = self.nodes[child.0].children.clone();
+
+                let insertion_position = match before {
+                    Some(reference) => {
+                        let reference_node = self
+                            .nodes
+                            .get(reference.0)
+                            .ok_or(DomError::InvalidNode(reference))?;
+
+                        if reference_node.parent != Some(parent)
+                            || !destination_children.contains(&reference)
+                        {
+                            return Err(DomError::NotAChild(reference));
+                        }
+
+                        destination_children
+                            .iter()
+                            .position(|id| *id == reference)
+                            .ok_or(DomError::NotAChild(reference))?
+                    }
+                    None => destination_children.len(),
+                };
+
+                for fragment_child in &fragment_children {
+                    let child_node = self
+                        .nodes
+                        .get(fragment_child.0)
+                        .ok_or(DomError::InvalidNode(*fragment_child))?;
+
+                    if child_node.parent != Some(child) {
+                        return Err(DomError::NotAChild(*fragment_child));
+                    }
+
+                    if matches!(
+                        child_node.kind,
+                        NodeKind::Document | NodeKind::DocumentFragment
+                    ) {
+                        return Err(DomError::DocumentFragmentCannotBeChild);
+                    }
+
+                    let mut ancestor = Some(parent);
+                    while let Some(current) = ancestor {
+                        if current == *fragment_child {
+                            return Err(DomError::Cycle);
+                        }
+                        ancestor = self.nodes[current.0].parent;
+                    }
+                }
+
+                self.nodes[child.0].children.clear();
+
+                for (offset, fragment_child) in fragment_children.into_iter().enumerate() {
+                    self.nodes[parent.0]
+                        .children
+                        .insert(insertion_position + offset, fragment_child);
+                    self.nodes[fragment_child.0].parent = Some(parent);
+                }
+
+                Ok(())
+            }
+
+            _ => self.move_child_before(parent, child, before),
+        }
+    }
+
     /// Move an existing node into `parent`, placing it immediately before
     /// `before`. When `before` is None, move it to the end of the children.
     ///

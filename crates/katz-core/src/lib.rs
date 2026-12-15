@@ -16,7 +16,7 @@ pub struct KatzEngine;
 struct DomEnvironment {
     document: RefCell<Document>,
     nodes: RefCell<HashMap<NodeId, Weak<DomNode>>>,
-    node_lists: RefCell<HashMap<NodeId, Weak<DomNodeList>>>,
+    collections: RefCell<HashMap<(NodeId, CollectionQuery), Weak<DomCollection>>>,
 }
 
 /// A JavaScript runtime connected to one shared Katz DOM document.
@@ -83,7 +83,7 @@ impl KatzEngine {
         let environment = Rc::new(DomEnvironment {
             document: RefCell::new(document),
             nodes: RefCell::new(HashMap::new()),
-            node_lists: RefCell::new(HashMap::new()),
+            collections: RefCell::new(HashMap::new()),
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -155,7 +155,9 @@ impl HostObject for DomNode {
                 Some(id) => wrap_node(&self.environment, id),
                 None => Ok(JsValue::Null),
             },
-            "childNodes" => wrap_node_list(&self.environment, self.id),
+            "childNodes" => {
+                wrap_collection(&self.environment, self.id, CollectionQuery::ChildNodes)
+            }
             "nextSibling" => match sibling_id(&self.environment, self.id, true)? {
                 Some(id) => wrap_node(&self.environment, id),
                 None => Ok(JsValue::Null),
@@ -202,6 +204,37 @@ impl HostObject for DomNode {
                 }
             }
 
+            "getElementsByTagName"
+                if matches!(&kind, NodeKind::Document | NodeKind::Element(_)) =>
+            {
+                let environment = self.environment.clone();
+                let root = self.id;
+                Ok(JsValue::native_function(
+                    "getElementsByTagName",
+                    move |arguments| {
+                        let tag_name = argument_string(arguments, 0, "getElementsByTagName")?;
+                        wrap_collection(&environment, root, CollectionQuery::TagName(tag_name))
+                    },
+                ))
+            }
+            "getElementsByClassName"
+                if matches!(&kind, NodeKind::Document | NodeKind::Element(_)) =>
+            {
+                let environment = self.environment.clone();
+                let root = self.id;
+                Ok(JsValue::native_function(
+                    "getElementsByClassName",
+                    move |arguments| {
+                        let class_name = argument_string(arguments, 0, "getElementsByClassName")?;
+                        wrap_collection(
+                            &environment,
+                            root,
+                            CollectionQuery::ClassName(class_tokens(&class_name)),
+                        )
+                    },
+                ))
+            }
+
             "id" | "className" if matches!(&kind, NodeKind::Element(_)) => {
                 let name = if property == "id" { "id" } else { "class" };
                 Ok(JsValue::String(
@@ -230,6 +263,31 @@ impl HostObject for DomNode {
                         let text = argument_string(arguments, 0, "createTextNode")?;
                         let mut document = borrow_document_mut(&environment)?;
                         let id = document.create_text(text);
+                        drop(document);
+                        wrap_node(&environment, id)
+                    },
+                ))
+            }
+            "createComment" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+                Ok(JsValue::native_function(
+                    "createComment",
+                    move |arguments| {
+                        let text = argument_string(arguments, 0, "createComment")?;
+                        let mut document = borrow_document_mut(&environment)?;
+                        let id = document.create_comment(text);
+                        drop(document);
+                        wrap_node(&environment, id)
+                    },
+                ))
+            }
+            "createDocumentFragment" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+                Ok(JsValue::native_function(
+                    "createDocumentFragment",
+                    move |_arguments| {
+                        let mut document = borrow_document_mut(&environment)?;
+                        let id = document.create_document_fragment();
                         drop(document);
                         wrap_node(&environment, id)
                     },
@@ -283,7 +341,7 @@ impl HostObject for DomNode {
                     let child_value = required_argument(arguments, 0, "appendChild")?.clone();
                     let child_id = node_id_from_value(&child_value, &parent.environment)?;
                     borrow_document_mut(&parent.environment)?
-                        .move_child_before(parent.id, child_id, None)
+                        .insert_node_before(parent.id, child_id, None)
                         .map_err(dom_error)?;
                     Ok(child_value)
                 }))
@@ -310,7 +368,7 @@ impl HostObject for DomNode {
                     };
 
                     borrow_document_mut(&parent.environment)?
-                        .move_child_before(parent.id, child_id, before_id)
+                        .insert_node_before(parent.id, child_id, before_id)
                         .map_err(dom_error)?;
                     Ok(child_value)
                 }))
@@ -330,7 +388,7 @@ impl HostObject for DomNode {
                     // This validates that oldChild belongs to this parent.
                     // It is also a no-op when newChild and oldChild are identical.
                     document
-                        .move_child_before(parent.id, new_id, Some(old_id))
+                        .insert_node_before(parent.id, new_id, Some(old_id))
                         .map_err(dom_error)?;
 
                     if new_id != old_id {
@@ -448,47 +506,47 @@ impl HostObject for DomNode {
     }
 }
 
-/// A live, cached NodeList view over one node's current children.
-#[derive(Clone, Debug)]
-struct DomNodeList {
-    environment: Rc<DomEnvironment>,
-    parent: NodeId,
+/// Query represented by a live DOM collection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CollectionQuery {
+    ChildNodes,
+    TagName(String),
+    ClassName(Vec<String>),
 }
 
-impl HostObject for DomNodeList {
+/// A cached live collection. Its contents are recalculated on every read.
+#[derive(Clone, Debug)]
+struct DomCollection {
+    environment: Rc<DomEnvironment>,
+    root: NodeId,
+    query: CollectionQuery,
+}
+
+impl HostObject for DomCollection {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 
     fn get(&self, property: &str) -> Result<JsValue, JsError> {
         match property {
-            "length" => {
-                let document = borrow_document(&self.environment)?;
-                let length = document
-                    .get(self.parent)
-                    .ok_or_else(|| JsError::Type("Invalid NodeList parent".into()))?
-                    .children()
-                    .len();
-
-                Ok(JsValue::Number(length as f64))
-            }
+            "length" => Ok(JsValue::Number(
+                collection_node_ids(&self.environment, self.root, &self.query)?.len() as f64,
+            )),
             "item" => {
-                let list = self.clone();
+                let collection = self.clone();
                 Ok(JsValue::native_function("item", move |arguments| {
                     let Some(index) = optional_index_argument(arguments)? else {
                         return Ok(JsValue::Null);
                     };
 
-                    let document = borrow_document(&list.environment)?;
-                    let child = document
-                        .get(list.parent)
-                        .and_then(|parent| parent.children().get(index))
-                        .copied();
+                    let nodes = collection_node_ids(
+                        &collection.environment,
+                        collection.root,
+                        &collection.query,
+                    )?;
 
-                    drop(document);
-
-                    match child {
-                        Some(id) => wrap_node(&list.environment, id),
+                    match nodes.get(index).copied() {
+                        Some(id) => wrap_node(&collection.environment, id),
                         None => Ok(JsValue::Null),
                     }
                 }))
@@ -498,20 +556,13 @@ impl HostObject for DomNodeList {
                     return Ok(JsValue::Undefined);
                 };
 
-                // Only canonical decimal index properties are indexed entries.
                 if index.to_string() != property {
                     return Ok(JsValue::Undefined);
                 }
 
-                let document = borrow_document(&self.environment)?;
-                let child = document
-                    .get(self.parent)
-                    .and_then(|parent| parent.children().get(index))
-                    .copied();
+                let nodes = collection_node_ids(&self.environment, self.root, &self.query)?;
 
-                drop(document);
-
-                match child {
+                match nodes.get(index).copied() {
                     Some(id) => wrap_node(&self.environment, id),
                     None => Ok(JsValue::Undefined),
                 }
@@ -521,39 +572,139 @@ impl HostObject for DomNodeList {
 
     fn set(&self, property: &str, _value: JsValue) -> Result<(), JsError> {
         Err(JsError::Type(format!(
-            "NodeList property '{property}' is read-only"
+            "DOM collection property '{property}' is read-only"
         )))
     }
 }
 
-fn wrap_node_list(environment: &Rc<DomEnvironment>, parent: NodeId) -> Result<JsValue, JsError> {
-    let mut lists = environment
-        .node_lists
+fn wrap_collection(
+    environment: &Rc<DomEnvironment>,
+    root: NodeId,
+    query: CollectionQuery,
+) -> Result<JsValue, JsError> {
+    let mut collections = environment
+        .collections
         .try_borrow_mut()
-        .map_err(|_| JsError::Type("NodeList registry is already borrowed".into()))?;
+        .map_err(|_| JsError::Type("DOM collection registry is already borrowed".into()))?;
 
-    if let Some(existing) = lists.get(&parent).and_then(Weak::upgrade) {
+    let key = (root, query.clone());
+
+    if let Some(existing) = collections.get(&key).and_then(Weak::upgrade) {
         return Ok(JsValue::HostObject(existing));
     }
 
-    let list = Rc::new(DomNodeList {
+    let collection = Rc::new(DomCollection {
         environment: environment.clone(),
-        parent,
+        root,
+        query,
     });
 
-    lists.insert(parent, Rc::downgrade(&list));
-    Ok(JsValue::HostObject(list))
+    collections.insert(key, Rc::downgrade(&collection));
+    Ok(JsValue::HostObject(collection))
 }
 
 fn optional_index_argument(arguments: &[JsValue]) -> Result<Option<usize>, JsError> {
-    let value = required_argument(arguments, 0, "item")?;
-    let number = value.to_number();
+    let Some(value) = arguments.first() else {
+        return Ok(None);
+    };
 
+    if matches!(value, JsValue::Null | JsValue::Undefined) {
+        return Ok(None);
+    }
+
+    let number = value.to_number();
     if !number.is_finite() || number < 0.0 {
         return Ok(None);
     }
 
-    Ok(Some(number as usize))
+    let integer = number.trunc();
+    if integer >= usize::MAX as f64 {
+        return Ok(None);
+    }
+
+    Ok(Some(integer as usize))
+}
+
+fn class_tokens(value: &str) -> Vec<String> {
+    value
+        .split(is_html_space)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_html_space(character: char) -> bool {
+    matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+}
+
+fn collection_node_ids(
+    environment: &Rc<DomEnvironment>,
+    root: NodeId,
+    query: &CollectionQuery,
+) -> Result<Vec<NodeId>, JsError> {
+    let document = borrow_document(environment)?;
+    let root_node = document
+        .get(root)
+        .ok_or_else(|| JsError::Type("Invalid DOM collection root".into()))?;
+
+    if matches!(query, CollectionQuery::ChildNodes) {
+        return Ok(root_node.children().to_vec());
+    }
+
+    let mut pending = root_node
+        .children()
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>();
+    let mut matches = Vec::new();
+
+    while let Some(current) = pending.pop() {
+        let node = document
+            .get(current)
+            .ok_or_else(|| JsError::Type("Invalid DOM collection child".into()))?;
+
+        let matched = match query {
+            CollectionQuery::ChildNodes => false,
+            CollectionQuery::TagName(wanted) => node.element().is_some_and(|element| {
+                wanted == "*"
+                    || if element.namespace == ElementNamespace::Html {
+                        element.tag_name.eq_ignore_ascii_case(wanted)
+                    } else {
+                        element.tag_name == *wanted
+                    }
+            }),
+            CollectionQuery::ClassName(wanted) => {
+                if wanted.is_empty() {
+                    false
+                } else {
+                    node.element().is_some_and(|element| {
+                        let Some(attribute) = element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name == "class")
+                        else {
+                            return false;
+                        };
+
+                        let present = attribute.value.split(is_html_space).collect::<Vec<_>>();
+
+                        wanted
+                            .iter()
+                            .all(|class_name| present.contains(&class_name.as_str()))
+                    })
+                }
+            }
+        };
+
+        if matched {
+            matches.push(current);
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    Ok(matches)
 }
 
 fn parent_element_id(
@@ -1101,6 +1252,116 @@ mod tests {
                     && parent.firstChild == child
                     && parent.childNodes.length == 1;
                 "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn tag_and_class_collections_are_live_and_preserve_node_identity() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let root = document.createElement("section");
+                let first = document.createElement("p");
+                first.className = "tile selected";
+                root.appendChild(first);
+                document.appendChild(root);
+
+                let tags = root.getElementsByTagName("p");
+                let tiles = root.getElementsByClassName("tile");
+                let cachedFirst = tags.item(0);
+
+                let second = document.createElement("p");
+                second.className = "tile";
+                root.appendChild(second);
+
+                tags.length == 2
+                    && tags[1] == second
+                    && tags.item(0) == cachedFirst
+                    && tiles.length == 2
+                    && document.getElementsByClassName("selected").length == 1
+                    && root.getElementsByTagName("*").length == 2;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn comments_and_document_fragments_are_created_and_inserted_correctly() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("main");
+                let tail = document.createElement("footer");
+                parent.appendChild(tail);
+                document.appendChild(parent);
+
+                let fragment = document.createDocumentFragment();
+                let first = document.createElement("p");
+                let comment = document.createComment("marker");
+                fragment.appendChild(first);
+                fragment.appendChild(comment);
+                parent.insertBefore(fragment, tail);
+
+                let replacement = document.createDocumentFragment();
+                let strong = document.createElement("strong");
+                replacement.appendChild(strong);
+                let removed = parent.replaceChild(replacement, first);
+
+                removed == first
+                    && fragment.childNodes.length == 0
+                    && replacement.childNodes.length == 0
+                    && parent.childNodes.length == 3
+                    && parent.childNodes[0] == strong
+                    && parent.childNodes[1] == comment
+                    && parent.childNodes[2] == tail
+                    && comment.nodeType == 8
+                    && comment.data == "marker";
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn fragment_insertion_rejects_cycles_without_partially_moving_children() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        browser
+            .evaluate(
+                r#"
+                let fragment = document.createDocumentFragment();
+                let child = document.createElement("section");
+                let parent = document.createElement("main");
+                fragment.appendChild(child);
+                child.appendChild(parent);
+                "#,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            browser.evaluate("parent.appendChild(fragment);"),
+            Err(JsError::Type(_))
+        ));
+
+        let result = browser
+            .evaluate(
+                "fragment.childNodes.length == 1 \
+                 && fragment.firstChild == child \
+                 && child.firstChild == parent \
+                 && parent.childNodes.length == 0;",
             )
             .unwrap();
 
