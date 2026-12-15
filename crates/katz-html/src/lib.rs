@@ -923,11 +923,16 @@ fn parse_tokens_with_fragment_context(
                 }
 
                 if after_body || after_after_body {
-                    // Reprocess character tokens using the in-body rules,
-                    // including whitespace.
-                    after_body = false;
-                    after_after_body = false;
-                    open_elements = vec![root, html, body];
+                    // Keep malformed descendants when the body is still open.
+                    // If recovery left the head on top, restore the body stack.
+                    if !open_elements.contains(&body) {
+                        open_elements = vec![root, html, body];
+                    }
+
+                    if !is_html_whitespace(&text) {
+                        after_body = false;
+                        after_after_body = false;
+                    }
                 }
 
                 // In the document after-head insertion mode, whitespace
@@ -1263,7 +1268,12 @@ fn parse_tokens_with_fragment_context(
                 if (after_body || after_after_body) && name != "html" {
                     after_body = false;
                     after_after_body = false;
-                    open_elements = vec![root, html, body];
+
+                    // Preserve descendants if the body is already on the stack.
+                    // Otherwise, recover from an earlier malformed head state.
+                    if !open_elements.contains(&body) {
+                        open_elements = vec![root, html, body];
+                    }
                 }
 
                 if name == "frameset" {
@@ -2062,22 +2072,25 @@ fn parse_tokens_with_fragment_context(
                     continue;
                 }
 
+                let reprocessing_after_body = after_body || after_after_body;
+
                 if after_after_body {
                     if name == "html" {
                         continue;
                     }
 
                     after_after_body = false;
-                    open_elements = vec![root, html, body];
                 } else if after_body {
                     if name == "html" {
                         after_body = false;
                         after_after_body = true;
-                        open_elements = vec![root, html];
                         continue;
                     }
 
                     after_body = false;
+                }
+
+                if reprocessing_after_body && !open_elements.contains(&body) {
                     open_elements = vec![root, html, body];
                 }
 
@@ -2195,7 +2208,6 @@ fn parse_tokens_with_fragment_context(
                         in_body = true;
                         after_body = true;
                         after_after_body = false;
-                        open_elements = vec![root, html];
                         continue;
                     }
 
@@ -2203,7 +2215,6 @@ fn parse_tokens_with_fragment_context(
                         in_body = true;
                         after_body = false;
                         after_after_body = true;
-                        open_elements = vec![root, html];
                         continue;
                     }
 

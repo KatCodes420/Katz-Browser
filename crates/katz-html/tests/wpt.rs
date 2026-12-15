@@ -324,8 +324,30 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
                     found_document = true;
                     index += 1;
 
-                    while index < lines.len() && !lines[index].is_empty() {
-                        expected_lines.push(lines[index]);
+                    // Preserve blank lines inside multiline quoted text nodes.
+                    let mut inside_multiline_text_node = false;
+
+                    while index < lines.len() {
+                        let line = lines[index];
+                        let text_node_line = line.strip_prefix('|').map(str::trim_start);
+                        let starts_text_node =
+                            text_node_line.is_some_and(|tree_line| tree_line.starts_with('"'));
+
+                        if line.is_empty() && !inside_multiline_text_node {
+                            break;
+                        }
+
+                        if inside_multiline_text_node {
+                            if line.ends_with('"') {
+                                inside_multiline_text_node = false;
+                            }
+                        } else if text_node_line.is_some_and(|tree_line| {
+                            tree_line == "\"" || (starts_text_node && !tree_line.ends_with('"'))
+                        }) {
+                            inside_multiline_text_node = true;
+                        }
+
+                        expected_lines.push(line);
                         index += 1;
                     }
 
@@ -354,6 +376,18 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
     }
 
     cases
+}
+
+#[test]
+fn fixture_parser_preserves_blank_lines_inside_multiline_text_nodes() {
+    let source = "#data\nx\n#errors\n#document\n| <html>\n|   <body>\n|     \"\n\n\"\n";
+    let cases = parse_fixture_file(source);
+
+    assert_eq!(cases.len(), 1);
+    assert_eq!(
+        cases[0].expected_tree,
+        "| <html>\n|   <body>\n|     \"\n\n\""
+    );
 }
 
 fn is_metadata_marker(line: &str) -> bool {
