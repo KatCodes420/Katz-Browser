@@ -469,9 +469,11 @@ fn parse_tokens_with_fragment_context(
                         .append_text_child(body, &text[leading_whitespace_len..])
                         .expect("Invalid body text insertion");
                 } else if !text.is_empty() {
-                    let whitespace_in_table =
-                        current_node_is_table_target(&document, &open_elements)
-                            && is_html_whitespace(&text);
+                    let whitespace_in_table = current_node_is_table_target(
+                        &document,
+                        &open_elements,
+                        fragment_context_node,
+                    ) && is_html_whitespace(&text);
 
                     if in_body
                         && !is_text_mode_element(&document, &open_elements)
@@ -481,10 +483,16 @@ fn parse_tokens_with_fragment_context(
                             &mut document,
                             &mut open_elements,
                             &mut active_formatting_elements,
+                            fragment_context_node,
                         );
                     }
 
-                    insert_text_at_appropriate_place(&mut document, &open_elements, &text);
+                    insert_text_at_appropriate_place(
+                        &mut document,
+                        &open_elements,
+                        &text,
+                        fragment_context_node,
+                    );
                 }
             }
 
@@ -497,6 +505,7 @@ fn parse_tokens_with_fragment_context(
                     &document,
                     &open_elements,
                     &name,
+                    fragment_context_node,
                 );
 
                 let name = if name == "image" && !current_is_foreign_content {
@@ -525,13 +534,22 @@ fn parse_tokens_with_fragment_context(
                     &document,
                     &open_elements,
                     &name,
+                    fragment_context_node,
                 );
 
                 if current_is_foreign_content {
                     if is_foreign_breakout_start_tag(&name, &attributes) {
-                        while current_node_namespace(&document, &open_elements)
-                            .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
-                            && !current_node_is_foreign_integration_point(&document, &open_elements)
+                        while current_node_namespace(
+                            &document,
+                            &open_elements,
+                            fragment_context_node,
+                        )
+                        .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
+                            && !current_node_is_foreign_integration_point(
+                                &document,
+                                &open_elements,
+                                fragment_context_node,
+                            )
                             && !current_node_is_synthetic_fragment_context(
                                 &document,
                                 &open_elements,
@@ -541,8 +559,12 @@ fn parse_tokens_with_fragment_context(
                             open_elements.pop();
                         }
                     } else {
-                        let namespace = current_node_namespace(&document, &open_elements)
-                            .expect("Foreign-content insertion requires a foreign current node");
+                        let namespace = current_node_namespace(
+                            &document,
+                            &open_elements,
+                            fragment_context_node,
+                        )
+                        .expect("Foreign-content insertion requires a foreign current node");
 
                         let adjusted_name = if namespace == katz_dom::ElementNamespace::Svg {
                             adjust_svg_tag_name(&name)
@@ -556,7 +578,12 @@ fn parse_tokens_with_fragment_context(
                             attributes,
                         );
 
-                        insert_node_at_appropriate_place(&mut document, &open_elements, id);
+                        insert_node_at_appropriate_place(
+                            &mut document,
+                            &open_elements,
+                            id,
+                            fragment_context_node,
+                        );
 
                         if !self_closing {
                             open_elements.push(id);
@@ -631,7 +658,12 @@ fn parse_tokens_with_fragment_context(
                 if name == "frameset" {
                     if current_element_is(&document, &open_elements, "frameset") {
                         let frameset = document.create_element("frameset", attributes);
-                        insert_node_at_appropriate_place(&mut document, &open_elements, frameset);
+                        insert_node_at_appropriate_place(
+                            &mut document,
+                            &open_elements,
+                            frameset,
+                            fragment_context_node,
+                        );
                         open_elements.push(frameset);
                         continue;
                     }
@@ -815,7 +847,11 @@ fn parse_tokens_with_fragment_context(
                         .is_some_and(|element| {
                             matches!(element.tag_name.as_str(), "thead" | "tfoot")
                         })
-                        && current_node_is_foreign_integration_point(&document, &open_elements)
+                        && current_node_is_foreign_integration_point(
+                            &document,
+                            &open_elements,
+                            fragment_context_node,
+                        )
                         && last_table_position(&document, &open_elements).is_some_and(|position| {
                             is_synthetic_fragment_table(
                                 &document,
@@ -850,7 +886,11 @@ fn parse_tokens_with_fragment_context(
                     // open-elements stack. This avoids foster-parenting it
                     // before the table.
                     if name == "form"
-                        && current_node_is_table_target(&document, &open_elements)
+                        && current_node_is_table_target(
+                            &document,
+                            &open_elements,
+                            fragment_context_node,
+                        )
                         && last_table_position(&document, &open_elements).is_some()
                     {
                         if form_element_pointer.is_some() && template_stack.is_empty() {
@@ -888,7 +928,12 @@ fn parse_tokens_with_fragment_context(
                         close_paragraph_if_in_button_scope(&document, &mut open_elements);
 
                         let form = document.create_element("form", attributes);
-                        insert_node_at_appropriate_place(&mut document, &open_elements, form);
+                        insert_node_at_appropriate_place(
+                            &mut document,
+                            &open_elements,
+                            form,
+                            fragment_context_node,
+                        );
                         open_elements.push(form);
                         if template_stack.is_empty() {
                             form_element_pointer = Some(form);
@@ -956,6 +1001,7 @@ fn parse_tokens_with_fragment_context(
                             &mut document,
                             &mut open_elements,
                             &mut active_formatting_elements,
+                            fragment_context_node,
                         );
 
                         if has_element_in_scope(&document, &open_elements, "nobr") {
@@ -977,6 +1023,7 @@ fn parse_tokens_with_fragment_context(
                                 &mut document,
                                 &mut open_elements,
                                 &mut active_formatting_elements,
+                                fragment_context_node,
                             );
                         }
                     }
@@ -1019,6 +1066,7 @@ fn parse_tokens_with_fragment_context(
                             &mut document,
                             &mut open_elements,
                             &mut active_formatting_elements,
+                            fragment_context_node,
                         );
                     }
 
@@ -1036,7 +1084,12 @@ fn parse_tokens_with_fragment_context(
                         _ => document.create_element(&name, attributes),
                     };
 
-                    insert_node_at_appropriate_place(&mut document, &open_elements, id);
+                    insert_node_at_appropriate_place(
+                        &mut document,
+                        &open_elements,
+                        id,
+                        fragment_context_node,
+                    );
 
                     // Formatting elements are tracked separately from the
                     // open-elements stack so they can be reconstructed later.
@@ -1067,7 +1120,7 @@ fn parse_tokens_with_fragment_context(
                 );
 
                 // End tags in SVG and MathML are matched in foreign content.
-                if current_node_namespace(&document, &open_elements)
+                if current_node_namespace(&document, &open_elements, fragment_context_node)
                     .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
                 {
                     let mut matched_position = None;
@@ -1123,8 +1176,12 @@ fn parse_tokens_with_fragment_context(
                     }
 
                     if matches!(name.as_str(), "p" | "br") {
-                        while current_node_namespace(&document, &open_elements)
-                            .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
+                        while current_node_namespace(
+                            &document,
+                            &open_elements,
+                            fragment_context_node,
+                        )
+                        .is_some_and(|namespace| namespace != katz_dom::ElementNamespace::Html)
                             && !current_node_is_synthetic_fragment_context(
                                 &document,
                                 &open_elements,
@@ -1221,10 +1278,16 @@ fn parse_tokens_with_fragment_context(
                         &mut document,
                         &mut open_elements,
                         &mut active_formatting_elements,
+                        fragment_context_node,
                     );
 
                     let br = document.create_element("br", Vec::new());
-                    insert_node_at_appropriate_place(&mut document, &open_elements, br);
+                    insert_node_at_appropriate_place(
+                        &mut document,
+                        &open_elements,
+                        br,
+                        fragment_context_node,
+                    );
                     continue;
                 }
 
@@ -1963,21 +2026,38 @@ fn is_html_whitespace(text: &str) -> bool {
         .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
 }
 
+// When fragment parsing has only the temporary HTML root open, the
+// adjusted current node is the fragment context element.
+fn adjusted_current_node_id(
+    document: &Document,
+    open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
+) -> Option<NodeId> {
+    let current = *open_elements.last()?;
+
+    if open_elements.len() == 2 && element_tag(document, current) == Some("html") {
+        fragment_context_node.or(Some(current))
+    } else {
+        Some(current)
+    }
+}
+
 fn current_node_element<'a>(
     document: &'a Document,
     open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
 ) -> Option<&'a katz_dom::ElementData> {
-    open_elements
-        .last()
-        .and_then(|id| document.get(*id))
-        .and_then(|node| node.element())
+    let current = adjusted_current_node_id(document, open_elements, fragment_context_node)?;
+    document.get(current).and_then(|node| node.element())
 }
 
 fn current_node_namespace(
     document: &Document,
     open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
 ) -> Option<katz_dom::ElementNamespace> {
-    current_node_element(document, open_elements).map(|element| element.namespace)
+    current_node_element(document, open_elements, fragment_context_node)
+        .map(|element| element.namespace)
 }
 
 fn is_synthetic_fragment_context_node(
@@ -2007,9 +2087,8 @@ fn current_node_is_synthetic_fragment_context(
     open_elements: &[NodeId],
     fragment_context_node: Option<NodeId>,
 ) -> bool {
-    open_elements
-        .last()
-        .is_some_and(|id| is_synthetic_fragment_context_node(document, *id, fragment_context_node))
+    adjusted_current_node_id(document, open_elements, fragment_context_node)
+        .is_some_and(|id| is_synthetic_fragment_context_node(document, id, fragment_context_node))
 }
 
 fn has_synthetic_fragment_context(
@@ -2052,8 +2131,12 @@ fn is_synthetic_fragment_table(
         })
 }
 
-fn is_svg_html_integration_point(document: &Document, open_elements: &[NodeId]) -> bool {
-    current_node_element(document, open_elements).is_some_and(|element| {
+fn is_svg_html_integration_point(
+    document: &Document,
+    open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
+) -> bool {
+    current_node_element(document, open_elements, fragment_context_node).is_some_and(|element| {
         element.namespace == katz_dom::ElementNamespace::Svg
             && matches!(
                 element.tag_name.as_str(),
@@ -2085,26 +2168,32 @@ fn is_mathml_annotation_xml_html_integration_point(element: &katz_dom::ElementDa
 fn current_node_is_foreign_integration_point(
     document: &Document,
     open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
 ) -> bool {
-    is_svg_html_integration_point(document, open_elements)
-        || current_node_element(document, open_elements).is_some_and(|element| {
-            is_mathml_text_integration_point_element(element)
-                || is_mathml_annotation_xml_html_integration_point(element)
-        })
+    is_svg_html_integration_point(document, open_elements, fragment_context_node)
+        || current_node_element(document, open_elements, fragment_context_node).is_some_and(
+            |element| {
+                is_mathml_text_integration_point_element(element)
+                    || is_mathml_annotation_xml_html_integration_point(element)
+            },
+        )
 }
 
 fn current_node_uses_foreign_content_for_start_tag(
     document: &Document,
     open_elements: &[NodeId],
     name: &str,
+    fragment_context_node: Option<NodeId>,
 ) -> bool {
-    let Some(element) = current_node_element(document, open_elements) else {
+    let Some(element) = current_node_element(document, open_elements, fragment_context_node) else {
         return false;
     };
 
     match element.namespace {
         katz_dom::ElementNamespace::Html => false,
-        katz_dom::ElementNamespace::Svg => !is_svg_html_integration_point(document, open_elements),
+        katz_dom::ElementNamespace::Svg => {
+            !is_svg_html_integration_point(document, open_elements, fragment_context_node)
+        }
         katz_dom::ElementNamespace::MathMl => {
             if is_mathml_text_integration_point_element(element) {
                 matches!(name, "mglyph" | "malignmark")
@@ -2214,10 +2303,13 @@ fn is_foreign_breakout_start_tag(name: &str, attributes: &[Attribute]) -> bool {
             .any(|attribute| matches!(attribute.name.as_str(), "color" | "face" | "size")))
 }
 
-fn current_node_is_table_target(document: &Document, open_elements: &[NodeId]) -> bool {
-    open_elements
-        .last()
-        .and_then(|id| element_tag(document, *id))
+fn current_node_is_table_target(
+    document: &Document,
+    open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
+) -> bool {
+    adjusted_current_node_id(document, open_elements, fragment_context_node)
+        .and_then(|id| element_tag(document, id))
         .is_some_and(|tag| matches!(tag, "table" | "tbody" | "tfoot" | "thead" | "tr"))
 }
 
@@ -2661,8 +2753,9 @@ fn insert_node_at_appropriate_place(
     document: &mut Document,
     open_elements: &[NodeId],
     child: NodeId,
+    fragment_context_node: Option<NodeId>,
 ) {
-    if current_node_is_table_target(document, open_elements) {
+    if current_node_is_table_target(document, open_elements, fragment_context_node) {
         if let Some((parent, before)) = foster_parent_location(document, open_elements) {
             if let Some(reference) = before {
                 document
@@ -2710,8 +2803,15 @@ fn insert_node_at_appropriate_place_with_override(
         .expect("Could not move adoption-agency node to override target");
 }
 
-fn insert_text_at_appropriate_place(document: &mut Document, open_elements: &[NodeId], text: &str) {
-    if !is_html_whitespace(text) && current_node_is_table_target(document, open_elements) {
+fn insert_text_at_appropriate_place(
+    document: &mut Document,
+    open_elements: &[NodeId],
+    text: &str,
+    fragment_context_node: Option<NodeId>,
+) {
+    if !is_html_whitespace(text)
+        && current_node_is_table_target(document, open_elements, fragment_context_node)
+    {
         if let Some((parent, before)) = foster_parent_location(document, open_elements) {
             document
                 .insert_text_before(parent, before, text)
@@ -3328,6 +3428,7 @@ fn reconstruct_active_formatting_elements(
     document: &mut Document,
     open_elements: &mut Vec<NodeId>,
     active_formatting_elements: &mut [Option<NodeId>],
+    fragment_context_node: Option<NodeId>,
 ) {
     let Some(mut position) = active_formatting_elements.len().checked_sub(1) else {
         return;
@@ -3358,7 +3459,7 @@ fn reconstruct_active_formatting_elements(
         let new_id = clone_element(document, old_id);
         active_formatting_elements[position] = Some(new_id);
 
-        insert_node_at_appropriate_place(document, open_elements, new_id);
+        insert_node_at_appropriate_place(document, open_elements, new_id, fragment_context_node);
         open_elements.push(new_id);
 
         position += 1;
@@ -5305,6 +5406,55 @@ mod comment_tokenizer_tests {
             tokens.get(2),
             Some(Token::Text(text)) if text == "BAZ"
         ));
+    }
+}
+
+#[cfg(test)]
+mod adjusted_current_node_tests {
+    use super::adjusted_current_node_id;
+    use katz_dom::{Document, ElementNamespace};
+
+    #[test]
+    fn uses_fragment_context_when_only_html_root_is_open() {
+        let mut document = Document::new();
+        let root = document.root();
+        let html = document.create_element("html", Vec::new());
+        let context = document.create_element_in_namespace(
+            ElementNamespace::Svg,
+            "foreignObject",
+            Vec::new(),
+        );
+
+        assert_eq!(
+            adjusted_current_node_id(&document, &[root, html], Some(context)),
+            Some(context)
+        );
+    }
+
+    #[test]
+    fn uses_top_open_element_when_fragment_descendants_exist() {
+        let mut document = Document::new();
+        let root = document.root();
+        let html = document.create_element("html", Vec::new());
+        let context = document.create_element("table", Vec::new());
+        let child = document.create_element("tbody", Vec::new());
+
+        assert_eq!(
+            adjusted_current_node_id(&document, &[root, html, child], Some(context)),
+            Some(child)
+        );
+    }
+
+    #[test]
+    fn document_parsing_without_fragment_context_uses_stack_top() {
+        let mut document = Document::new();
+        let root = document.root();
+        let html = document.create_element("html", Vec::new());
+
+        assert_eq!(
+            adjusted_current_node_id(&document, &[root, html], None),
+            Some(html)
+        );
     }
 }
 
