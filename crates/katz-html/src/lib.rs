@@ -807,6 +807,24 @@ fn parse_tokens_with_fragment_context(
                     before_head = false;
                 }
 
+                // In the "in column group" insertion mode, only col,
+                // html, and template start tags have dedicated handling.
+                // All other start tags close the real colgroup and are
+                // reprocessed using the table insertion rules. A synthetic
+                // fragment context must remain on the stack.
+                if !matches!(name.as_str(), "col" | "html" | "template")
+                    && last_table_position(&document, &open_elements).is_some()
+                    && current_element_is(&document, &open_elements, "colgroup")
+                    && !has_synthetic_fragment_context(
+                        &document,
+                        &open_elements,
+                        "colgroup",
+                        fragment_context_node,
+                    )
+                {
+                    open_elements.pop();
+                }
+
                 // SVG and MathML foreign-content handling.
                 let current_is_foreign_content = current_node_uses_foreign_content_for_start_tag(
                     &document,
@@ -1209,25 +1227,6 @@ fn parse_tokens_with_fragment_context(
                         continue;
                     }
 
-                    // In column-group mode, plaintext closes the colgroup
-                    // and is reprocessed in table mode. This lets the normal
-                    // foster-parenting rules place it before the table.
-                    if name == "plaintext"
-                        && last_table_position(&document, &open_elements).is_some()
-                        && open_elements
-                            .last()
-                            .and_then(|id| element_tag(&document, *id))
-                            == Some("colgroup")
-                        && !has_synthetic_fragment_context(
-                            &document,
-                            &open_elements,
-                            "colgroup",
-                            fragment_context_node,
-                        )
-                    {
-                        open_elements.pop();
-                    }
-
                     if handle_table_start_tag(
                         &mut document,
                         &mut open_elements,
@@ -1329,6 +1328,24 @@ fn parse_tokens_with_fragment_context(
                         continue;
                     }
 
+                    // In a document parse, input inside a select pops the
+                    // select and everything above it before normal insertion.
+                    // A synthetic select fragment context was handled above.
+                    if name == "input" && has_element_in_scope(&document, &open_elements, "select")
+                    {
+                        if let Some(position) = open_elements.iter().rposition(|id| {
+                            document
+                                .get(*id)
+                                .and_then(|node| node.element())
+                                .is_some_and(|element| {
+                                    element.namespace == katz_dom::ElementNamespace::Html
+                                        && element.tag_name == "select"
+                                })
+                        }) {
+                            open_elements.truncate(position);
+                        }
+                    }
+
                     if name == "option" {
                         if has_element_in_scope(&document, &open_elements, "select") {
                             generate_implied_end_tags(
@@ -1345,6 +1362,13 @@ fn parse_tokens_with_fragment_context(
                         } else if current_element_is(&document, &open_elements, "option") {
                             open_elements.pop();
                         }
+                    }
+
+                    // The in-body rules for hr generate implied end tags
+                    // when a select is in scope. This closes an open option
+                    // and optgroup before inserting hr as a select child.
+                    if name == "hr" && has_element_in_scope(&document, &open_elements, "select") {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
                     }
 
                     if name == "nobr" {
@@ -7964,5 +7988,235 @@ mod foreign_attribute_adjustment_tests {
         let adjusted = adjust_foreign_attributes(katz_dom::ElementNamespace::Svg, attributes);
 
         assert_eq!(names(&adjusted), ["id", "data-value", "viewbox-extra"]);
+    }
+}
+
+#[cfg(test)]
+mod column_group_recovery_tests {
+    use super::*;
+
+    fn body_element_children(document: &Document) -> Vec<NodeId> {
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+
+        let html_id = root
+            .children()
+            .iter()
+            .copied()
+            .find(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .is_some_and(|element| element.tag_name == "html")
+            })
+            .expect("HTML element should exist");
+
+        let html = document.get(html_id).expect("HTML element should exist");
+
+        let body_id = html
+            .children()
+            .iter()
+            .copied()
+            .find(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .is_some_and(|element| element.tag_name == "body")
+            })
+            .expect("Body element should exist");
+
+        document
+            .get(body_id)
+            .expect("Body element should exist")
+            .children()
+            .iter()
+            .copied()
+            .filter(|id| {
+                document
+                    .get(*id)
+                    .is_some_and(|node| node.element().is_some())
+            })
+            .collect()
+    }
+
+    fn assert_foreign_root_precedes_table(
+        input: &str,
+        expected_namespace: katz_dom::ElementNamespace,
+        expected_tag: &str,
+    ) {
+        let document = parse(input);
+        let children = body_element_children(&document);
+
+        let tags = children
+            .iter()
+            .map(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .expect("Body child should be an element")
+                    .tag_name
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            tags,
+            vec![
+                expected_tag.to_owned(),
+                "p".to_owned(),
+                "table".to_owned(),
+                "p".to_owned(),
+            ],
+            "Foreign content and foster-parented paragraph should precede the table"
+        );
+
+        let foreign = document
+            .get(children[0])
+            .and_then(|node| node.element())
+            .expect("First body child should be foreign content");
+
+        assert_eq!(foreign.namespace, expected_namespace);
+        assert_eq!(foreign.tag_name, expected_tag);
+
+        let table = document
+            .get(children[2])
+            .expect("Third body child should be the table");
+
+        assert_eq!(table.children().len(), 1);
+
+        let colgroup_id = *table
+            .children()
+            .first()
+            .expect("Table should retain its colgroup");
+
+        let colgroup = document
+            .get(colgroup_id)
+            .and_then(|node| node.element())
+            .expect("Table child should be colgroup");
+
+        assert_eq!(colgroup.tag_name, "colgroup");
+        assert!(
+            document
+                .get(colgroup_id)
+                .expect("Colgroup should exist")
+                .children()
+                .is_empty(),
+            "Foreign content must not remain inside the colgroup"
+        );
+    }
+
+    #[test]
+    fn svg_start_tag_closes_colgroup_and_is_foster_parented() {
+        assert_foreign_root_precedes_table(
+            "<!DOCTYPE html><body><table><colgroup><svg><g>foo</g><g>bar</g><p>baz</table><p>quux",
+            katz_dom::ElementNamespace::Svg,
+            "svg",
+        );
+    }
+
+    #[test]
+    fn mathml_start_tag_closes_colgroup_and_is_foster_parented() {
+        assert_foreign_root_precedes_table(
+            "<!DOCTYPE html><body><table><colgroup><math><mi>foo</mi><mi>bar</mi><p>baz</table><p>quux",
+            katz_dom::ElementNamespace::MathMl,
+            "math",
+        );
+    }
+}
+
+#[cfg(test)]
+mod select_recovery_tests {
+    use super::*;
+
+    fn child_element_tags(document: &Document, parent: NodeId) -> Vec<String> {
+        document
+            .get(parent)
+            .expect("Parent should exist")
+            .children()
+            .iter()
+            .filter_map(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .map(|element| element.tag_name.clone())
+            })
+            .collect()
+    }
+
+    fn body_id(document: &Document) -> NodeId {
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+
+        let html_id = root
+            .children()
+            .iter()
+            .copied()
+            .find(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .is_some_and(|element| element.tag_name == "html")
+            })
+            .expect("HTML element should exist");
+
+        document
+            .get(html_id)
+            .expect("HTML element should exist")
+            .children()
+            .iter()
+            .copied()
+            .find(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .is_some_and(|element| element.tag_name == "body")
+            })
+            .expect("Body element should exist")
+    }
+
+    fn first_element_child(document: &Document, parent: NodeId) -> NodeId {
+        document
+            .get(parent)
+            .expect("Parent should exist")
+            .children()
+            .iter()
+            .copied()
+            .find(|id| {
+                document
+                    .get(*id)
+                    .is_some_and(|node| node.element().is_some())
+            })
+            .expect("Element child should exist")
+    }
+
+    #[test]
+    fn hr_closes_option_and_becomes_select_sibling() {
+        let document = parse("<select><option>one<hr>");
+        let body = body_id(&document);
+        let select = first_element_child(&document, body);
+
+        assert_eq!(child_element_tags(&document, body), ["select"]);
+        assert_eq!(child_element_tags(&document, select), ["option", "hr"]);
+    }
+
+    #[test]
+    fn hr_closes_option_and_optgroup_before_insertion() {
+        let document = parse("<select><optgroup><option>one<hr>");
+        let body = body_id(&document);
+        let select = first_element_child(&document, body);
+        let optgroup = first_element_child(&document, select);
+
+        assert_eq!(child_element_tags(&document, select), ["optgroup", "hr"]);
+        assert_eq!(child_element_tags(&document, optgroup), ["option"]);
+    }
+
+    #[test]
+    fn input_pops_document_select_before_insertion() {
+        let document = parse("<select><input>");
+        let body = body_id(&document);
+
+        assert_eq!(child_element_tags(&document, body), ["select", "input"]);
     }
 }
