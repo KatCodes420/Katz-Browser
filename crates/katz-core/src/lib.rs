@@ -1840,6 +1840,159 @@ mod tests {
     }
 
     #[test]
+    fn listeners_added_during_dispatch_wait_until_the_next_dispatch() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let target = document.createElement("button");
+                document.appendChild(target);
+                let firstCalls = 0;
+                let addedCalls = 0;
+
+                function added(event) {
+                    addedCalls = addedCalls + 1;
+                }
+                function first(event) {
+                    firstCalls = firstCalls + 1;
+                    target.addEventListener("ping", added);
+                }
+
+                target.addEventListener("ping", first);
+                let event = document.createEvent("Event");
+                event.initEvent("ping", false, false);
+
+                target.dispatchEvent(event);
+                let afterFirst = addedCalls;
+                target.dispatchEvent(event);
+
+                firstCalls == 2 && afterFirst == 0 && addedCalls == 1;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn listeners_removed_during_dispatch_are_skipped_before_their_turn() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let target = document.createElement("button");
+                document.appendChild(target);
+                let calls = "";
+
+                function second(event) {
+                    calls = calls + "second,";
+                }
+                function first(event) {
+                    calls = calls + "first,";
+                    target.removeEventListener("ping", second);
+                }
+
+                target.addEventListener("ping", first);
+                target.addEventListener("ping", second);
+
+                let event = document.createEvent("Event");
+                event.initEvent("ping", false, false);
+                target.dispatchEvent(event);
+
+                calls;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("first,".into()));
+    }
+
+    #[test]
+    fn nested_dispatch_with_a_separate_event_preserves_outer_event_state() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let target = document.createElement("button");
+                document.appendChild(target);
+                let calls = "";
+                let innerEvent = document.createEvent("Event");
+                innerEvent.initEvent("inner", false, false);
+
+                function listener(event) {
+                    if (event.type == "outer") {
+                        calls = calls + "outer-start,";
+                        target.dispatchEvent(innerEvent);
+                        calls = calls + "outer-end,";
+                    } else {
+                        calls = calls + "inner,";
+                    }
+                }
+
+                target.addEventListener("outer", listener);
+                target.addEventListener("inner", listener);
+
+                let outerEvent = document.createEvent("Event");
+                outerEvent.initEvent("outer", false, false);
+                target.dispatchEvent(outerEvent);
+
+                calls == "outer-start,inner,outer-end,"
+                    && outerEvent.currentTarget == null
+                    && outerEvent.eventPhase == 0
+                    && innerEvent.currentTarget == null
+                    && innerEvent.eventPhase == 0;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn listener_errors_reset_dispatch_state_and_once_listener_is_removed() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        browser
+            .js_runtime_mut()
+            .register_native_function("explode", |_arguments| {
+                Err(JsError::Type("intentional listener failure".into()))
+            })
+            .unwrap();
+
+        let first = browser.evaluate(
+            r#"
+            let target = document.createElement("button");
+            document.appendChild(target);
+            let event = document.createEvent("Event");
+            event.initEvent("failure", false, false);
+            target.addEventListener("failure", explode, { once: true });
+            target.dispatchEvent(event);
+            "#,
+        );
+
+        assert!(matches!(first, Err(JsError::Type(_))));
+
+        let recovered = browser
+            .evaluate(
+                r#"
+                event.currentTarget == null
+                    && event.eventPhase == 0
+                    && target.dispatchEvent(event) == true;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(recovered, JsValue::Boolean(true));
+    }
+
+    #[test]
     fn engine_parses_html() {
         let engine = KatzEngine::new();
         let document = engine.parse_html("<h1>Katz Browser</h1>");
