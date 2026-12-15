@@ -235,6 +235,8 @@ fn parse_tokens_with_fragment_context(
     let mut frameset_ok = true;
     let mut after_body = false;
     let mut after_after_body = false;
+    let mut after_frameset = false;
+    let mut after_after_frameset = false;
     let mut after_head = false;
     let mut template_stack: Vec<TemplateFrame> = Vec::new();
 
@@ -322,8 +324,9 @@ fn parse_tokens_with_fragment_context(
                 }
 
                 let parent = match structure {
+                    None if after_frameset => open_elements.get(1).copied().unwrap_or(root),
                     None => root,
-                    Some(_) if after_after_body => root,
+                    Some(_) if after_after_frameset || after_after_body => root,
                     Some(parser_structure) if after_body => parser_structure.html,
                     Some(_) => current_insertion_target(&document, &open_elements),
                 };
@@ -362,8 +365,9 @@ fn parse_tokens_with_fragment_context(
                 }
 
                 let parent = match structure {
+                    None if after_frameset => open_elements.get(1).copied().unwrap_or(root),
                     None => root,
-                    Some(_) if after_after_body => root,
+                    Some(_) if after_after_frameset || after_after_body => root,
                     Some(parser_structure) if after_body => parser_structure.html,
                     Some(_) => current_insertion_target(&document, &open_elements),
                 };
@@ -435,6 +439,53 @@ fn parse_tokens_with_fragment_context(
                 };
 
                 if text.is_empty() {
+                    continue;
+                }
+
+                if fragment_context_node.is_none()
+                    && (after_frameset || after_after_frameset)
+                    && !current_element_is(&document, &open_elements, "noframes")
+                {
+                    if after_frameset || after_after_frameset {
+                        let whitespace: String = text
+                            .chars()
+                            .filter(|character| {
+                                matches!(*character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+                            })
+                            .collect();
+
+                        if !whitespace.is_empty() {
+                            insert_text_at_appropriate_place(
+                                &mut document,
+                                &open_elements,
+                                &whitespace,
+                                fragment_context_node,
+                            );
+                        }
+                    }
+
+                    continue;
+                }
+
+                if fragment_context_node.is_none()
+                    && current_element_is(&document, &open_elements, "frameset")
+                {
+                    let whitespace: String = text
+                        .chars()
+                        .filter(|character| {
+                            matches!(*character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
+                        })
+                        .collect();
+
+                    if !whitespace.is_empty() {
+                        insert_text_at_appropriate_place(
+                            &mut document,
+                            &open_elements,
+                            &whitespace,
+                            fragment_context_node,
+                        );
+                    }
+
                     continue;
                 }
 
@@ -559,13 +610,43 @@ fn parse_tokens_with_fragment_context(
                     open_elements.pop();
                 }
 
-                if (after_body || after_after_body)
-                    && !text
-                        .chars()
-                        .all(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
-                {
+                if after_body || after_after_body {
+                    // Reprocess character tokens using the in-body rules,
+                    // including whitespace.
                     after_body = false;
                     after_after_body = false;
+                    open_elements = vec![root, html, body];
+                }
+
+                // In the document after-head insertion mode, whitespace
+                // belongs between html's head and body elements.
+                if fragment_context_node.is_none()
+                    && after_head
+                    && !in_body
+                    && open_elements.last() == Some(&html)
+                {
+                    let leading_whitespace_len = text
+                        .char_indices()
+                        .find_map(|(index, character)| {
+                            (!matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                                .then_some(index)
+                        })
+                        .unwrap_or(text.len());
+
+                    if leading_whitespace_len > 0 {
+                        document
+                            .insert_text_before(html, Some(body), &text[..leading_whitespace_len])
+                            .expect("Could not insert after-head whitespace");
+                    }
+
+                    text = text[leading_whitespace_len..].to_owned();
+
+                    if text.is_empty() {
+                        continue;
+                    }
+
+                    after_head = false;
+                    in_body = true;
                     open_elements = vec![root, html, body];
                 }
 
@@ -610,7 +691,8 @@ fn parse_tokens_with_fragment_context(
                     ) && is_html_whitespace(&text);
 
                     if in_body
-                        && !is_text_mode_element(&document, &open_elements)
+                        && (!is_text_mode_element(&document, &open_elements)
+                            || current_element_is(&document, &open_elements, "plaintext"))
                         && !whitespace_in_table
                     {
                         reconstruct_active_formatting_elements(
@@ -648,9 +730,8 @@ fn parse_tokens_with_fragment_context(
                     name
                 };
 
-                // HTML ignores the self-closing flag on ordinary HTML
-                // elements. Preserve it for future foreign-content support.
-                let _self_closing_flag = self_closing;
+                // The self-closing flag is honored for foreign elements,
+                // but ignored for ordinary HTML elements.
 
                 let (html, mut head, mut body) = ensure_document_structure(
                     &mut document,
@@ -661,6 +742,19 @@ fn parse_tokens_with_fragment_context(
 
                 let is_html_fragment_context = fragment_context_node == Some(html)
                     && structure.is_some_and(|state| state.materialize_head_body);
+
+                if fragment_context_node.is_none() && (after_frameset || after_after_frameset) {
+                    match name.as_str() {
+                        "html" => {}
+                        "noframes" => {
+                            in_body = true;
+                            before_head = false;
+                            after_head = false;
+                            open_elements = vec![root, html];
+                        }
+                        _ => continue,
+                    }
+                }
 
                 if is_html_fragment_context {
                     if before_head && open_elements.last() == Some(&html) && name != "html" {
@@ -756,6 +850,12 @@ fn parse_tokens_with_fragment_context(
                             name.clone()
                         };
 
+                        let attributes = if namespace == katz_dom::ElementNamespace::MathMl {
+                            adjust_mathml_attribute_names(attributes)
+                        } else {
+                            attributes
+                        };
+
                         let id = document.create_element_in_namespace(
                             namespace,
                             adjusted_name,
@@ -792,6 +892,7 @@ fn parse_tokens_with_fragment_context(
                         | "img"
                         | "keygen"
                         | "li"
+                        | "listing"
                         | "marquee"
                         | "object"
                         | "pre"
@@ -900,8 +1001,16 @@ fn parse_tokens_with_fragment_context(
                         in_body = true;
                         before_head = false;
                         after_head = false;
+                        after_body = false;
+                        after_after_body = false;
+                        after_frameset = false;
+                        after_after_frameset = false;
                     }
 
+                    continue;
+                }
+
+                if name == "frame" && !current_element_is(&document, &open_elements, "frameset") {
                     continue;
                 }
 
@@ -1104,6 +1213,25 @@ fn parse_tokens_with_fragment_context(
                         continue;
                     }
 
+                    // In column-group mode, plaintext closes the colgroup
+                    // and is reprocessed in table mode. This lets the normal
+                    // foster-parenting rules place it before the table.
+                    if name == "plaintext"
+                        && last_table_position(&document, &open_elements).is_some()
+                        && open_elements
+                            .last()
+                            .and_then(|id| element_tag(&document, *id))
+                            == Some("colgroup")
+                        && !has_synthetic_fragment_context(
+                            &document,
+                            &open_elements,
+                            "colgroup",
+                            fragment_context_node,
+                        )
+                    {
+                        open_elements.pop();
+                    }
+
                     if handle_table_start_tag(
                         &mut document,
                         &mut open_elements,
@@ -1114,6 +1242,18 @@ fn parse_tokens_with_fragment_context(
                         fragment_table_node,
                     ) {
                         continue;
+                    }
+
+                    if matches!(name.as_str(), "rb" | "rtc" | "rp" | "rt")
+                        && has_element_in_scope(&document, &open_elements, "ruby")
+                    {
+                        let except = if matches!(name.as_str(), "rp" | "rt") {
+                            Some("rtc")
+                        } else {
+                            None
+                        };
+
+                        generate_implied_end_tags(&document, &mut open_elements, except);
                     }
 
                     // The form pointer prevents nested forms in ordinary
@@ -1141,6 +1281,23 @@ fn parse_tokens_with_fragment_context(
 
                     if name == "li" {
                         close_previous_list_item(&document, &mut open_elements);
+                        close_paragraph_if_in_button_scope(&document, &mut open_elements);
+                    }
+
+                    if name == "button" && has_element_in_scope(&document, &open_elements, "button")
+                    {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
+
+                        while let Some(id) = open_elements.pop() {
+                            if element_tag(&document, id) == Some("button") {
+                                break;
+                            }
+                        }
+                    }
+
+                    if matches!(name.as_str(), "dd" | "dt") {
+                        close_previous_definition_item(&document, &mut open_elements, &name);
+                        close_paragraph_if_in_button_scope(&document, &mut open_elements);
                     }
 
                     if start_tag_closes_paragraph(&name) {
@@ -1277,7 +1434,7 @@ fn parse_tokens_with_fragment_context(
                         "math" => document.create_element_in_namespace(
                             katz_dom::ElementNamespace::MathMl,
                             &name,
-                            attributes,
+                            adjust_mathml_attribute_names(attributes),
                         ),
                         _ => document.create_element(&name, attributes),
                     };
@@ -1291,7 +1448,14 @@ fn parse_tokens_with_fragment_context(
 
                     // Formatting elements are tracked separately from the
                     // open-elements stack so they can be reconstructed later.
-                    if !is_void_element(&name) {
+                    let is_foreign_element = document
+                        .get(id)
+                        .and_then(|node| node.element())
+                        .is_some_and(|element| {
+                            element.namespace != katz_dom::ElementNamespace::Html
+                        });
+
+                    if !is_void_element(&name) && !(self_closing && is_foreign_element) {
                         open_elements.push(id);
 
                         if is_formatting_element(&name) {
@@ -1319,6 +1483,50 @@ fn parse_tokens_with_fragment_context(
 
                 let is_html_fragment_context = fragment_context_node == Some(html)
                     && structure.is_some_and(|state| state.materialize_head_body);
+
+                if name == "frameset"
+                    && current_node_is_synthetic_fragment_context(
+                        &document,
+                        &open_elements,
+                        fragment_context_node,
+                    )
+                {
+                    continue;
+                }
+
+                if fragment_context_node.is_none() {
+                    if after_frameset {
+                        if name == "html" {
+                            after_frameset = false;
+                            after_after_frameset = true;
+                        } else if name == "noframes"
+                            && current_element_is(&document, &open_elements, "noframes")
+                        {
+                            open_elements.pop();
+                        }
+                        continue;
+                    }
+
+                    if after_after_frameset {
+                        if name == "noframes"
+                            && current_element_is(&document, &open_elements, "noframes")
+                        {
+                            open_elements.pop();
+                        }
+                        continue;
+                    }
+
+                    if name == "frameset" {
+                        if current_element_is(&document, &open_elements, "frameset") {
+                            open_elements.pop();
+
+                            if !current_element_is(&document, &open_elements, "frameset") {
+                                after_frameset = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
 
                 if is_html_fragment_context {
                     if before_head {
@@ -1458,6 +1666,16 @@ fn parse_tokens_with_fragment_context(
                     continue;
                 }
 
+                if after_head {
+                    match name.as_str() {
+                        "body" | "html" | "br" => {
+                            after_head = false;
+                            in_body = true;
+                        }
+                        _ => continue,
+                    }
+                }
+
                 if fragment_context_node.is_some_and(|context_node| context_node != html)
                     && matches!(name.as_str(), "html" | "head" | "body")
                 {
@@ -1537,6 +1755,28 @@ fn parse_tokens_with_fragment_context(
                     continue;
                 }
 
+                if is_heading_tag(&name) {
+                    if has_heading_in_scope(&document, &open_elements) {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
+
+                        while let Some(id) = open_elements.pop() {
+                            let is_heading = document
+                                .get(id)
+                                .and_then(|node| node.element())
+                                .is_some_and(|element| {
+                                    element.namespace == katz_dom::ElementNamespace::Html
+                                        && is_heading_tag(&element.tag_name)
+                                });
+
+                            if is_heading {
+                                break;
+                            }
+                        }
+                    }
+
+                    continue;
+                }
+
                 if name == "form" {
                     if template_stack.is_empty() {
                         if let Some(form) = form_element_pointer.take() {
@@ -1574,14 +1814,11 @@ fn parse_tokens_with_fragment_context(
                 match name.as_str() {
                     "head" => {
                         before_head = false;
-                        in_body = true;
                         after_head = true;
 
-                        if is_html_fragment_context {
-                            open_elements = vec![root, html];
-                        } else {
-                            open_elements = vec![root, html, body];
-                        }
+                        in_body = is_html_fragment_context;
+
+                        open_elements = vec![root, html];
                         continue;
                     }
 
@@ -2518,6 +2755,18 @@ fn adjust_svg_tag_name(name: &str) -> String {
         _ => name,
     }
     .to_owned()
+}
+
+fn adjust_mathml_attribute_names(
+    mut attributes: Vec<katz_dom::Attribute>,
+) -> Vec<katz_dom::Attribute> {
+    for attribute in &mut attributes {
+        if attribute.name == "definitionurl" {
+            attribute.name = "definitionURL".to_owned();
+        }
+    }
+
+    attributes
 }
 
 fn is_foreign_breakout_start_tag(name: &str, attributes: &[Attribute]) -> bool {
@@ -4080,6 +4329,7 @@ fn run_adoption_agency_algorithm(
 
 fn should_reconstruct_before_start_tag(name: &str) -> bool {
     !start_tag_closes_paragraph(name)
+        && !is_head_element(name)
         && !matches!(
             name,
             "li" | "dd"
@@ -4149,20 +4399,12 @@ fn current_element_is(document: &Document, open_elements: &[NodeId], target: &st
         .is_some_and(|element| element.tag_name == target)
 }
 
-fn has_element_in_scope(document: &Document, open_elements: &[NodeId], target: &str) -> bool {
-    for id in open_elements.iter().rev() {
-        let Some(element) = document.get(*id).and_then(|node| node.element()) else {
-            continue;
-        };
+fn is_scope_boundary_element(element: &katz_dom::ElementData) -> bool {
+    use katz_dom::ElementNamespace;
 
-        let name = element.tag_name.as_str();
-
-        if name == target {
-            return true;
-        }
-
-        if matches!(
-            name,
+    match element.namespace {
+        ElementNamespace::Html => matches!(
+            element.tag_name.as_str(),
             "applet"
                 | "caption"
                 | "html"
@@ -4172,7 +4414,56 @@ fn has_element_in_scope(document: &Document, open_elements: &[NodeId], target: &
                 | "marquee"
                 | "object"
                 | "template"
-        ) {
+                | "select"
+        ),
+        ElementNamespace::MathMl => matches!(
+            element.tag_name.as_str(),
+            "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"
+        ),
+        ElementNamespace::Svg => {
+            matches!(
+                element.tag_name.as_str(),
+                "foreignObject" | "desc" | "title"
+            )
+        }
+    }
+}
+
+fn is_heading_tag(name: &str) -> bool {
+    matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+fn has_heading_in_scope(document: &Document, open_elements: &[NodeId]) -> bool {
+    for id in open_elements.iter().rev() {
+        let Some(element) = document.get(*id).and_then(|node| node.element()) else {
+            continue;
+        };
+
+        if element.namespace == katz_dom::ElementNamespace::Html
+            && is_heading_tag(&element.tag_name)
+        {
+            return true;
+        }
+
+        if is_scope_boundary_element(element) {
+            return false;
+        }
+    }
+
+    false
+}
+
+fn has_element_in_scope(document: &Document, open_elements: &[NodeId], target: &str) -> bool {
+    for id in open_elements.iter().rev() {
+        let Some(element) = document.get(*id).and_then(|node| node.element()) else {
+            continue;
+        };
+
+        if element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == target {
+            return true;
+        }
+
+        if is_scope_boundary_element(element) {
             return false;
         }
     }
@@ -4210,6 +4501,62 @@ fn close_previous_list_item(document: &Document, open_elements: &mut Vec<NodeId>
     }
 }
 
+fn close_previous_definition_item(
+    document: &Document,
+    open_elements: &mut Vec<NodeId>,
+    _target: &str,
+) {
+    let mut item_to_close = None;
+
+    for position in (0..open_elements.len()).rev() {
+        let Some(element) = document
+            .get(open_elements[position])
+            .and_then(|node| node.element())
+        else {
+            continue;
+        };
+
+        if element.namespace == katz_dom::ElementNamespace::Html
+            && matches!(element.tag_name.as_str(), "dd" | "dt")
+        {
+            item_to_close = Some(element.tag_name.clone());
+            break;
+        }
+
+        let is_search =
+            element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == "search";
+
+        if (is_special_element(document, open_elements[position]) || is_search)
+            && !matches!(
+                element.tag_name.as_str(),
+                "address" | "div" | "p" | "optgroup"
+            )
+        {
+            return;
+        }
+    }
+
+    let Some(item_tag) = item_to_close else {
+        return;
+    };
+
+    generate_implied_end_tags(document, open_elements, Some(&item_tag));
+
+    while let Some(id) = open_elements.pop() {
+        let is_definition_item = document
+            .get(id)
+            .and_then(|node| node.element())
+            .is_some_and(|element| {
+                element.namespace == katz_dom::ElementNamespace::Html
+                    && matches!(element.tag_name.as_str(), "dd" | "dt")
+            });
+
+        if is_definition_item {
+            break;
+        }
+    }
+}
+
 fn find_in_list_item_scope(document: &Document, open_elements: &[NodeId]) -> Option<usize> {
     for position in (0..open_elements.len()).rev() {
         let Some(element) = document
@@ -4219,10 +4566,15 @@ fn find_in_list_item_scope(document: &Document, open_elements: &[NodeId]) -> Opt
             continue;
         };
 
-        match element.tag_name.as_str() {
-            "li" => return Some(position),
-            "ol" | "ul" | "html" | "template" => return None,
-            _ => {}
+        if element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == "li" {
+            return Some(position);
+        }
+
+        if is_scope_boundary_element(element)
+            || (element.namespace == katz_dom::ElementNamespace::Html
+                && matches!(element.tag_name.as_str(), "ol" | "ul" | "search"))
+        {
+            return None;
         }
     }
 
@@ -4242,23 +4594,14 @@ fn find_in_button_scope(
             continue;
         };
 
-        if element.tag_name == target {
+        if element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == target {
             return Some(position);
         }
 
-        if matches!(
-            element.tag_name.as_str(),
-            "applet"
-                | "caption"
-                | "html"
-                | "marquee"
-                | "object"
-                | "table"
-                | "td"
-                | "th"
-                | "template"
-                | "button"
-        ) {
+        if is_scope_boundary_element(element)
+            || (element.namespace == katz_dom::ElementNamespace::Html
+                && element.tag_name == "button")
+        {
             return None;
         }
     }
@@ -4307,6 +4650,7 @@ fn start_tag_closes_paragraph(name: &str) -> bool {
             | "nav"
             | "ol"
             | "p"
+            | "plaintext"
             | "pre"
             | "search"
             | "section"
@@ -4451,6 +4795,8 @@ fn is_void_element(name: &str) -> bool {
         name,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
@@ -4574,8 +4920,15 @@ fn parse_comment(chars: &[char], start: usize) -> (String, usize) {
         cursor += 1;
     }
 
-    // An unterminated comment consumes the rest of the input.
-    (comment_data(chars.len()), chars.len())
+    // In the comment-end state, the final two hyphens are pending
+    // closing delimiters and are not part of the emitted comment data.
+    let data_end = if chars.len() >= content_start + 2 && chars[chars.len() - 2..] == ['-', '-'] {
+        chars.len() - 2
+    } else {
+        chars.len()
+    };
+
+    (comment_data(data_end), chars.len())
 }
 
 fn is_doctype_whitespace(character: char) -> bool {
@@ -5323,8 +5676,8 @@ fn is_appropriate_end_tag_at(chars: &[char], cursor: usize, tag_name: &str) -> b
 
     let after_name = cursor + 2 + tag_name.len();
 
-    after_name == chars.len()
-        || matches!(
+    after_name < chars.len()
+        && matches!(
             chars[after_name],
             '>' | '/' | '\t' | '\n' | '\u{000C}' | '\r' | ' '
         )
@@ -5428,8 +5781,8 @@ fn find_appropriate_end_tag(chars: &[char], from: usize, tag_name: &str) -> Opti
         {
             let after_name = cursor + 2 + name.len();
 
-            if after_name == chars.len()
-                || matches!(
+            if after_name < chars.len()
+                && matches!(
                     chars[after_name],
                     '>' | '/' | '\t' | '\n' | '\u{000C}' | '\r' | ' '
                 )
@@ -6914,6 +7267,175 @@ mod html_recovery_edge_tests {
         for child in node.children() {
             collect_text(document, *child, output);
         }
+    }
+
+    fn document_body(document: &Document) -> NodeId {
+        let root = document
+            .get(document.root())
+            .expect("Document root should exist");
+
+        let html_id = root
+            .children()
+            .iter()
+            .copied()
+            .find(|id| element_tag(document, *id) == Some("html"))
+            .expect("HTML should exist");
+
+        let html = document.get(html_id).expect("HTML should exist");
+
+        html.children()
+            .iter()
+            .copied()
+            .find(|id| element_tag(document, *id) == Some("body"))
+            .expect("Body should exist")
+    }
+
+    #[test]
+    fn ruby_rp_start_tag_closes_open_paragraph() {
+        let document = parse("<!doctype html><ruby><p><rp>");
+        let body = document.get(document_body(&document)).unwrap();
+        let ruby_id = body.children()[0];
+        let ruby = document.get(ruby_id).unwrap();
+
+        let tags = ruby
+            .children()
+            .iter()
+            .filter_map(|id| element_tag(&document, *id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(tags, vec!["p", "rp"]);
+
+        let paragraph_id = ruby.children()[0];
+        assert!(document.get(paragraph_id).unwrap().children().is_empty());
+    }
+
+    #[test]
+    fn ruby_rt_start_tag_closes_previous_rb_annotation() {
+        let document = parse("<!doctype html><ruby>a<rb>b<rt></ruby>");
+        let body = document.get(document_body(&document)).unwrap();
+        let ruby_id = body.children()[0];
+        let ruby = document.get(ruby_id).unwrap();
+
+        let tags = ruby
+            .children()
+            .iter()
+            .filter_map(|id| element_tag(&document, *id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(tags, vec!["rb", "rt"]);
+
+        let rb_id = ruby
+            .children()
+            .iter()
+            .copied()
+            .find(|id| element_tag(&document, *id) == Some("rb"))
+            .unwrap();
+
+        let mut text = Vec::new();
+        collect_text(&document, rb_id, &mut text);
+        assert_eq!(text, vec!["b"]);
+    }
+
+    #[test]
+    fn ruby_rp_preserves_rtc_container() {
+        let document = parse("<!doctype html><ruby><rtc><rt>a<rp>b");
+        let body = document.get(document_body(&document)).unwrap();
+        let ruby = document.get(body.children()[0]).unwrap();
+
+        let rtc_id = ruby
+            .children()
+            .iter()
+            .copied()
+            .find(|id| element_tag(&document, *id) == Some("rtc"))
+            .expect("RTC should remain open");
+
+        let rtc = document.get(rtc_id).unwrap();
+        let tags = rtc
+            .children()
+            .iter()
+            .filter_map(|id| element_tag(&document, *id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(tags, vec!["rt", "rp"]);
+    }
+
+    #[test]
+    fn mathml_definition_url_attribute_name_is_adjusted() {
+        let document = parse("<!doctype html><math><mn DefinitionUrl=\"foo\">");
+
+        let body = document.get(document_body(&document)).unwrap();
+        let math = document.get(body.children()[0]).unwrap();
+        let mn_id = math.children()[0];
+        let mn = document.get(mn_id).unwrap();
+
+        assert_eq!(mn.element().unwrap().attributes[0].name, "definitionURL");
+    }
+
+    #[test]
+    fn self_closing_math_element_does_not_capture_following_html() {
+        let document = parse("<!doctype html><math/><foo>");
+        let body = document.get(document_body(&document)).unwrap();
+
+        assert_eq!(body.children().len(), 2);
+
+        let math = document.get(body.children()[0]).unwrap();
+        let foo = document.get(body.children()[1]).unwrap();
+
+        assert_eq!(
+            math.element().unwrap().namespace,
+            katz_dom::ElementNamespace::MathMl
+        );
+        assert_eq!(element_tag(&document, body.children()[1]), Some("foo"));
+        assert_eq!(
+            foo.element().unwrap().namespace,
+            katz_dom::ElementNamespace::Html
+        );
+    }
+
+    #[test]
+    fn unmatched_paragraph_end_tag_after_head_is_ignored() {
+        let document = parse("<!doctype html><head></head></p><!--foo-->");
+        let body = document.get(document_body(&document)).unwrap();
+
+        assert!(body.children().is_empty());
+
+        let root = document.get(document.root()).unwrap();
+        let html_id = root
+            .children()
+            .iter()
+            .copied()
+            .find(|id| element_tag(&document, *id) == Some("html"))
+            .unwrap();
+
+        let html = document.get(html_id).unwrap();
+
+        assert!(html.children().iter().any(|id| {
+            matches!(
+                document.get(*id).unwrap().kind(),
+                NodeKind::Comment(text) if text == "foo"
+            )
+        }));
+    }
+
+    #[test]
+    fn plaintext_start_tag_closes_open_paragraph() {
+        let document = parse("<!doctype html><p><plaintext>");
+        let body = document.get(document_body(&document)).unwrap();
+
+        let tags = body
+            .children()
+            .iter()
+            .map(|id| element_tag(&document, *id))
+            .collect::<Vec<_>>();
+
+        assert_eq!(tags, vec![Some("p"), Some("plaintext")]);
+        assert!(
+            document
+                .get(body.children()[0])
+                .unwrap()
+                .children()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -77,7 +77,7 @@ fn compares_wpt_tree_construction_fixtures() {
                 skipped += 1;
                 file_skipped += 1;
 
-                if diagnostics.len() < 12 {
+                if diagnostics.len() < 100 {
                     diagnostics.push(format!(
                         "SKIPPED {filename} case {}: {} ({})",
                         case_index + 1,
@@ -124,7 +124,7 @@ fn compares_wpt_tree_construction_fixtures() {
                     ));
                 }
 
-                if diagnostics.len() < 12 {
+                if diagnostics.len() < 100 {
                     diagnostics.push(format!(
                         "\nFAILED {filename} case {}\nDescription: {}\nInput: {:?}\n{}",
                         case_index + 1,
