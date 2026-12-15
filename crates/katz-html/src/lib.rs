@@ -54,21 +54,223 @@ struct TemplateFrame {
 }
 
 pub fn parse(input: &str) -> Document {
-    let tokens = tokenize(input);
+    parse_tokens(tokenize(input))
+}
+
+fn append_fragment_scaffold_element(
+    document: &mut Document,
+    parent: NodeId,
+    namespace: katz_dom::ElementNamespace,
+    tag: &str,
+    attributes: Vec<katz_dom::Attribute>,
+) -> NodeId {
+    let element = document.create_element_in_namespace(namespace, tag, attributes);
+    append(document, parent, element);
+    element
+}
+
+fn parse_tokens(tokens: Vec<Token>) -> Document {
+    parse_tokens_with_fragment_context(tokens, None)
+}
+
+fn parse_tokens_with_fragment_context(
+    tokens: Vec<Token>,
+    fragment_context: Option<TokenizerContext<'_>>,
+) -> Document {
     let mut document = Document::new();
     let root = document.root();
 
-    let mut structure: Option<(NodeId, NodeId, NodeId)> = None;
-    let mut open_elements = vec![root];
+    let (
+        mut structure,
+        mut open_elements,
+        mut in_body,
+        mut before_head,
+        fragment_context_node,
+        fragment_table_node,
+    ) = if let Some(context) = fragment_context {
+        // Create the parser's document environment directly. Fragment
+        // input is tokenized independently; no wrapper markup is parsed.
+        let html = document.create_element("html", Vec::new());
+        append(&mut document, root, html);
+
+        let head = document.create_element("head", Vec::new());
+        let body = document.create_element("body", Vec::new());
+        append(&mut document, html, head);
+        append(&mut document, html, body);
+
+        let html_namespace = katz_dom::ElementNamespace::Html;
+        let context_is_html_root =
+            context.namespace == html_namespace && context.tag_name == "html";
+
+        let mut context_parent = body;
+        let mut fragment_ancestors = Vec::new();
+        let mut fragment_table_node = None;
+
+        match context.namespace {
+            katz_dom::ElementNamespace::Html => match context.tag_name {
+                "table" => {}
+
+                "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup" => {
+                    let table = append_fragment_scaffold_element(
+                        &mut document,
+                        context_parent,
+                        html_namespace,
+                        "table",
+                        Vec::new(),
+                    );
+                    fragment_table_node = Some(table);
+                    context_parent = table;
+                    fragment_ancestors.push(table);
+
+                    if matches!(context.tag_name, "tr" | "td" | "th") {
+                        let section = append_fragment_scaffold_element(
+                            &mut document,
+                            context_parent,
+                            html_namespace,
+                            "tbody",
+                            Vec::new(),
+                        );
+                        context_parent = section;
+                        fragment_ancestors.push(section);
+                    }
+
+                    if matches!(context.tag_name, "td" | "th") {
+                        let row = append_fragment_scaffold_element(
+                            &mut document,
+                            context_parent,
+                            html_namespace,
+                            "tr",
+                            Vec::new(),
+                        );
+                        context_parent = row;
+                        fragment_ancestors.push(row);
+                    }
+                }
+
+                "option" | "optgroup" => {
+                    let select = append_fragment_scaffold_element(
+                        &mut document,
+                        context_parent,
+                        html_namespace,
+                        "select",
+                        Vec::new(),
+                    );
+                    context_parent = select;
+                    fragment_ancestors.push(select);
+                }
+
+                _ => {}
+            },
+
+            katz_dom::ElementNamespace::Svg if context.tag_name != "svg" => {
+                let svg = append_fragment_scaffold_element(
+                    &mut document,
+                    context_parent,
+                    katz_dom::ElementNamespace::Svg,
+                    "svg",
+                    Vec::new(),
+                );
+                context_parent = svg;
+                fragment_ancestors.push(svg);
+            }
+
+            katz_dom::ElementNamespace::MathMl if context.tag_name != "math" => {
+                let math = append_fragment_scaffold_element(
+                    &mut document,
+                    context_parent,
+                    katz_dom::ElementNamespace::MathMl,
+                    "math",
+                    Vec::new(),
+                );
+                context_parent = math;
+                fragment_ancestors.push(math);
+            }
+
+            _ => {}
+        }
+
+        // The context and table scaffold are tracked privately by NodeId.
+        let context_attributes = Vec::new();
+
+        let context_node = if context_is_html_root {
+            // For an html fragment context, the actual temporary HTML
+            // root is the context. Do not nest another html element in body.
+            html
+        } else {
+            let context_node = document.create_element_in_namespace(
+                context.namespace,
+                context.tag_name,
+                context_attributes,
+            );
+            append(&mut document, context_parent, context_node);
+            context_node
+        };
+
+        if context.namespace == html_namespace && context.tag_name == "table" {
+            fragment_table_node = Some(context_node);
+        }
+
+        let mut fragment_open_elements = if context_is_html_root {
+            vec![root, html]
+        } else {
+            vec![root, html, body]
+        };
+
+        if !context_is_html_root {
+            fragment_open_elements.extend(fragment_ancestors);
+            fragment_open_elements.push(context_node);
+        }
+
+        let (fragment_in_body, fragment_before_head) = if context_is_html_root {
+            (false, true)
+        } else {
+            (true, false)
+        };
+
+        (
+            Some((html, head, body)),
+            fragment_open_elements,
+            fragment_in_body,
+            fragment_before_head,
+            Some(context_node),
+            fragment_table_node,
+        )
+    } else {
+        (None, vec![root], false, true, None, None)
+    };
+
     let mut active_formatting_elements: Vec<Option<NodeId>> = Vec::new();
-    let mut template_stack: Vec<TemplateFrame> = Vec::new();
     let mut form_element_pointer: Option<NodeId> = None;
     let mut frameset_ok = true;
-    let mut in_body = false;
     let mut after_body = false;
     let mut after_after_body = false;
     let mut after_head = false;
-    let mut before_head = true;
+    let mut template_stack: Vec<TemplateFrame> = Vec::new();
+
+    // The fragment parsing algorithm starts in template insertion mode
+    // when the context element is an HTML template. The context element
+    // itself is not a template start tag parsed from the input, so use the
+    // document root as a sentinel that cannot match a template on the stack.
+    let fragment_context_is_template = fragment_context_node
+        .and_then(|id| document.get(id))
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == "template"
+        });
+
+    if fragment_context_is_template {
+        template_stack.push(TemplateFrame {
+            element: root,
+            insertion_mode: TemplateInsertionMode::Template,
+            resume_open_elements: open_elements.clone(),
+            active_formatting_marker_index: active_formatting_elements.len(),
+            resume_in_body: in_body,
+            resume_after_body: after_body,
+            resume_after_after_body: after_after_body,
+            resume_after_head: after_head,
+            resume_before_head: before_head,
+        });
+    }
 
     for token in tokens {
         match token {
@@ -156,7 +358,7 @@ pub fn parse(input: &str) -> Document {
             }
 
             Token::Text(text) => {
-                let text = if structure.is_none() {
+                let mut text = if structure.is_none() {
                     let remaining = text.trim_start_matches(|character| {
                         matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' ')
                     });
@@ -177,6 +379,38 @@ pub fn parse(input: &str) -> Document {
                     &mut open_elements,
                 );
 
+                // In an HTML fragment with an html context, the initial
+                // insertion mode is before head. Whitespace belongs before
+                // the implied head; non-whitespace advances through head
+                // and is then processed using the body insertion mode.
+                if !in_body
+                    && before_head
+                    && fragment_context_node == Some(html)
+                    && open_elements.last() == Some(&html)
+                {
+                    let leading_whitespace_len = text
+                        .char_indices()
+                        .find_map(|(index, character)| {
+                            (!matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                                .then_some(index)
+                        })
+                        .unwrap_or(text.len());
+
+                    if leading_whitespace_len > 0 {
+                        document
+                            .insert_text_before(html, Some(head), &text[..leading_whitespace_len])
+                            .expect("Could not insert text before the fragment head");
+                    }
+
+                    if leading_whitespace_len == text.len() {
+                        continue;
+                    }
+
+                    text = text[leading_whitespace_len..].to_owned();
+                    open_elements = vec![root, html, head];
+                    before_head = false;
+                }
+
                 if template_stack.is_empty()
                     && !is_text_mode_element(&document, &open_elements)
                     && !is_html_whitespace(&text)
@@ -189,6 +423,19 @@ pub fn parse(input: &str) -> Document {
                     && template_stack.last().is_some_and(|frame| {
                         frame.insertion_mode == TemplateInsertionMode::ColumnGroup
                     })
+                {
+                    continue;
+                }
+
+                // Non-whitespace text in a colgroup fragment context is
+                // ignored. Do not foster-parent it or pop the context.
+                if !is_html_whitespace(&text)
+                    && has_synthetic_fragment_context(
+                        &document,
+                        &open_elements,
+                        "colgroup",
+                        fragment_context_node,
+                    )
                 {
                     continue;
                 }
@@ -314,6 +561,7 @@ pub fn parse(input: &str) -> Document {
                             && !current_node_is_synthetic_fragment_context(
                                 &document,
                                 &open_elements,
+                                fragment_context_node,
                             )
                         {
                             open_elements.pop();
@@ -420,15 +668,7 @@ pub fn parse(input: &str) -> Document {
                     let body_is_on_stack = open_elements.contains(&body);
 
                     let in_fragment_context = open_elements.iter().any(|id| {
-                        document
-                            .get(*id)
-                            .and_then(|node| node.element())
-                            .is_some_and(|element| {
-                                element.attributes.iter().any(|attribute| {
-                                    attribute.name == "data-katz-fragment-context"
-                                        && attribute.value.starts_with("__katz_fragment_context_")
-                                })
-                            })
+                        is_synthetic_fragment_context_node(&document, *id, fragment_context_node)
                     });
 
                     let can_replace_body = if !in_body || after_head {
@@ -439,7 +679,12 @@ pub fn parse(input: &str) -> Document {
 
                     if template_stack.is_empty()
                         && (!in_fragment_context
-                            || has_synthetic_fragment_context(&document, &open_elements, "html"))
+                            || has_synthetic_fragment_context(
+                                &document,
+                                &open_elements,
+                                "html",
+                                fragment_context_node,
+                            ))
                         && can_replace_body
                     {
                         document
@@ -514,6 +759,7 @@ pub fn parse(input: &str) -> Document {
                         if current_node_is_synthetic_fragment_context(
                             &document,
                             &open_elements,
+                            fragment_context_node,
                         ) =>
                     {
                         continue;
@@ -586,10 +832,41 @@ pub fn parse(input: &str) -> Document {
                         continue;
                     }
 
-                    // Column-group elements are ignored in the "in body"
-                    // insertion mode unless a table is open.
-                    if matches!(name.as_str(), "col" | "colgroup")
-                        && last_table_position(&document, &open_elements).is_none()
+                    // A synthetic table used to establish a thead/tfoot
+                    // fragment context must not count as a real table when
+                    // processing HTML tokens at a foreign integration point.
+                    let section_context_uses_body_rules = fragment_context_node
+                        .and_then(|id| document.get(id))
+                        .and_then(|node| node.element())
+                        .is_some_and(|element| {
+                            matches!(element.tag_name.as_str(), "thead" | "tfoot")
+                        })
+                        && current_node_is_foreign_integration_point(&document, &open_elements)
+                        && last_table_position(&document, &open_elements).is_some_and(|position| {
+                            is_synthetic_fragment_table(
+                                &document,
+                                open_elements[position],
+                                fragment_context_node,
+                                fragment_table_node,
+                            )
+                        });
+
+                    // Table-structure tags are ignored in the in-body mode
+                    // when no applicable table is open.
+                    if (last_table_position(&document, &open_elements).is_none()
+                        || section_context_uses_body_rules)
+                        && matches!(
+                            name.as_str(),
+                            "caption"
+                                | "col"
+                                | "colgroup"
+                                | "tbody"
+                                | "tfoot"
+                                | "thead"
+                                | "tr"
+                                | "td"
+                                | "th"
+                        )
                     {
                         continue;
                     }
@@ -621,6 +898,8 @@ pub fn parse(input: &str) -> Document {
                         &mut active_formatting_elements,
                         &name,
                         &attributes,
+                        fragment_context_node,
+                        fragment_table_node,
                     ) {
                         continue;
                     }
@@ -670,7 +949,12 @@ pub fn parse(input: &str) -> Document {
                     }
 
                     if name == "input"
-                        && has_synthetic_fragment_context(&document, &open_elements, "select")
+                        && has_synthetic_fragment_context(
+                            &document,
+                            &open_elements,
+                            "select",
+                            fragment_context_node,
+                        )
                     {
                         continue;
                     }
@@ -835,10 +1119,11 @@ pub fn parse(input: &str) -> Document {
                             name.clone()
                         };
 
-                        let is_synthetic_context = element.attributes.iter().any(|attribute| {
-                            attribute.name == "data-katz-fragment-context"
-                                && attribute.value.starts_with("__katz_fragment_context_")
-                        });
+                        let is_synthetic_context = is_synthetic_fragment_context_node(
+                            &document,
+                            open_elements[position],
+                            fragment_context_node,
+                        );
 
                         if element.tag_name == target_name {
                             if is_synthetic_context {
@@ -869,6 +1154,7 @@ pub fn parse(input: &str) -> Document {
                             && !current_node_is_synthetic_fragment_context(
                                 &document,
                                 &open_elements,
+                                fragment_context_node,
                             )
                         {
                             open_elements.pop();
@@ -973,6 +1259,8 @@ pub fn parse(input: &str) -> Document {
                     &mut open_elements,
                     &mut active_formatting_elements,
                     &name,
+                    fragment_context_node,
+                    fragment_table_node,
                 ) {
                     continue;
                 }
@@ -1181,13 +1469,127 @@ pub fn parse(input: &str) -> Document {
         }
     }
 
-    // Even an empty document receives its required document elements.
-    ensure_document_structure(&mut document, root, &mut structure, &mut open_elements);
+    if let Some(context_node) = fragment_context_node {
+        // Template contents are stored in their own DocumentFragment.
+        let child_container = document
+            .get(context_node)
+            .and_then(|node| node.template_contents())
+            .unwrap_or(context_node);
+
+        let context_children = document
+            .get(child_container)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default();
+
+        // Foster-parented nodes and nodes inserted after the context has
+        // been popped are siblings of the temporary context in the body.
+        let parent = document.get(context_node).and_then(|node| node.parent());
+
+        let siblings = parent
+            .and_then(|parent| document.get(parent))
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default();
+
+        let mut fragment_nodes = Vec::new();
+
+        let mut append_unique = |candidates: &[NodeId]| {
+            for candidate in candidates {
+                if !fragment_nodes.contains(candidate) {
+                    fragment_nodes.push(*candidate);
+                }
+            }
+        };
+
+        // Table foster parenting can place fragment nodes beside the
+        // temporary table ancestor rather than beside the context element.
+        let fragment_table = fragment_table_node;
+
+        let mut following_table_siblings = Vec::new();
+
+        if let Some(table) = fragment_table {
+            if let Some(table_parent) = document.get(table).and_then(|node| node.parent()) {
+                let table_siblings = document
+                    .get(table_parent)
+                    .map(|node| node.children().to_vec())
+                    .unwrap_or_default();
+
+                if let Some(position) = table_siblings.iter().position(|id| *id == table) {
+                    append_unique(&table_siblings[..position]);
+                    following_table_siblings.extend_from_slice(&table_siblings[position + 1..]);
+                }
+            }
+        }
+
+        let mut found_context = false;
+
+        for sibling in &siblings {
+            if *sibling == context_node {
+                found_context = true;
+                append_unique(&context_children);
+            } else {
+                append_unique(std::slice::from_ref(sibling));
+            }
+        }
+
+        if !found_context {
+            append_unique(&context_children);
+        }
+
+        append_unique(&following_table_siblings);
+        drop(append_unique);
+
+        for child in fragment_nodes {
+            document
+                .move_child_before(root, child, None)
+                .expect("Could not extract native fragment child");
+        }
+
+        let html = structure
+            .expect("Native fragment parsing must have document scaffolding")
+            .0;
+
+        document
+            .remove_child(root, html)
+            .expect("Could not remove native fragment scaffolding");
+    } else {
+        // Document parsing retains its existing finalization behavior.
+        ensure_document_structure(&mut document, root, &mut structure, &mut open_elements);
+    }
 
     document
 }
 
 /// Parse HTML fragment contents using an HTML element as the context.
+#[cfg(any(test, feature = "native-fragment-test"))]
+pub fn parse_fragment_native(
+    input: &str,
+    namespace: katz_dom::ElementNamespace,
+    context_tag: &str,
+) -> Document {
+    let mut tag = context_tag.trim().to_ascii_lowercase();
+
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        || (namespace == katz_dom::ElementNamespace::Html && is_void_element(&tag))
+    {
+        tag = "div".to_owned();
+    }
+
+    if namespace == katz_dom::ElementNamespace::Svg {
+        tag = adjust_svg_tag_name(&tag);
+    }
+
+    let context = TokenizerContext {
+        namespace,
+        tag_name: &tag,
+    };
+
+    let tokens = tokenize_with_context(input, Some(context));
+    parse_tokens_with_fragment_context(tokens, Some(context))
+}
+
 pub fn parse_fragment(input: &str, context_tag: &str) -> Document {
     parse_fragment_in_namespace(input, katz_dom::ElementNamespace::Html, context_tag)
 }
@@ -1604,22 +2006,43 @@ fn current_node_namespace(
     current_node_element(document, open_elements).map(|element| element.namespace)
 }
 
+fn is_synthetic_fragment_context_node(
+    document: &Document,
+    node_id: NodeId,
+    fragment_context_node: Option<NodeId>,
+) -> bool {
+    if let Some(context_node) = fragment_context_node {
+        return node_id == context_node;
+    }
+
+    // The existing wrapper parser has no native context NodeId. Preserve
+    // its collision-avoiding marker-based detection.
+    document
+        .get(node_id)
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.attributes.iter().any(|attribute| {
+                attribute.name == "data-katz-fragment-context"
+                    && attribute.value.starts_with("__katz_fragment_context_")
+            })
+        })
+}
+
 fn current_node_is_synthetic_fragment_context(
     document: &Document,
     open_elements: &[NodeId],
+    fragment_context_node: Option<NodeId>,
 ) -> bool {
-    current_node_element(document, open_elements).is_some_and(|element| {
-        element.attributes.iter().any(|attribute| {
-            attribute.name == "data-katz-fragment-context"
-                && attribute.value.starts_with("__katz_fragment_context_")
-        })
-    })
+    open_elements
+        .last()
+        .is_some_and(|id| is_synthetic_fragment_context_node(document, *id, fragment_context_node))
 }
 
 fn has_synthetic_fragment_context(
     document: &Document,
     open_elements: &[NodeId],
     tag: &str,
+    fragment_context_node: Option<NodeId>,
 ) -> bool {
     open_elements.iter().any(|id| {
         document
@@ -1628,12 +2051,31 @@ fn has_synthetic_fragment_context(
             .is_some_and(|element| {
                 element.namespace == katz_dom::ElementNamespace::Html
                     && element.tag_name == tag
-                    && element.attributes.iter().any(|attribute| {
-                        attribute.name == "data-katz-fragment-context"
-                            && attribute.value.starts_with("__katz_fragment_context_")
-                    })
+                    && is_synthetic_fragment_context_node(document, *id, fragment_context_node)
             })
     })
+}
+
+fn is_synthetic_fragment_table(
+    document: &Document,
+    node_id: NodeId,
+    fragment_context_node: Option<NodeId>,
+    fragment_table_node: Option<NodeId>,
+) -> bool {
+    if fragment_context_node.is_some() {
+        return fragment_table_node == Some(node_id);
+    }
+
+    // Preserve legacy marker detection for the wrapper-based parser.
+    document
+        .get(node_id)
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.attributes.iter().any(|attribute| {
+                attribute.name == "data-katz-fragment-table"
+                    && attribute.value.starts_with("__katz_fragment_table_")
+            })
+        })
 }
 
 fn is_svg_html_integration_point(document: &Document, open_elements: &[NodeId]) -> bool {
@@ -2458,40 +2900,36 @@ fn handle_table_start_tag(
     active_formatting_elements: &mut Vec<Option<NodeId>>,
     name: &str,
     attributes: &[Attribute],
+    fragment_context_node: Option<NodeId>,
+    fragment_table_node: Option<NodeId>,
 ) -> bool {
     let Some(table_position) = last_table_position(document, open_elements) else {
         return false;
     };
 
-    let table_is_fragment_wrapper = document
-        .get(open_elements[table_position])
-        .and_then(|node| node.element())
-        .is_some_and(|element| {
-            element.attributes.iter().any(|attribute| {
-                attribute.name == "data-katz-fragment-table"
-                    && attribute.value.starts_with("__katz_fragment_table_")
-            })
-        });
+    let table_is_fragment_wrapper = is_synthetic_fragment_table(
+        document,
+        open_elements[table_position],
+        fragment_context_node,
+        fragment_table_node,
+    );
 
-    let caption_fragment_context_is_open = open_elements.iter().any(|id| {
-        document
-            .get(*id)
-            .and_then(|node| node.element())
-            .is_some_and(|element| {
-                element.namespace == katz_dom::ElementNamespace::Html
-                    && element.tag_name == "caption"
-                    && element.attributes.iter().any(|attribute| {
-                        attribute.name == "data-katz-fragment-context"
-                            && attribute.value.starts_with("__katz_fragment_context_")
-                    })
-            })
-    });
+    let caption_fragment_context_is_open =
+        has_synthetic_fragment_context(document, open_elements, "caption", fragment_context_node);
 
     if table_is_fragment_wrapper {
-        let colgroup_context = has_synthetic_fragment_context(document, open_elements, "colgroup");
-        let tbody_context = has_synthetic_fragment_context(document, open_elements, "tbody");
-        let tr_context = has_synthetic_fragment_context(document, open_elements, "tr");
-        let td_context = has_synthetic_fragment_context(document, open_elements, "td");
+        let colgroup_context = has_synthetic_fragment_context(
+            document,
+            open_elements,
+            "colgroup",
+            fragment_context_node,
+        );
+        let tbody_context =
+            has_synthetic_fragment_context(document, open_elements, "tbody", fragment_context_node);
+        let tr_context =
+            has_synthetic_fragment_context(document, open_elements, "tr", fragment_context_node);
+        let td_context =
+            has_synthetic_fragment_context(document, open_elements, "td", fragment_context_node);
 
         // The column-group context accepts column elements; other start
         // tags must not become children of the synthetic context.
@@ -2671,15 +3109,11 @@ fn handle_table_start_tag(
         "table" => {
             // In a table fragment context, an input table start tag must not
             // close the synthetic context element.
-            let table_is_fragment_context = document
-                .get(open_elements[table_position])
-                .and_then(|node| node.element())
-                .is_some_and(|element| {
-                    element.attributes.iter().any(|attribute| {
-                        attribute.name == "data-katz-fragment-context"
-                            && attribute.value.starts_with("__katz_fragment_context_")
-                    })
-                });
+            let table_is_fragment_context = is_synthetic_fragment_context_node(
+                document,
+                open_elements[table_position],
+                fragment_context_node,
+            );
 
             if table_is_fragment_context {
                 return true;
@@ -2711,23 +3145,13 @@ fn handle_table_end_tag(
     open_elements: &mut Vec<NodeId>,
     active_formatting_elements: &mut Vec<Option<NodeId>>,
     name: &str,
+    fragment_context_node: Option<NodeId>,
+    fragment_table_node: Option<NodeId>,
 ) -> bool {
     // The marked caption is a fragment context, not a caption element
     // that an input </caption> token may close.
     if name == "caption"
-        && open_elements.iter().any(|id| {
-            document
-                .get(*id)
-                .and_then(|node| node.element())
-                .is_some_and(|element| {
-                    element.namespace == katz_dom::ElementNamespace::Html
-                        && element.tag_name == "caption"
-                        && element.attributes.iter().any(|attribute| {
-                            attribute.name == "data-katz-fragment-context"
-                                && attribute.value.starts_with("__katz_fragment_context_")
-                        })
-                })
-        })
+        && has_synthetic_fragment_context(document, open_elements, "caption", fragment_context_node)
     {
         return true;
     }
@@ -2737,40 +3161,46 @@ fn handle_table_end_tag(
     };
 
     if name == "table"
-        && document
-            .get(open_elements[table_position])
-            .and_then(|node| node.element())
-            .is_some_and(|element| {
-                element.attributes.iter().any(|attribute| {
-                    attribute.name == "data-katz-fragment-context"
-                        && attribute.value.starts_with("__katz_fragment_context_")
-                })
-            })
+        && is_synthetic_fragment_context_node(
+            document,
+            open_elements[table_position],
+            fragment_context_node,
+        )
     {
         return true;
     }
 
-    let table_is_fragment_wrapper = document
-        .get(open_elements[table_position])
-        .and_then(|node| node.element())
-        .is_some_and(|element| {
-            element.attributes.iter().any(|attribute| {
-                attribute.name == "data-katz-fragment-table"
-                    && attribute.value.starts_with("__katz_fragment_table_")
-            })
-        });
+    let table_is_fragment_wrapper = is_synthetic_fragment_table(
+        document,
+        open_elements[table_position],
+        fragment_context_node,
+        fragment_table_node,
+    );
 
     if table_is_fragment_wrapper {
-        let colgroup_context = has_synthetic_fragment_context(document, open_elements, "colgroup");
-        let tbody_context = has_synthetic_fragment_context(document, open_elements, "tbody");
-        let tr_context = has_synthetic_fragment_context(document, open_elements, "tr");
-        let td_context = has_synthetic_fragment_context(document, open_elements, "td");
-        let caption_context = has_synthetic_fragment_context(document, open_elements, "caption");
+        let colgroup_context = has_synthetic_fragment_context(
+            document,
+            open_elements,
+            "colgroup",
+            fragment_context_node,
+        );
+        let tbody_context =
+            has_synthetic_fragment_context(document, open_elements, "tbody", fragment_context_node);
+        let tr_context =
+            has_synthetic_fragment_context(document, open_elements, "tr", fragment_context_node);
+        let td_context =
+            has_synthetic_fragment_context(document, open_elements, "td", fragment_context_node);
+        let caption_context = has_synthetic_fragment_context(
+            document,
+            open_elements,
+            "caption",
+            fragment_context_node,
+        );
 
         if (caption_context && name == "table")
             || (colgroup_context && matches!(name, "colgroup" | "table"))
             || (tbody_context && matches!(name, "tbody" | "thead" | "tfoot" | "table"))
-            || (tr_context && matches!(name, "tr" | "table"))
+            || (tr_context && matches!(name, "tbody" | "tfoot" | "thead" | "tr" | "table"))
             || (td_context
                 && matches!(
                     name,
@@ -3629,6 +4059,60 @@ enum TextMode {
     PlainText,
 }
 
+#[derive(Clone, Copy)]
+struct TokenizerContext<'a> {
+    namespace: katz_dom::ElementNamespace,
+    tag_name: &'a str,
+}
+
+type ForeignStackEntry = (String, katz_dom::ElementNamespace, bool, bool);
+
+fn initial_tokenizer_text_mode(context: TokenizerContext<'_>) -> Option<(String, TextMode)> {
+    if context.namespace != katz_dom::ElementNamespace::Html {
+        return None;
+    }
+
+    let tag = context.tag_name.to_ascii_lowercase();
+
+    let mode = match tag.as_str() {
+        "title" | "textarea" => TextMode::Rcdata,
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" => TextMode::RawText,
+        "script" => TextMode::ScriptData,
+        "plaintext" => TextMode::PlainText,
+        _ => return None,
+    };
+
+    let appropriate_end_tag = if matches!(mode, TextMode::ScriptData) {
+        String::new()
+    } else {
+        tag
+    };
+
+    Some((appropriate_end_tag, mode))
+}
+
+fn initial_foreign_stack(context: TokenizerContext<'_>) -> Vec<ForeignStackEntry> {
+    use katz_dom::ElementNamespace;
+
+    let tag = context.tag_name.to_ascii_lowercase();
+
+    let html_integration_point = context.namespace == ElementNamespace::Svg
+        && matches!(tag.as_str(), "foreignobject" | "desc" | "title");
+
+    // annotation-xml needs its encoding attribute to determine whether
+    // it is an HTML integration point. The current public fragment API
+    // does not supply context attributes, so it remains false here.
+    let mathml_text_integration_point = context.namespace == ElementNamespace::MathMl
+        && matches!(tag.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext");
+
+    vec![(
+        tag,
+        context.namespace,
+        html_integration_point,
+        mathml_text_integration_point,
+    )]
+}
+
 fn parse_comment(chars: &[char], start: usize) -> (String, usize) {
     let content_start = start + 4;
 
@@ -3926,16 +4410,20 @@ fn parse_doctype(chars: &[char], keyword_start: usize) -> (Token, usize) {
 }
 
 fn tokenize(input: &str) -> Vec<Token> {
+    tokenize_with_context(input, None)
+}
+
+fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> Vec<Token> {
     let chars: Vec<char> = input.chars().collect();
     let mut cursor = 0;
     let mut tokens = Vec::new();
-    let mut text_mode: Option<(String, TextMode)> = None;
+    let mut text_mode = context.and_then(initial_tokenizer_text_mode);
 
     // (lowercase tag name, is SVG namespace, is HTML integration point)
     use katz_dom::ElementNamespace;
 
-    // (lowercase tag name, namespace, HTML integration point, MathML text integration point)
-    let mut foreign_stack: Vec<(String, ElementNamespace, bool, bool)> = Vec::new();
+    // Begin with the fragment context when one is supplied.
+    let mut foreign_stack = context.map(initial_foreign_stack).unwrap_or_default();
 
     while cursor < chars.len() {
         // Handle text elements until their appropriate closing tag.
@@ -4843,5 +5331,560 @@ mod comment_tokenizer_tests {
             tokens.get(2),
             Some(Token::Text(text)) if text == "BAZ"
         ));
+    }
+}
+
+#[cfg(test)]
+mod fragment_tokenizer_context_tests {
+    use super::{
+        Token, TokenizerContext, initial_foreign_stack, initial_tokenizer_text_mode,
+        tokenize_with_context,
+    };
+    use katz_dom::ElementNamespace;
+
+    #[test]
+    fn textarea_context_starts_in_rcdata() {
+        let context = TokenizerContext {
+            namespace: ElementNamespace::Html,
+            tag_name: "textarea",
+        };
+
+        let tokens = tokenize_with_context("a&amp;<b></textarea><i>x</i>", Some(context));
+
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Text(text)) if text == "a&<b>"
+        ));
+        assert!(matches!(
+            tokens.get(2),
+            Some(Token::StartTag { name, .. }) if name == "i"
+        ));
+    }
+
+    #[test]
+    fn script_fragment_context_does_not_match_context_end_tag() {
+        let context = TokenizerContext {
+            namespace: ElementNamespace::Html,
+            tag_name: "script",
+        };
+
+        let tokens = tokenize_with_context("<!-- inside </script> -->", Some(context));
+
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Text(text)) if text == "<!-- inside </script> -->"
+        ));
+    }
+
+    #[test]
+    fn style_context_starts_in_raw_text() {
+        let context = TokenizerContext {
+            namespace: ElementNamespace::Html,
+            tag_name: "style",
+        };
+
+        let tokens = tokenize_with_context("a&amp;<b></style><i>", Some(context));
+
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Text(text)) if text == "a&amp;<b>"
+        ));
+        assert!(matches!(
+            tokens.get(2),
+            Some(Token::StartTag { name, .. }) if name == "i"
+        ));
+    }
+
+    #[test]
+    fn plaintext_context_consumes_remaining_markup_as_text() {
+        let context = TokenizerContext {
+            namespace: ElementNamespace::Html,
+            tag_name: "plaintext",
+        };
+
+        let tokens = tokenize_with_context("<b>a&amp;</b>", Some(context));
+
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::Text(text)) if text == "<b>a&amp;</b>"
+        ));
+    }
+
+    #[test]
+    fn svg_context_seeds_foreign_namespace_and_integration_point() {
+        let context = TokenizerContext {
+            namespace: ElementNamespace::Svg,
+            tag_name: "foreignObject",
+        };
+
+        assert_eq!(
+            initial_foreign_stack(context),
+            vec![(
+                "foreignobject".to_owned(),
+                ElementNamespace::Svg,
+                true,
+                false,
+            )]
+        );
+
+        assert!(initial_tokenizer_text_mode(context).is_none());
+    }
+
+    #[test]
+    fn mathml_context_seeds_text_integration_point() {
+        let context = TokenizerContext {
+            namespace: ElementNamespace::MathMl,
+            tag_name: "mi",
+        };
+
+        assert_eq!(
+            initial_foreign_stack(context),
+            vec![("mi".to_owned(), ElementNamespace::MathMl, false, true,)]
+        );
+
+        assert!(initial_tokenizer_text_mode(context).is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_fragment_parser_tests {
+    use super::parse_fragment_native;
+    use katz_dom::ElementNamespace;
+
+    #[test]
+    fn native_div_context_returns_only_fragment_children() {
+        let document = parse_fragment_native(
+            "<p>hello</p><span>world</span>",
+            ElementNamespace::Html,
+            "div",
+        );
+
+        let root = document.root();
+        let children = document.get(root).unwrap().children();
+
+        assert_eq!(children.len(), 2);
+
+        let tags = children
+            .iter()
+            .map(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .map(|element| element.tag_name.as_str())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(tags, vec!["p", "span"]);
+    }
+
+    #[test]
+    fn native_textarea_context_uses_rcdata_tokenization() {
+        let document =
+            parse_fragment_native("a&amp;<b>text</b>", ElementNamespace::Html, "textarea");
+
+        let root = document.root();
+        let children = document.get(root).unwrap().children();
+
+        assert_eq!(children.len(), 1);
+
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == "a&<b>text</b>"
+        ));
+    }
+
+    #[test]
+    fn native_svg_context_creates_foreign_namespace_children() {
+        let document = parse_fragment_native("<circle></circle>", ElementNamespace::Svg, "svg");
+
+        let root = document.root();
+        let children = document.get(root).unwrap().children();
+
+        assert_eq!(children.len(), 1);
+
+        let element = document
+            .get(children[0])
+            .and_then(|node| node.element())
+            .unwrap();
+
+        assert_eq!(element.namespace, ElementNamespace::Svg);
+        assert_eq!(element.tag_name, "circle");
+    }
+
+    #[test]
+    fn native_fragment_does_not_confuse_user_attributes_with_scaffolding() {
+        let document = parse_fragment_native(
+            "<tbody data-katz-fragment-context=\"__katz_fragment_context_native__\"><tr><td>cell</td></tr></tbody>",
+            ElementNamespace::Html,
+            "table",
+        );
+
+        let root = document.root();
+        let children = document.get(root).unwrap().children();
+
+        assert_eq!(children.len(), 1);
+
+        let tbody_id = children[0];
+        let tbody = document
+            .get(tbody_id)
+            .and_then(|node| node.element())
+            .unwrap();
+
+        assert_eq!(tbody.tag_name, "tbody");
+        assert!(tbody.attributes.iter().any(|attribute| {
+            attribute.name == "data-katz-fragment-context"
+                && attribute.value == "__katz_fragment_context_native__"
+        }));
+
+        let tbody_children = document.get(tbody_id).unwrap().children();
+        assert_eq!(tbody_children.len(), 1);
+
+        let tr = document
+            .get(tbody_children[0])
+            .and_then(|node| node.element())
+            .unwrap();
+
+        assert_eq!(tr.tag_name, "tr");
+    }
+}
+
+#[cfg(test)]
+mod native_table_fragment_context_tests {
+    use super::parse_fragment_native;
+    use katz_dom::{Document, ElementNamespace, NodeKind};
+
+    fn root_element_tags(document: &Document) -> Vec<String> {
+        document
+            .get(document.root())
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .map(|element| element.tag_name.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_table_context_creates_missing_section_and_row() {
+        let document =
+            parse_fragment_native("<tr><td>cell</td></tr>", ElementNamespace::Html, "table");
+
+        assert_eq!(root_element_tags(&document), vec!["tbody"]);
+
+        let section = document.get(document.root()).unwrap().children()[0];
+        let row = document.get(section).unwrap().children()[0];
+        let cell = document.get(row).unwrap().children()[0];
+
+        assert_eq!(
+            document
+                .get(cell)
+                .and_then(|node| node.element())
+                .unwrap()
+                .tag_name,
+            "td"
+        );
+    }
+
+    #[test]
+    fn native_tbody_context_accepts_rows() {
+        let document =
+            parse_fragment_native("<tr><td>cell</td></tr>", ElementNamespace::Html, "tbody");
+
+        assert_eq!(root_element_tags(&document), vec!["tr"]);
+    }
+
+    #[test]
+    fn native_tr_context_accepts_cells() {
+        let document = parse_fragment_native("<td>cell</td>", ElementNamespace::Html, "tr");
+
+        assert_eq!(root_element_tags(&document), vec!["td"]);
+    }
+
+    #[test]
+    fn native_tr_context_ignores_stray_section_end_tags() {
+        let document =
+            parse_fragment_native("</tbody></tfoot></thead><td>", ElementNamespace::Html, "tr");
+
+        assert_eq!(root_element_tags(&document), vec!["td"]);
+    }
+
+    #[test]
+    fn native_td_context_keeps_text_inside_the_cell() {
+        let document = parse_fragment_native("cell text", ElementNamespace::Html, "td");
+
+        let children = document.get(document.root()).unwrap().children();
+        assert_eq!(children.len(), 1);
+
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            NodeKind::Text(text) if text == "cell text"
+        ));
+    }
+
+    #[test]
+    fn native_table_context_extracts_foster_parented_text() {
+        let document = parse_fragment_native(
+            "fostered text<tr><td>cell</td></tr>",
+            ElementNamespace::Html,
+            "table",
+        );
+
+        let children = document.get(document.root()).unwrap().children();
+        assert_eq!(children.len(), 2);
+
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            NodeKind::Text(text) if text == "fostered text"
+        ));
+
+        assert_eq!(
+            document
+                .get(children[1])
+                .and_then(|node| node.element())
+                .unwrap()
+                .tag_name,
+            "tbody"
+        );
+    }
+}
+
+#[cfg(test)]
+mod native_extended_fragment_context_tests {
+    use super::parse_fragment_native;
+    use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
+
+    fn element_tags(document: &Document, parent: NodeId) -> Vec<String> {
+        document
+            .get(parent)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .map(|element| element.tag_name.clone())
+            })
+            .collect()
+    }
+
+    fn assert_row_context(context: &str, cell: &str) {
+        let document =
+            parse_fragment_native("<tr><th>heading</th></tr>", ElementNamespace::Html, context);
+
+        let root = document.root();
+        assert_eq!(element_tags(&document, root), vec!["tr"]);
+
+        let row = document.get(root).unwrap().children()[0];
+        assert_eq!(element_tags(&document, row), vec![cell]);
+    }
+
+    #[test]
+    fn native_thead_context_accepts_rows() {
+        assert_row_context("thead", "th");
+    }
+
+    #[test]
+    fn native_tfoot_context_accepts_rows() {
+        assert_row_context("tfoot", "th");
+    }
+
+    #[test]
+    fn native_caption_context_keeps_content_inside_caption() {
+        let document =
+            parse_fragment_native("<b>caption text</b>", ElementNamespace::Html, "caption");
+
+        let root = document.root();
+        assert_eq!(element_tags(&document, root), vec!["b"]);
+
+        let bold = document.get(root).unwrap().children()[0];
+        let children = document.get(bold).unwrap().children();
+
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            NodeKind::Text(text) if text == "caption text"
+        ));
+    }
+
+    #[test]
+    fn native_colgroup_context_ignores_non_whitespace_text() {
+        let document = parse_fragment_native("foo<col>", ElementNamespace::Html, "colgroup");
+
+        let children = document.get(document.root()).unwrap().children();
+        assert_eq!(children.len(), 1);
+        assert_eq!(element_tags(&document, document.root()), vec!["col"]);
+    }
+
+    #[test]
+    fn native_colgroup_context_accepts_columns() {
+        let document =
+            parse_fragment_native("<col span=\"2\">", ElementNamespace::Html, "colgroup");
+
+        assert_eq!(element_tags(&document, document.root()), vec!["col"]);
+    }
+
+    #[test]
+    fn native_select_context_accepts_multiple_options() {
+        let document = parse_fragment_native(
+            "<option>one</option><option>two</option>",
+            ElementNamespace::Html,
+            "select",
+        );
+
+        assert_eq!(
+            element_tags(&document, document.root()),
+            vec!["option", "option"]
+        );
+    }
+
+    #[test]
+    fn native_option_context_extracts_option_after_context() {
+        let document =
+            parse_fragment_native("<option>next</option>", ElementNamespace::Html, "option");
+
+        let root = document.root();
+        assert_eq!(element_tags(&document, root), vec!["option"]);
+
+        let option = document.get(root).unwrap().children()[0];
+        let children = document.get(option).unwrap().children();
+
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            NodeKind::Text(text) if text == "next"
+        ));
+    }
+
+    #[test]
+    fn native_optgroup_context_accepts_options() {
+        let document =
+            parse_fragment_native("<option>one</option>", ElementNamespace::Html, "optgroup");
+
+        assert_eq!(element_tags(&document, document.root()), vec!["option"]);
+    }
+}
+
+#[cfg(test)]
+mod native_fragment_regression_tests {
+    use super::parse_fragment_native;
+    use katz_dom::{Document, ElementNamespace, NodeKind};
+
+    fn root_children(document: &Document) -> Vec<katz_dom::NodeId> {
+        document.get(document.root()).unwrap().children().to_vec()
+    }
+
+    fn root_element_tags(document: &Document) -> Vec<String> {
+        root_children(document)
+            .iter()
+            .filter_map(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .map(|element| element.tag_name.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_html_context_returns_head_and_body_for_empty_input() {
+        let document = parse_fragment_native("", ElementNamespace::Html, "html");
+
+        assert_eq!(root_element_tags(&document), vec!["head", "body"]);
+    }
+
+    #[test]
+    fn native_html_context_places_initial_text_inside_body() {
+        let document = parse_fragment_native(
+            "setting html's innerHTML",
+            katz_dom::ElementNamespace::Html,
+            "html",
+        );
+
+        let root = document.root();
+        let root_children = document.get(root).unwrap().children();
+
+        let body = root_children
+            .iter()
+            .copied()
+            .find(|id| {
+                document
+                    .get(*id)
+                    .and_then(|node| node.element())
+                    .is_some_and(|element| element.tag_name == "body")
+            })
+            .expect("The html fragment should contain an implied body");
+
+        let body_children = document.get(body).unwrap().children();
+        assert_eq!(body_children.len(), 1);
+
+        assert!(matches!(
+            document.get(body_children[0]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == "setting html's innerHTML"
+        ));
+    }
+
+    #[test]
+    fn native_html_context_handles_body_start_tag() {
+        let document = parse_fragment_native("<body><span>", ElementNamespace::Html, "html");
+
+        assert_eq!(root_element_tags(&document), vec!["head", "body"]);
+
+        let body = root_children(&document)[1];
+        let body_children = document.get(body).unwrap().children();
+
+        assert_eq!(body_children.len(), 1);
+        assert_eq!(
+            document
+                .get(body_children[0])
+                .and_then(|node| node.element())
+                .unwrap()
+                .tag_name,
+            "span"
+        );
+    }
+
+    #[test]
+    fn native_html_context_handles_frameset_replacement() {
+        let document = parse_fragment_native("<frameset><span>", ElementNamespace::Html, "html");
+
+        assert_eq!(root_element_tags(&document), vec!["head", "frameset"]);
+    }
+
+    #[test]
+    fn native_html_context_extracts_comment_after_html_end_tag() {
+        let document = parse_fragment_native("</html><!--abc-->", ElementNamespace::Html, "html");
+
+        let children = root_children(&document);
+        assert_eq!(children.len(), 3);
+
+        assert!(matches!(
+            document.get(children[2]).unwrap().kind(),
+            NodeKind::Comment(text) if text == "abc"
+        ));
+    }
+
+    #[test]
+    fn native_html_body_context_ignores_tbody_but_keeps_span() {
+        let document = parse_fragment_native(
+            "<tbody><span>ignored</span>",
+            ElementNamespace::Html,
+            "body",
+        );
+
+        let children = root_children(&document);
+        assert_eq!(children.len(), 1);
+
+        let span = document
+            .get(children[0])
+            .and_then(|node| node.element())
+            .unwrap();
+
+        assert_eq!(span.tag_name, "span");
     }
 }

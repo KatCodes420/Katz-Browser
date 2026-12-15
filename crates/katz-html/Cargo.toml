@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+native-fragment-test = []
+
 [dependencies]
 katz-dom = { path = "../katz-dom" }
 

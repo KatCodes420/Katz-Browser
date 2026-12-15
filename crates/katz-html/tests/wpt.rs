@@ -19,6 +19,23 @@ fn compares_wpt_tree_construction_fixtures() {
 
     let directory = PathBuf::from(directory);
 
+    let use_native_fragment_parser = env::var_os("KATZ_WPT_NATIVE_FRAGMENT").is_some();
+
+    #[cfg(not(feature = "native-fragment-test"))]
+    assert!(
+        !use_native_fragment_parser,
+        "Set Cargo feature native-fragment-test to run the native fragment parser."
+    );
+
+    println!(
+        "Fragment parser mode: {}",
+        if use_native_fragment_parser {
+            "native experimental"
+        } else {
+            "existing wrapper"
+        }
+    );
+
     let files =
         env::var("KATZ_WPT_FILES").unwrap_or_else(|_| "tests1.dat,comments01.dat".to_owned());
 
@@ -60,26 +77,7 @@ fn compares_wpt_tree_construction_fixtures() {
                 continue;
             }
 
-            let document = match &case.fragment_context {
-                Some(context) => {
-                    let mut parts = context.split_whitespace();
-
-                    match parts.next() {
-                        Some("svg") => katz_html::parse_fragment_in_namespace(
-                            &case.input,
-                            katz_dom::ElementNamespace::Svg,
-                            parts.next().unwrap_or("svg"),
-                        ),
-                        Some("math") => katz_html::parse_fragment_in_namespace(
-                            &case.input,
-                            katz_dom::ElementNamespace::MathMl,
-                            parts.next().unwrap_or("math"),
-                        ),
-                        _ => katz_html::parse_fragment(&case.input, context),
-                    }
-                }
-                None => katz_html::parse(&case.input),
-            };
+            let document = parse_fixture_case(case, use_native_fragment_parser);
             let actual_tree = dump_document(&document);
 
             if actual_tree == case.expected_tree {
@@ -120,6 +118,72 @@ fn compares_wpt_tree_construction_fixtures() {
         failed, 0,
         "{failed} WPT DOM tree comparisons failed. See diagnostics above."
     );
+}
+
+fn parse_fixture_case(case: &FixtureCase, use_native_fragment_parser: bool) -> Document {
+    #[cfg(not(feature = "native-fragment-test"))]
+    let _ = use_native_fragment_parser;
+
+    match &case.fragment_context {
+        Some(context) => {
+            let mut parts = context.split_whitespace();
+
+            match parts.next() {
+                Some("svg") => {
+                    let context_tag = parts.next().unwrap_or("svg");
+
+                    #[cfg(feature = "native-fragment-test")]
+                    if use_native_fragment_parser {
+                        return katz_html::parse_fragment_native(
+                            &case.input,
+                            katz_dom::ElementNamespace::Svg,
+                            context_tag,
+                        );
+                    }
+
+                    katz_html::parse_fragment_in_namespace(
+                        &case.input,
+                        katz_dom::ElementNamespace::Svg,
+                        context_tag,
+                    )
+                }
+
+                Some("math") => {
+                    let context_tag = parts.next().unwrap_or("math");
+
+                    #[cfg(feature = "native-fragment-test")]
+                    if use_native_fragment_parser {
+                        return katz_html::parse_fragment_native(
+                            &case.input,
+                            katz_dom::ElementNamespace::MathMl,
+                            context_tag,
+                        );
+                    }
+
+                    katz_html::parse_fragment_in_namespace(
+                        &case.input,
+                        katz_dom::ElementNamespace::MathMl,
+                        context_tag,
+                    )
+                }
+
+                _ => {
+                    #[cfg(feature = "native-fragment-test")]
+                    if use_native_fragment_parser {
+                        return katz_html::parse_fragment_native(
+                            &case.input,
+                            katz_dom::ElementNamespace::Html,
+                            context,
+                        );
+                    }
+
+                    katz_html::parse_fragment(&case.input, context)
+                }
+            }
+        }
+
+        None => katz_html::parse(&case.input),
+    }
 }
 
 fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
