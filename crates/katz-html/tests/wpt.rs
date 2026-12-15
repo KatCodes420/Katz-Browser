@@ -277,6 +277,14 @@ fn dump_node(document: &Document, id: NodeId, depth: usize, lines: &mut Vec<Stri
             }
         }
 
+        NodeKind::DocumentFragment => {
+            lines.push(format!("| {indentation}content"));
+
+            for child in node.children() {
+                dump_node(document, *child, depth + 1, lines);
+            }
+        }
+
         NodeKind::DocumentType {
             name,
             public_identifier,
@@ -322,6 +330,10 @@ fn dump_node(document: &Document, id: NodeId, depth: usize, lines: &mut Vec<Stri
                     "| {attribute_indentation}{}=\"{}\"",
                     attribute.name, attribute.value
                 ));
+            }
+
+            if let Some(fragment) = element.template_contents {
+                dump_node(document, fragment, depth + 1, lines);
             }
 
             for child in node.children() {

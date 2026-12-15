@@ -29,6 +29,30 @@ enum Token {
     Text(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateInsertionMode {
+    Template,
+    Body,
+    Table,
+    ColumnGroup,
+    TableBody,
+    Row,
+    Cell,
+}
+
+#[derive(Clone, Debug)]
+struct TemplateFrame {
+    element: NodeId,
+    insertion_mode: TemplateInsertionMode,
+    resume_open_elements: Vec<NodeId>,
+    active_formatting_marker_index: usize,
+    resume_in_body: bool,
+    resume_after_body: bool,
+    resume_after_after_body: bool,
+    resume_after_head: bool,
+    resume_before_head: bool,
+}
+
 pub fn parse(input: &str) -> Document {
     let tokens = tokenize(input);
     let mut document = Document::new();
@@ -37,6 +61,9 @@ pub fn parse(input: &str) -> Document {
     let mut structure: Option<(NodeId, NodeId, NodeId)> = None;
     let mut open_elements = vec![root];
     let mut active_formatting_elements: Vec<Option<NodeId>> = Vec::new();
+    let mut template_stack: Vec<TemplateFrame> = Vec::new();
+    let mut form_element_pointer: Option<NodeId> = None;
+    let mut frameset_ok = true;
     let mut in_body = false;
     let mut after_body = false;
     let mut after_after_body = false;
@@ -89,7 +116,7 @@ pub fn parse(input: &str) -> Document {
                     None => root,
                     Some(_) if after_after_body => root,
                     Some((html, _, _)) if after_body => html,
-                    Some(_) => *open_elements.last().unwrap_or(&root),
+                    Some(_) => current_insertion_target(&document, &open_elements),
                 };
 
                 let id = document.create_comment(text);
@@ -121,7 +148,7 @@ pub fn parse(input: &str) -> Document {
                     None => root,
                     Some(_) if after_after_body => root,
                     Some((html, _, _)) if after_body => html,
-                    Some(_) => *open_elements.last().unwrap_or(&root),
+                    Some(_) => current_insertion_target(&document, &open_elements),
                 };
 
                 let id = document.create_processing_instruction(target, data);
@@ -149,6 +176,22 @@ pub fn parse(input: &str) -> Document {
                     &mut structure,
                     &mut open_elements,
                 );
+
+                if template_stack.is_empty()
+                    && !is_text_mode_element(&document, &open_elements)
+                    && !is_html_whitespace(&text)
+                {
+                    frameset_ok = false;
+                }
+
+                // Non-whitespace text in template column-group mode is ignored.
+                if !is_html_whitespace(&text)
+                    && template_stack.last().is_some_and(|frame| {
+                        frame.insertion_mode == TemplateInsertionMode::ColumnGroup
+                    })
+                {
+                    continue;
+                }
 
                 // In the "in column group" insertion mode, a non-whitespace
                 // character token closes the colgroup and is reprocessed
@@ -301,6 +344,62 @@ pub fn parse(input: &str) -> Document {
                     }
                 }
 
+                let disables_frameset = matches!(
+                    name.as_str(),
+                    "applet"
+                        | "area"
+                        | "body"
+                        | "br"
+                        | "button"
+                        | "dd"
+                        | "dt"
+                        | "embed"
+                        | "hr"
+                        | "iframe"
+                        | "img"
+                        | "keygen"
+                        | "li"
+                        | "marquee"
+                        | "object"
+                        | "pre"
+                        | "select"
+                        | "table"
+                        | "textarea"
+                        | "wbr"
+                        | "xmp"
+                ) || (name == "input"
+                    && !attributes.iter().any(|attribute| {
+                        attribute.name == "type" && attribute.value.eq_ignore_ascii_case("hidden")
+                    }));
+
+                if template_stack.is_empty() && disables_frameset {
+                    frameset_ok = false;
+                }
+
+                if template_stack.is_empty()
+                    && name == "template"
+                    && current_element_is(&document, &open_elements, "p")
+                {
+                    frameset_ok = false;
+                }
+
+                update_template_insertion_mode_for_start_tag(&mut template_stack, &name);
+
+                if handle_template_mode_start_tag(
+                    &mut document,
+                    &mut open_elements,
+                    &mut active_formatting_elements,
+                    &mut template_stack,
+                    &name,
+                    &attributes,
+                ) {
+                    continue;
+                }
+
+                if !template_stack.is_empty() && matches!(name.as_str(), "head" | "body") {
+                    continue;
+                }
+
                 if (after_body || after_after_body) && name != "html" {
                     after_body = false;
                     after_after_body = false;
@@ -315,14 +414,37 @@ pub fn parse(input: &str) -> Document {
                         continue;
                     }
 
-                    if (!in_body || after_head)
-                        && document
-                            .get(body)
-                            .is_some_and(|node| node.children().is_empty())
+                    let body_is_empty = document
+                        .get(body)
+                        .is_some_and(|node| node.children().is_empty());
+                    let body_is_on_stack = open_elements.contains(&body);
+
+                    let in_fragment_context = open_elements.iter().any(|id| {
+                        document
+                            .get(*id)
+                            .and_then(|node| node.element())
+                            .is_some_and(|element| {
+                                element.attributes.iter().any(|attribute| {
+                                    attribute.name == "data-katz-fragment-context"
+                                        && attribute.value.starts_with("__katz_fragment_context_")
+                                })
+                            })
+                    });
+
+                    let can_replace_body = if !in_body || after_head {
+                        body_is_empty
+                    } else {
+                        frameset_ok && body_is_on_stack
+                    };
+
+                    if template_stack.is_empty()
+                        && (!in_fragment_context
+                            || has_synthetic_fragment_context(&document, &open_elements, "html"))
+                        && can_replace_body
                     {
                         document
                             .remove_child(html, body)
-                            .expect("Could not remove the empty body for frameset");
+                            .expect("Could not remove the body for frameset");
 
                         let frameset = document.create_element("frameset", attributes);
                         append(&mut document, html, frameset);
@@ -343,6 +465,24 @@ pub fn parse(input: &str) -> Document {
                     continue;
                 }
 
+                if after_head && name == "template" {
+                    insert_template_element(
+                        &mut document,
+                        head,
+                        attributes,
+                        &mut open_elements,
+                        &mut active_formatting_elements,
+                        &mut template_stack,
+                        &mut in_body,
+                        &mut after_body,
+                        &mut after_after_body,
+                        &mut after_head,
+                        &mut before_head,
+                        Some(vec![root, html, head]),
+                    );
+                    continue;
+                }
+
                 if after_head && is_head_element(&name) && is_void_element(&name) {
                     let id = document.create_element(&name, attributes);
                     append(&mut document, head, id);
@@ -354,7 +494,14 @@ pub fn parse(input: &str) -> Document {
                 }
 
                 match name.as_str() {
-                    "html" => continue,
+                    "html" => {
+                        if template_stack.is_empty() {
+                            document
+                                .add_missing_attributes(html, &attributes)
+                                .expect("Could not merge html attributes");
+                        }
+                        continue;
+                    }
 
                     "head" if !in_body => {
                         open_elements = vec![root, html, head];
@@ -373,6 +520,12 @@ pub fn parse(input: &str) -> Document {
                     }
 
                     "body" => {
+                        if template_stack.is_empty() {
+                            document
+                                .add_missing_attributes(body, &attributes)
+                                .expect("Could not merge body attributes");
+                        }
+
                         before_head = false;
                         in_body = true;
                         open_elements = vec![root, html, body];
@@ -383,17 +536,54 @@ pub fn parse(input: &str) -> Document {
                 }
 
                 if !in_body && open_elements.last() == Some(&head) && is_head_element(&name) {
-                    let id = document.create_element(&name, attributes);
-                    append(&mut document, head, id);
+                    if name == "template" {
+                        insert_template_element(
+                            &mut document,
+                            head,
+                            attributes,
+                            &mut open_elements,
+                            &mut active_formatting_elements,
+                            &mut template_stack,
+                            &mut in_body,
+                            &mut after_body,
+                            &mut after_after_body,
+                            &mut after_head,
+                            &mut before_head,
+                            None,
+                        );
+                    } else {
+                        let id = document.create_element(&name, attributes);
+                        append(&mut document, head, id);
 
-                    if !is_void_element(&name) {
-                        open_elements.push(id);
+                        if !is_void_element(&name) {
+                            open_elements.push(id);
+                        }
                     }
                 } else {
                     if !in_body {
                         open_elements = vec![root, html, body];
                         in_body = true;
                         before_head = false;
+                    }
+
+                    if name == "template" {
+                        let parent = current_insertion_target(&document, &open_elements);
+
+                        insert_template_element(
+                            &mut document,
+                            parent,
+                            attributes,
+                            &mut open_elements,
+                            &mut active_formatting_elements,
+                            &mut template_stack,
+                            &mut in_body,
+                            &mut after_body,
+                            &mut after_after_body,
+                            &mut after_head,
+                            &mut before_head,
+                            None,
+                        );
+                        continue;
                     }
 
                     // Column-group elements are ignored in the "in body"
@@ -404,6 +594,27 @@ pub fn parse(input: &str) -> Document {
                         continue;
                     }
 
+                    // In table insertion mode, a form is inserted as a
+                    // child of the current table target, then kept off the
+                    // open-elements stack. This avoids foster-parenting it
+                    // before the table.
+                    if name == "form"
+                        && current_node_is_table_target(&document, &open_elements)
+                        && last_table_position(&document, &open_elements).is_some()
+                    {
+                        if form_element_pointer.is_some() && template_stack.is_empty() {
+                            continue;
+                        }
+
+                        let parent = current_insertion_target(&document, &open_elements);
+                        let form = document.create_element("form", attributes);
+                        append(&mut document, parent, form);
+                        if template_stack.is_empty() {
+                            form_element_pointer = Some(form);
+                        }
+                        continue;
+                    }
+
                     if handle_table_start_tag(
                         &mut document,
                         &mut open_elements,
@@ -411,6 +622,24 @@ pub fn parse(input: &str) -> Document {
                         &name,
                         &attributes,
                     ) {
+                        continue;
+                    }
+
+                    // The form pointer prevents nested forms in ordinary
+                    // body content, but templates permit nested form elements.
+                    if name == "form" {
+                        if form_element_pointer.is_some() && template_stack.is_empty() {
+                            continue;
+                        }
+
+                        close_paragraph_if_in_button_scope(&document, &mut open_elements);
+
+                        let form = document.create_element("form", attributes);
+                        insert_node_at_appropriate_place(&mut document, &open_elements, form);
+                        open_elements.push(form);
+                        if template_stack.is_empty() {
+                            form_element_pointer = Some(form);
+                        }
                         continue;
                     }
 
@@ -461,6 +690,36 @@ pub fn parse(input: &str) -> Document {
                             generate_implied_end_tags(&document, &mut open_elements, None);
                         } else if current_element_is(&document, &open_elements, "option") {
                             open_elements.pop();
+                        }
+                    }
+
+                    if name == "nobr" {
+                        reconstruct_active_formatting_elements(
+                            &mut document,
+                            &mut open_elements,
+                            &mut active_formatting_elements,
+                        );
+
+                        if has_element_in_scope(&document, &open_elements, "nobr") {
+                            let handled = run_adoption_agency_algorithm(
+                                &mut document,
+                                &mut open_elements,
+                                &mut active_formatting_elements,
+                                "nobr",
+                            );
+
+                            // If no matching active-formatting entry exists
+                            // after the last marker, use generic end-tag
+                            // handling to close the in-scope <nobr>.
+                            if !handled {
+                                handle_generic_end_tag(&document, &mut open_elements, "nobr");
+                            }
+
+                            reconstruct_active_formatting_elements(
+                                &mut document,
+                                &mut open_elements,
+                                &mut active_formatting_elements,
+                            );
                         }
                     }
 
@@ -617,6 +876,46 @@ pub fn parse(input: &str) -> Document {
                     }
                 }
 
+                if handle_template_mode_end_tag(
+                    &document,
+                    &mut open_elements,
+                    &mut active_formatting_elements,
+                    &mut template_stack,
+                    &name,
+                ) {
+                    continue;
+                }
+
+                if name == "template" {
+                    let template_position = open_elements
+                        .iter()
+                        .rposition(|id| element_tag(&document, *id) == Some("template"));
+
+                    if let Some(position) = template_position {
+                        if let Some(frame) = template_stack.pop() {
+                            if open_elements[position] == frame.element {
+                                active_formatting_elements
+                                    .truncate(frame.active_formatting_marker_index);
+
+                                open_elements = frame.resume_open_elements;
+                                in_body = frame.resume_in_body;
+                                after_body = frame.resume_after_body;
+                                after_after_body = frame.resume_after_after_body;
+                                after_head = frame.resume_after_head;
+                                before_head = frame.resume_before_head;
+                            } else {
+                                template_stack.push(frame);
+                            }
+                        }
+                    }
+
+                    continue;
+                }
+
+                if !template_stack.is_empty() && matches!(name.as_str(), "html" | "head" | "body") {
+                    continue;
+                }
+
                 // An </html> token is ignored while a table is open.
                 // Do not let the generic after-body handling reset the
                 // open-elements stack and detach subsequent table content.
@@ -675,6 +974,29 @@ pub fn parse(input: &str) -> Document {
                     &mut active_formatting_elements,
                     &name,
                 ) {
+                    continue;
+                }
+
+                if name == "form" {
+                    if template_stack.is_empty() {
+                        if let Some(form) = form_element_pointer.take() {
+                            if let Some(position) = open_elements.iter().rposition(|id| *id == form)
+                            {
+                                open_elements.remove(position);
+                            }
+                        }
+                    } else if has_element_in_scope(&document, &open_elements, "form") {
+                        generate_implied_end_tags(&document, &mut open_elements, None);
+
+                        // In template contents, pop descendants as well as
+                        // the form itself. The DOM subtree remains intact.
+                        while let Some(popped) = open_elements.pop() {
+                            if element_tag(&document, popped) == Some("form") {
+                                break;
+                            }
+                        }
+                    }
+
                     continue;
                 }
 
@@ -971,12 +1293,28 @@ pub fn parse_fragment_in_namespace(
         }
     }
 
-    // Normal fragment children remain under the marked context element.
-    let context_children = document
-        .get(context)
-        .map(|node| node.children().to_vec())
-        .unwrap_or_default();
-    append_unique(&context_children);
+    // Template context children live in a separate DocumentFragment.
+    // Extract those children rather than returning the synthetic context
+    // template or looking at its ordinary child list.
+    if namespace == katz_dom::ElementNamespace::Html && tag == "template" {
+        let template_contents = document
+            .get(context)
+            .and_then(|node| node.template_contents());
+
+        let contents_children = template_contents
+            .and_then(|fragment| document.get(fragment))
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default();
+
+        append_unique(&contents_children);
+    } else {
+        // Normal fragment children remain under the marked context element.
+        let context_children = document
+            .get(context)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default();
+        append_unique(&context_children);
+    }
 
     if namespace == katz_dom::ElementNamespace::Html
         && matches!(tag.as_str(), "select" | "frameset" | "html")
@@ -1486,6 +1824,423 @@ fn foster_parent_location(
     None
 }
 
+fn template_contents_target(document: &Document, target: NodeId) -> NodeId {
+    document
+        .get(target)
+        .and_then(|node| node.template_contents())
+        .unwrap_or(target)
+}
+
+fn current_insertion_target(document: &Document, open_elements: &[NodeId]) -> NodeId {
+    let current = *open_elements
+        .last()
+        .expect("The open-elements stack must not be empty");
+
+    template_contents_target(document, current)
+}
+
+fn update_template_insertion_mode_for_start_tag(template_stack: &mut [TemplateFrame], name: &str) {
+    let Some(frame) = template_stack.last_mut() else {
+        return;
+    };
+
+    if frame.insertion_mode != TemplateInsertionMode::Template {
+        return;
+    }
+
+    frame.insertion_mode = match name {
+        // These tags are handled using the head rules and do not
+        // change the current template insertion mode.
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
+        | "template" | "title" => {
+            return;
+        }
+        "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => TemplateInsertionMode::Table,
+        "col" => TemplateInsertionMode::ColumnGroup,
+        "tr" => TemplateInsertionMode::TableBody,
+        "td" | "th" => TemplateInsertionMode::Row,
+        _ => TemplateInsertionMode::Body,
+    };
+}
+
+fn handle_template_mode_start_tag(
+    document: &mut Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    template_stack: &mut [TemplateFrame],
+    name: &str,
+    attributes: &[Attribute],
+) -> bool {
+    let Some(frame_index) = template_stack.len().checked_sub(1) else {
+        return false;
+    };
+
+    let stored_mode = template_stack[frame_index].insertion_mode;
+
+    let current_tag = open_elements
+        .last()
+        .and_then(|id| element_tag(document, *id))
+        .map(str::to_owned);
+    let current_tag = current_tag.as_deref();
+
+    let mode = match current_tag {
+        Some("td" | "th") => TemplateInsertionMode::Cell,
+        Some("tr") => TemplateInsertionMode::Row,
+        Some("tbody" | "thead" | "tfoot") => TemplateInsertionMode::TableBody,
+        Some("colgroup") => TemplateInsertionMode::ColumnGroup,
+        _ => stored_mode,
+    };
+
+    if name == "template" {
+        return false;
+    }
+
+    match mode {
+        TemplateInsertionMode::ColumnGroup => {
+            if name == "col" {
+                let parent = current_insertion_target(document, open_elements);
+                let column = document.create_element("col", attributes.to_vec());
+                append(document, parent, column);
+                return true;
+            }
+
+            if current_tag == Some("colgroup") {
+                open_elements.pop();
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Table;
+                return false;
+            }
+
+            true
+        }
+
+        TemplateInsertionMode::Table => match name {
+            "caption" | "colgroup" | "tbody" | "thead" | "tfoot" => {
+                let parent = current_insertion_target(document, open_elements);
+                let element = document.create_element(name, attributes.to_vec());
+                append(document, parent, element);
+                open_elements.push(element);
+
+                match name {
+                    "caption" => {
+                        active_formatting_elements.push(None);
+                    }
+                    "colgroup" => {
+                        template_stack[frame_index].insertion_mode =
+                            TemplateInsertionMode::ColumnGroup;
+                    }
+                    _ => {
+                        template_stack[frame_index].insertion_mode =
+                            TemplateInsertionMode::TableBody;
+                    }
+                }
+
+                true
+            }
+            "col" => {
+                let parent = current_insertion_target(document, open_elements);
+                let group = document.create_element("colgroup", Vec::new());
+                append(document, parent, group);
+                open_elements.push(group);
+
+                let column = document.create_element("col", attributes.to_vec());
+                append(document, group, column);
+
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::ColumnGroup;
+                true
+            }
+            "tr" => {
+                let parent = current_insertion_target(document, open_elements);
+                let section = document.create_element("tbody", Vec::new());
+                append(document, parent, section);
+                open_elements.push(section);
+
+                let row = document.create_element("tr", attributes.to_vec());
+                append(document, section, row);
+                open_elements.push(row);
+
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::TableBody;
+                true
+            }
+            "script" | "style" => false,
+            "td" | "th" => {
+                let parent = current_insertion_target(document, open_elements);
+                let section = document.create_element("tbody", Vec::new());
+                append(document, parent, section);
+                open_elements.push(section);
+
+                let row = document.create_element("tr", Vec::new());
+                append(document, section, row);
+                open_elements.push(row);
+
+                let cell = document.create_element(name, attributes.to_vec());
+                append(document, row, cell);
+                open_elements.push(cell);
+                active_formatting_elements.push(None);
+
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Row;
+                true
+            }
+            _ => {
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Body;
+                false
+            }
+        },
+
+        TemplateInsertionMode::TableBody => match name {
+            "tr" => {
+                let parent = current_insertion_target(document, open_elements);
+                let row = document.create_element("tr", attributes.to_vec());
+                append(document, parent, row);
+                open_elements.push(row);
+                true
+            }
+            "td" | "th" => {
+                let parent = current_insertion_target(document, open_elements);
+                let row = document.create_element("tr", Vec::new());
+                append(document, parent, row);
+                open_elements.push(row);
+
+                let cell = document.create_element(name, attributes.to_vec());
+                append(document, row, cell);
+                open_elements.push(cell);
+                active_formatting_elements.push(None);
+                true
+            }
+            "tbody" | "thead" | "tfoot" => {
+                if matches!(current_tag, Some("tbody" | "thead" | "tfoot")) {
+                    open_elements.pop();
+
+                    let parent = current_insertion_target(document, open_elements);
+                    let section = document.create_element(name, attributes.to_vec());
+                    append(document, parent, section);
+                    open_elements.push(section);
+
+                    template_stack[frame_index].insertion_mode = TemplateInsertionMode::TableBody;
+                }
+                true
+            }
+            "caption" | "col" | "colgroup" => true,
+            _ => {
+                if matches!(current_tag, Some("tbody" | "thead" | "tfoot")) {
+                    open_elements.pop();
+                }
+
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Body;
+                false
+            }
+        },
+
+        TemplateInsertionMode::Row => match name {
+            "td" | "th" => {
+                let parent = current_insertion_target(document, open_elements);
+                let cell = document.create_element(name, attributes.to_vec());
+                append(document, parent, cell);
+                open_elements.push(cell);
+                active_formatting_elements.push(None);
+                true
+            }
+            "tr" => {
+                if current_tag == Some("tr") {
+                    open_elements.pop();
+                }
+
+                let parent = current_insertion_target(document, open_elements);
+                let row = document.create_element("tr", attributes.to_vec());
+                append(document, parent, row);
+                open_elements.push(row);
+                true
+            }
+            "caption" | "col" | "colgroup" | "tbody" | "thead" | "tfoot" | "table" => true,
+            _ => {
+                if current_tag == Some("tr") {
+                    open_elements.pop();
+                }
+
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Body;
+                false
+            }
+        },
+
+        TemplateInsertionMode::Cell => {
+            if matches!(name, "td" | "th") {
+                if let Some(position) = open_elements
+                    .iter()
+                    .rposition(|id| matches!(element_tag(document, *id), Some("td" | "th")))
+                {
+                    open_elements.truncate(position);
+                    clear_active_formatting_to_last_marker(active_formatting_elements);
+                }
+
+                let parent = current_insertion_target(document, open_elements);
+                let cell = document.create_element(name, attributes.to_vec());
+                append(document, parent, cell);
+                open_elements.push(cell);
+                active_formatting_elements.push(None);
+                return true;
+            }
+
+            matches!(
+                name,
+                "caption" | "col" | "colgroup" | "tbody" | "thead" | "tfoot" | "tr" | "table"
+            )
+        }
+
+        TemplateInsertionMode::Template => false,
+        TemplateInsertionMode::Body => matches!(
+            name,
+            "caption"
+                | "col"
+                | "colgroup"
+                | "frame"
+                | "tbody"
+                | "td"
+                | "tfoot"
+                | "th"
+                | "thead"
+                | "tr"
+        ),
+    }
+}
+
+fn handle_template_mode_end_tag(
+    document: &Document,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    template_stack: &mut [TemplateFrame],
+    name: &str,
+) -> bool {
+    let Some(frame_index) = template_stack.len().checked_sub(1) else {
+        return false;
+    };
+
+    let template = template_stack[frame_index].element;
+    let stored_mode = template_stack[frame_index].insertion_mode;
+
+    let template_position = open_elements
+        .iter()
+        .rposition(|id| *id == template)
+        .unwrap_or(0);
+
+    let current_tag = open_elements
+        .last()
+        .and_then(|id| element_tag(document, *id))
+        .map(str::to_owned);
+    let current_tag = current_tag.as_deref();
+
+    let mode = match current_tag {
+        Some("td" | "th") => TemplateInsertionMode::Cell,
+        Some("tr") => TemplateInsertionMode::Row,
+        Some("tbody" | "thead" | "tfoot") => TemplateInsertionMode::TableBody,
+        Some("colgroup") => TemplateInsertionMode::ColumnGroup,
+        _ => stored_mode,
+    };
+
+    let matching_position = open_elements
+        .iter()
+        .enumerate()
+        .skip(template_position + 1)
+        .rfind(|(_, id)| element_tag(document, **id) == Some(name))
+        .map(|(position, _)| position);
+
+    match name {
+        "td" | "th" if mode == TemplateInsertionMode::Cell => {
+            if let Some(position) = matching_position {
+                generate_implied_end_tags(document, open_elements, None);
+                open_elements.truncate(position);
+                clear_active_formatting_to_last_marker(active_formatting_elements);
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Row;
+            }
+            true
+        }
+        "tr" if mode == TemplateInsertionMode::Row => {
+            if let Some(position) = matching_position {
+                open_elements.truncate(position);
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::TableBody;
+            }
+
+            true
+        }
+        "tbody" | "thead" | "tfoot" if mode == TemplateInsertionMode::TableBody => {
+            if let Some(position) = matching_position {
+                open_elements.truncate(position);
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Table;
+            }
+
+            true
+        }
+        "colgroup" if mode == TemplateInsertionMode::ColumnGroup => {
+            if current_tag == Some("colgroup") {
+                open_elements.pop();
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Table;
+            }
+
+            true
+        }
+        "caption" => {
+            if let Some(position) = matching_position {
+                open_elements.truncate(position);
+                clear_active_formatting_to_last_marker(active_formatting_elements);
+                template_stack[frame_index].insertion_mode = TemplateInsertionMode::Table;
+            }
+
+            true
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_template_element(
+    document: &mut Document,
+    parent: NodeId,
+    attributes: Vec<Attribute>,
+    open_elements: &mut Vec<NodeId>,
+    active_formatting_elements: &mut Vec<Option<NodeId>>,
+    template_stack: &mut Vec<TemplateFrame>,
+    in_body: &mut bool,
+    after_body: &mut bool,
+    after_after_body: &mut bool,
+    after_head: &mut bool,
+    before_head: &mut bool,
+    replacement_open_elements: Option<Vec<NodeId>>,
+) {
+    let resume_open_elements = open_elements.clone();
+    let active_formatting_marker_index = active_formatting_elements.len();
+    let resume_in_body = *in_body;
+    let resume_after_body = *after_body;
+    let resume_after_after_body = *after_after_body;
+    let resume_after_head = *after_head;
+    let resume_before_head = *before_head;
+
+    let id = document.create_element("template", attributes);
+    append(document, parent, id);
+
+    if let Some(replacement) = replacement_open_elements {
+        *open_elements = replacement;
+    }
+
+    open_elements.push(id);
+    active_formatting_elements.push(None);
+
+    template_stack.push(TemplateFrame {
+        element: id,
+        insertion_mode: TemplateInsertionMode::Template,
+        resume_open_elements,
+        active_formatting_marker_index,
+        resume_in_body,
+        resume_after_body,
+        resume_after_after_body,
+        resume_after_head,
+        resume_before_head,
+    });
+
+    *in_body = true;
+    *after_body = false;
+    *after_after_body = false;
+    *after_head = false;
+    *before_head = false;
+}
+
 fn insert_node_at_appropriate_place(
     document: &mut Document,
     open_elements: &[NodeId],
@@ -1505,11 +2260,38 @@ fn insert_node_at_appropriate_place(
         }
     }
 
-    let parent = *open_elements
-        .last()
-        .expect("The open-elements stack must not be empty");
-
+    let parent = current_insertion_target(document, open_elements);
     append(document, parent, child);
+}
+
+fn insert_node_at_appropriate_place_with_override(
+    document: &mut Document,
+    open_elements: &[NodeId],
+    override_target: NodeId,
+    child: NodeId,
+) {
+    let target_is_table = element_tag(document, override_target)
+        .is_some_and(|tag| matches!(tag, "table" | "tbody" | "tfoot" | "thead" | "tr"));
+
+    if target_is_table {
+        if let Some((parent, before)) = foster_parent_location(document, open_elements) {
+            if let Some(reference) = before {
+                document
+                    .move_child_before(parent, child, Some(reference))
+                    .expect("Could not foster-parent adoption-agency node");
+            } else {
+                append(document, parent, child);
+            }
+
+            return;
+        }
+    }
+
+    let target = template_contents_target(document, override_target);
+
+    document
+        .move_child_before(target, child, None)
+        .expect("Could not move adoption-agency node to override target");
 }
 
 fn insert_text_at_appropriate_place(document: &mut Document, open_elements: &[NodeId], text: &str) {
@@ -1523,9 +2305,7 @@ fn insert_text_at_appropriate_place(document: &mut Document, open_elements: &[No
         }
     }
 
-    let parent = *open_elements
-        .last()
-        .expect("The open-elements stack must not be empty");
+    let parent = current_insertion_target(document, open_elements);
 
     document
         .append_text_child(parent, text)
@@ -1541,9 +2321,21 @@ fn element_tag(document: &Document, id: NodeId) -> Option<&str> {
 }
 
 fn last_table_position(document: &Document, open_elements: &[NodeId]) -> Option<usize> {
+    let last_template_position = open_elements
+        .iter()
+        .rposition(|id| element_tag(document, *id) == Some("template"));
+
     open_elements
         .iter()
-        .rposition(|id| element_tag(document, *id) == Some("table"))
+        .enumerate()
+        .rev()
+        .find_map(|(position, id)| {
+            if last_template_position.is_some_and(|template| position < template) {
+                return None;
+            }
+
+            (element_tag(document, *id) == Some("table")).then_some(position)
+        })
 }
 
 fn clear_active_formatting_to_last_marker(active_formatting_elements: &mut Vec<Option<NodeId>>) {
@@ -1749,6 +2541,14 @@ fn handle_table_start_tag(
             "caption" | "col" | "colgroup" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
         )
     {
+        return true;
+    }
+
+    if matches!(name, "script" | "style") {
+        let parent = current_insertion_target(document, open_elements);
+        let element = document.create_element(name, attributes.to_vec());
+        append(document, parent, element);
+        open_elements.push(element);
         return true;
     }
 
@@ -2188,6 +2988,22 @@ fn is_special_element(document: &Document, id: NodeId) -> bool {
         .get(id)
         .and_then(|node| node.element())
         .is_some_and(|element| {
+            match element.namespace {
+                katz_dom::ElementNamespace::Html => {}
+                katz_dom::ElementNamespace::MathMl => {
+                    return matches!(
+                        element.tag_name.as_str(),
+                        "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"
+                    );
+                }
+                katz_dom::ElementNamespace::Svg => {
+                    return matches!(
+                        element.tag_name.as_str(),
+                        "foreignObject" | "desc" | "title"
+                    );
+                }
+            }
+
             matches!(
                 element.tag_name.as_str(),
                 "address"
@@ -2340,7 +3156,6 @@ fn run_adoption_agency_algorithm(
         // In our root-to-current vector, entries after the formatting
         // element are lower in the conceptual open-elements stack.
         let furthest_position = ((formatting_stack_position + 1)..open_elements.len())
-            .rev()
             .find(|position| is_special_element(document, open_elements[*position]));
 
         let Some(furthest_position) = furthest_position else {
@@ -2414,9 +3229,12 @@ fn run_adoption_agency_algorithm(
         }
 
         // Reparent the result of the inner loop under the common ancestor.
-        document
-            .move_child_before(common_ancestor, last_node, None)
-            .expect("Adoption agency could not reparent the furthest block");
+        insert_node_at_appropriate_place_with_override(
+            document,
+            open_elements,
+            common_ancestor,
+            last_node,
+        );
 
         // Create the replacement formatting element using the original
         // element's tag name and attributes.

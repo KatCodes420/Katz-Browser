@@ -38,11 +38,14 @@ pub struct ElementData {
     pub namespace: ElementNamespace,
     pub tag_name: String,
     pub attributes: Vec<Attribute>,
+    /// Separate DOM tree containing the children of an HTML template.
+    pub template_contents: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
+    DocumentFragment,
     DocumentType {
         name: String,
         public_identifier: Option<String>,
@@ -84,14 +87,21 @@ impl Node {
             _ => None,
         }
     }
+
+    /// Returns the associated contents fragment for an HTML template.
+    pub fn template_contents(&self) -> Option<NodeId> {
+        self.element().and_then(|element| element.template_contents)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomError {
     InvalidNode(NodeId),
+    NotElement(NodeId),
     AlreadyParented(NodeId),
     CannotContainChildren(NodeId),
     DocumentCannotBeChild,
+    DocumentFragmentCannotBeChild,
     Cycle,
     NotAChild(NodeId),
 }
@@ -132,6 +142,34 @@ impl Document {
         self.nodes.get(id.0)
     }
 
+    /// Add attributes that are not already present on an element.
+    ///
+    /// Existing attribute values are preserved, as required by HTML
+    /// tree construction for repeated html and body start tags.
+    pub fn add_missing_attributes(
+        &mut self,
+        id: NodeId,
+        incoming: &[Attribute],
+    ) -> Result<(), DomError> {
+        let node = self.nodes.get_mut(id.0).ok_or(DomError::InvalidNode(id))?;
+
+        let NodeKind::Element(element) = &mut node.kind else {
+            return Err(DomError::NotElement(id));
+        };
+
+        for attribute in incoming {
+            if !element
+                .attributes
+                .iter()
+                .any(|existing| existing.name == attribute.name)
+            {
+                element.attributes.push(attribute.clone());
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn create_element(
         &mut self,
         tag_name: impl Into<String>,
@@ -146,11 +184,26 @@ impl Document {
         tag_name: impl Into<String>,
         attributes: Vec<Attribute>,
     ) -> NodeId {
+        let tag_name = tag_name.into();
+
+        let template_contents =
+            if namespace == ElementNamespace::Html && tag_name.eq_ignore_ascii_case("template") {
+                Some(self.create_document_fragment())
+            } else {
+                None
+            };
+
         self.create_node(NodeKind::Element(ElementData {
             namespace,
-            tag_name: tag_name.into(),
+            tag_name,
             attributes,
+            template_contents,
         }))
+    }
+
+    /// Create a detached document fragment that can own child nodes.
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        self.create_node(NodeKind::DocumentFragment)
     }
 
     pub fn create_text(&mut self, text: impl Into<String>) -> NodeId {
@@ -206,7 +259,10 @@ impl Document {
                 .get(parent.0)
                 .ok_or(DomError::InvalidNode(parent))?;
 
-            if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+            if !matches!(
+                parent_node.kind,
+                NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+            ) {
                 return Err(DomError::CannotContainChildren(parent));
             }
 
@@ -243,7 +299,10 @@ impl Document {
                 .get(parent.0)
                 .ok_or(DomError::InvalidNode(parent))?;
 
-            if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+            if !matches!(
+                parent_node.kind,
+                NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+            ) {
                 return Err(DomError::CannotContainChildren(parent));
             }
 
@@ -308,7 +367,10 @@ impl Document {
             .get(parent.0)
             .ok_or(DomError::InvalidNode(parent))?;
 
-        if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+        if !matches!(
+            parent_node.kind,
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+        ) {
             return Err(DomError::CannotContainChildren(parent));
         }
 
@@ -349,7 +411,10 @@ impl Document {
             .get(parent.0)
             .ok_or(DomError::InvalidNode(parent))?;
 
-        if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+        if !matches!(
+            parent_node.kind,
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+        ) {
             return Err(DomError::CannotContainChildren(parent));
         }
 
@@ -362,6 +427,10 @@ impl Document {
 
         if matches!(child_node.kind, NodeKind::Document) {
             return Err(DomError::DocumentCannotBeChild);
+        }
+
+        if matches!(child_node.kind, NodeKind::DocumentFragment) {
+            return Err(DomError::DocumentFragmentCannotBeChild);
         }
 
         let old_parent = child_node.parent;
@@ -445,7 +514,10 @@ impl Document {
             .get(parent.0)
             .ok_or(DomError::InvalidNode(parent))?;
 
-        if !matches!(parent_node.kind, NodeKind::Document | NodeKind::Element(_)) {
+        if !matches!(
+            parent_node.kind,
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+        ) {
             return Err(DomError::CannotContainChildren(parent));
         }
 
@@ -456,6 +528,10 @@ impl Document {
 
         if matches!(child_node.kind, NodeKind::Document) {
             return Err(DomError::DocumentCannotBeChild);
+        }
+
+        if matches!(child_node.kind, NodeKind::DocumentFragment) {
+            return Err(DomError::DocumentFragmentCannotBeChild);
         }
 
         // Check cycles before checking existing ownership.
