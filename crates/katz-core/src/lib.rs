@@ -1,7 +1,7 @@
 //! Main orchestration entry point for Katz Browser.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
@@ -56,6 +56,27 @@ struct DomEvent {
     state: Rc<RefCell<DomEventState>>,
 }
 
+/// Result of executing the inline classic scripts found in a document.
+#[derive(Debug, Default)]
+pub struct ScriptExecutionReport {
+    /// Number of HTML script elements discovered in document order.
+    pub discovered: usize,
+    /// Number of scripts evaluated successfully.
+    pub executed: usize,
+    /// Number of scripts skipped because execution was disabled or unsupported.
+    pub skipped: usize,
+    /// Errors from individual scripts. Later scripts are still attempted.
+    pub errors: Vec<ScriptExecutionError>,
+}
+
+/// An error raised while evaluating one inline script.
+#[derive(Debug)]
+pub struct ScriptExecutionError {
+    /// One-based position among discovered HTML script elements.
+    pub script_index: usize,
+    pub error: JsError,
+}
+
 /// A JavaScript runtime connected to one shared Katz DOM document.
 ///
 /// Node handles are opaque to JavaScript. Repeated retrieval of the same
@@ -64,12 +85,59 @@ pub struct KatzDomRuntime {
     runtime: JsRuntime,
     environment: Rc<DomEnvironment>,
     _events: Rc<EventRegistry>,
+    scripting_enabled: bool,
+    attempted_scripts: HashSet<NodeId>,
 }
 
 impl KatzDomRuntime {
     /// Evaluate JavaScript with access to the `document` host object.
     pub fn evaluate(&mut self, source: &str) -> Result<JsValue, JsError> {
         self.runtime.evaluate(source)
+    }
+
+    /// Execute supported inline classic scripts in document order.
+    ///
+    /// Script errors are recorded in the report and do not prevent later
+    /// scripts from running. External scripts and modules are not implemented.
+    pub fn execute_inline_scripts(&mut self) -> Result<ScriptExecutionReport, JsError> {
+        let script_ids = {
+            let document = borrow_document(&self.environment)?;
+            collect_html_script_nodes(&document)
+        };
+
+        let mut report = ScriptExecutionReport {
+            discovered: script_ids.len(),
+            ..ScriptExecutionReport::default()
+        };
+
+        for (index, id) in script_ids.into_iter().enumerate() {
+            if self.attempted_scripts.contains(&id) {
+                report.skipped += 1;
+                continue;
+            }
+
+            let (connected, has_src, classic_type, script_source) = {
+                let document = borrow_document(&self.environment)?;
+                inline_script_data(&document, id)?
+            };
+
+            if !self.scripting_enabled || !connected || has_src || !classic_type {
+                report.skipped += 1;
+                continue;
+            }
+
+            // Mark before evaluation so an error does not cause a retry.
+            self.attempted_scripts.insert(id);
+            match self.runtime.evaluate(&script_source) {
+                Ok(_) => report.executed += 1,
+                Err(error) => report.errors.push(ScriptExecutionError {
+                    script_index: index + 1,
+                    error,
+                }),
+            }
+        }
+
+        Ok(report)
     }
 
     pub fn js_runtime(&self) -> &JsRuntime {
@@ -108,15 +176,32 @@ impl KatzEngine {
 
     /// Create a new DOM-backed runtime with an initially empty document.
     pub fn new_dom_runtime(&self) -> Result<KatzDomRuntime, JsError> {
-        self.dom_runtime(Document::new())
+        self.dom_runtime(Document::new(), true)
     }
 
     /// Parse HTML and expose the resulting document to a JavaScript runtime.
+    ///
+    /// Scripting is enabled by default. Call `execute_inline_scripts` on the
+    /// returned runtime to evaluate supported inline classic scripts.
     pub fn parse_html_runtime(&self, source: &str) -> Result<KatzDomRuntime, JsError> {
-        self.dom_runtime(self.parse_html(source))
+        self.parse_html_runtime_with_scripting(source, true)
     }
 
-    fn dom_runtime(&self, document: Document) -> Result<KatzDomRuntime, JsError> {
+    /// Parse HTML with an explicit scripting setting.
+    pub fn parse_html_runtime_with_scripting(
+        &self,
+        source: &str,
+        scripting_enabled: bool,
+    ) -> Result<KatzDomRuntime, JsError> {
+        let document = katz_html::parse_with_scripting(source, scripting_enabled);
+        self.dom_runtime(document, scripting_enabled)
+    }
+
+    fn dom_runtime(
+        &self,
+        document: Document,
+        scripting_enabled: bool,
+    ) -> Result<KatzDomRuntime, JsError> {
         let root = document.root();
         let events = Rc::new(EventRegistry {
             listeners: RefCell::new(HashMap::new()),
@@ -143,8 +228,140 @@ impl KatzEngine {
             runtime,
             environment,
             _events: events,
+            scripting_enabled,
+            attempted_scripts: HashSet::new(),
         })
     }
+}
+
+fn collect_html_script_nodes(document: &Document) -> Vec<NodeId> {
+    let mut scripts = Vec::new();
+    let mut pending = document
+        .get(document.root())
+        .map(|node| node.children().iter().rev().copied().collect::<Vec<_>>())
+        .unwrap_or_default();
+
+    while let Some(id) = pending.pop() {
+        let Some(node) = document.get(id) else {
+            continue;
+        };
+
+        if node.element().is_some_and(|element| {
+            element.namespace == ElementNamespace::Html && element.tag_name == "script"
+        }) {
+            scripts.push(id);
+            continue;
+        }
+
+        // Template contents are stored in a separate fragment and are not
+        // ordinary children, so scripts inside templates are not discovered.
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    scripts
+}
+
+fn inline_script_data(
+    document: &Document,
+    id: NodeId,
+) -> Result<(bool, bool, bool, String), JsError> {
+    let node = document
+        .get(id)
+        .ok_or_else(|| JsError::Type("Invalid script element".into()))?;
+
+    let element = node
+        .element()
+        .filter(|element| {
+            element.namespace == ElementNamespace::Html && element.tag_name == "script"
+        })
+        .ok_or_else(|| JsError::Type("Expected an HTML script element".into()))?;
+
+    let connected = node_is_connected(document, id);
+    let has_src = element
+        .attributes
+        .iter()
+        .any(|attribute| attribute.name == "src");
+    let script_type = element
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == "type")
+        .map(|attribute| attribute.value.as_str());
+    let classic_type = is_classic_javascript_type(script_type);
+    let script_source = script_text_content(document, id)?;
+
+    Ok((connected, has_src, classic_type, script_source))
+}
+
+fn node_is_connected(document: &Document, id: NodeId) -> bool {
+    let root = document.root();
+    let mut current = Some(id);
+
+    while let Some(current_id) = current {
+        if current_id == root {
+            return true;
+        }
+
+        current = document.get(current_id).and_then(|node| node.parent());
+    }
+
+    false
+}
+
+fn script_text_content(document: &Document, id: NodeId) -> Result<String, JsError> {
+    let node = document
+        .get(id)
+        .ok_or_else(|| JsError::Type("Invalid script element".into()))?;
+
+    let mut pending = node.children().iter().rev().copied().collect::<Vec<_>>();
+    let mut output = String::new();
+
+    while let Some(current) = pending.pop() {
+        let child = document
+            .get(current)
+            .ok_or_else(|| JsError::Type("Invalid script child".into()))?;
+
+        match child.kind() {
+            NodeKind::Text(value) => output.push_str(value),
+            NodeKind::Element(_) | NodeKind::DocumentFragment => {
+                pending.extend(child.children().iter().rev().copied());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(output)
+}
+
+fn is_classic_javascript_type(script_type: Option<&str>) -> bool {
+    let Some(script_type) = script_type else {
+        return true;
+    };
+
+    let essence = script_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    essence.is_empty()
+        || matches!(
+            essence.as_str(),
+            "application/ecmascript"
+                | "application/javascript"
+                | "application/x-ecmascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "text/javascript"
+                | "text/javascript1.0"
+                | "text/javascript1.1"
+                | "text/javascript1.2"
+                | "text/javascript1.3"
+                | "text/javascript1.4"
+                | "text/javascript1.5"
+                | "text/jscript"
+                | "text/livescript"
+        )
 }
 
 #[derive(Clone, Debug)]
@@ -1990,6 +2207,217 @@ mod tests {
             .unwrap();
 
         assert_eq!(recovered, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn inline_script_executes_against_the_shared_document() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><p id='output'>before</p><script>document.getElementById('output').textContent = 'executed';</script></body></html>",
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("executed".into())
+        );
+    }
+
+    #[test]
+    fn inline_scripts_execute_in_document_order_in_one_runtime() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"
+                <html><body>
+                    <script>let sequence = "first";</script>
+                    <script>
+                        sequence = sequence + "-second";
+                        document.getElementById("output").textContent = sequence;
+                    </script>
+                    <p id="output"></p>
+                </body></html>
+                "#,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            browser.evaluate("sequence").unwrap(),
+            JsValue::String("first-second".into())
+        );
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("first-second".into())
+        );
+    }
+
+    #[test]
+    fn external_module_and_data_scripts_are_skipped() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"
+                <html><body>
+                    <script src="/external.js">externalRan = true;</script>
+                    <script type="module">moduleRan = true;</script>
+                    <script type="application/json">{"key":"value"}</script>
+                    <script>document.getElementById("output").textContent = "classic";</script>
+                    <p id="output"></p>
+                </body></html>
+                "#,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 4);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 3);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("classic".into())
+        );
+    }
+
+    #[test]
+    fn a_script_error_is_reported_without_blocking_later_scripts() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"
+                <html><body>
+                    <script>missingKatzFunction();</script>
+                    <script>document.getElementById("output").textContent = "continued";</script>
+                    <p id="output"></p>
+                </body></html>
+                "#,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].script_index, 1);
+        assert!(matches!(report.errors[0].error, JsError::Reference(_)));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("continued".into())
+        );
+    }
+
+    #[test]
+    fn disabled_scripting_does_not_execute_inline_scripts() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime_with_scripting(
+                "<html><body><script>document.body.setAttribute('ran', 'yes');</script></body></html>",
+                false,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            browser
+                .evaluate("document.body.getAttribute('ran')")
+                .unwrap(),
+            JsValue::Null
+        );
+    }
+
+    #[test]
+    fn scripts_inside_templates_are_not_executed() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><template><script>templateRan = true;</script></template><script>document.body.setAttribute('ran', 'yes');</script></body></html>",
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(
+            browser
+                .evaluate("document.body.getAttribute('ran')")
+                .unwrap(),
+            JsValue::String("yes".into())
+        );
+        assert!(matches!(
+            browser.evaluate("templateRan"),
+            Err(JsError::Reference(_))
+        ));
+    }
+
+    #[test]
+    fn inline_scripts_are_only_attempted_once_per_runtime() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><script>let counter = 0; counter = counter + 1;</script></body></html>",
+            )
+            .unwrap();
+
+        let first = browser.execute_inline_scripts().unwrap();
+        let second = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(first.discovered, 1);
+        assert_eq!(first.executed, 1);
+        assert_eq!(first.skipped, 0);
+
+        assert_eq!(second.discovered, 1);
+        assert_eq!(second.executed, 0);
+        assert_eq!(second.skipped, 1);
+
+        assert_eq!(browser.evaluate("counter").unwrap(), JsValue::Number(1.0));
+    }
+
+    #[test]
+    fn failed_inline_scripts_are_not_retried() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime("<html><body><script>missingKatzFunction();</script></body></html>")
+            .unwrap();
+
+        let first = browser.execute_inline_scripts().unwrap();
+        let second = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(first.errors.len(), 1);
+        assert_eq!(first.executed, 0);
+
+        assert_eq!(second.errors.len(), 0);
+        assert_eq!(second.skipped, 1);
+        assert_eq!(second.executed, 0);
     }
 
     #[test]
