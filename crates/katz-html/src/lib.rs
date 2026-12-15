@@ -850,11 +850,7 @@ fn parse_tokens_with_fragment_context(
                             name.clone()
                         };
 
-                        let attributes = if namespace == katz_dom::ElementNamespace::MathMl {
-                            adjust_mathml_attribute_names(attributes)
-                        } else {
-                            attributes
-                        };
+                        let attributes = adjust_foreign_attributes(namespace, attributes);
 
                         let id = document.create_element_in_namespace(
                             namespace,
@@ -1429,12 +1425,15 @@ fn parse_tokens_with_fragment_context(
                         "svg" => document.create_element_in_namespace(
                             katz_dom::ElementNamespace::Svg,
                             &name,
-                            attributes,
+                            adjust_foreign_attributes(katz_dom::ElementNamespace::Svg, attributes),
                         ),
                         "math" => document.create_element_in_namespace(
                             katz_dom::ElementNamespace::MathMl,
                             &name,
-                            adjust_mathml_attribute_names(attributes),
+                            adjust_foreign_attributes(
+                                katz_dom::ElementNamespace::MathMl,
+                                attributes,
+                            ),
                         ),
                         _ => document.create_element(&name, attributes),
                     };
@@ -2767,6 +2766,113 @@ fn adjust_mathml_attribute_names(
     }
 
     attributes
+}
+
+fn adjust_svg_attribute_names(
+    mut attributes: Vec<katz_dom::Attribute>,
+) -> Vec<katz_dom::Attribute> {
+    for attribute in &mut attributes {
+        attribute.name = match attribute.name.as_str() {
+            "attributename" => "attributeName",
+            "attributetype" => "attributeType",
+            "basefrequency" => "baseFrequency",
+            "baseprofile" => "baseProfile",
+            "calcmode" => "calcMode",
+            "clippathunits" => "clipPathUnits",
+            "diffuseconstant" => "diffuseConstant",
+            "edgemode" => "edgeMode",
+            "filterunits" => "filterUnits",
+            "glyphref" => "glyphRef",
+            "gradienttransform" => "gradientTransform",
+            "gradientunits" => "gradientUnits",
+            "kernelmatrix" => "kernelMatrix",
+            "kernelunitlength" => "kernelUnitLength",
+            "keypoints" => "keyPoints",
+            "keysplines" => "keySplines",
+            "keytimes" => "keyTimes",
+            "lengthadjust" => "lengthAdjust",
+            "limitingconeangle" => "limitingConeAngle",
+            "markerheight" => "markerHeight",
+            "markerunits" => "markerUnits",
+            "markerwidth" => "markerWidth",
+            "maskcontentunits" => "maskContentUnits",
+            "maskunits" => "maskUnits",
+            "numoctaves" => "numOctaves",
+            "pathlength" => "pathLength",
+            "patterncontentunits" => "patternContentUnits",
+            "patterntransform" => "patternTransform",
+            "patternunits" => "patternUnits",
+            "pointsatx" => "pointsAtX",
+            "pointsaty" => "pointsAtY",
+            "pointsatz" => "pointsAtZ",
+            "preservealpha" => "preserveAlpha",
+            "preserveaspectratio" => "preserveAspectRatio",
+            "primitiveunits" => "primitiveUnits",
+            "refx" => "refX",
+            "refy" => "refY",
+            "repeatcount" => "repeatCount",
+            "repeatdur" => "repeatDur",
+            "requiredextensions" => "requiredExtensions",
+            "requiredfeatures" => "requiredFeatures",
+            "specularconstant" => "specularConstant",
+            "specularexponent" => "specularExponent",
+            "spreadmethod" => "spreadMethod",
+            "startoffset" => "startOffset",
+            "stddeviation" => "stdDeviation",
+            "stitchtiles" => "stitchTiles",
+            "surfacescale" => "surfaceScale",
+            "systemlanguage" => "systemLanguage",
+            "tablevalues" => "tableValues",
+            "targetx" => "targetX",
+            "targety" => "targetY",
+            "textlength" => "textLength",
+            "viewbox" => "viewBox",
+            "viewtarget" => "viewTarget",
+            "xchannelselector" => "xChannelSelector",
+            "ychannelselector" => "yChannelSelector",
+            "zoomandpan" => "zoomAndPan",
+            _ => continue,
+        }
+        .to_owned();
+    }
+
+    attributes
+}
+
+fn adjust_foreign_attribute_names(
+    mut attributes: Vec<katz_dom::Attribute>,
+) -> Vec<katz_dom::Attribute> {
+    for attribute in &mut attributes {
+        attribute.name = match attribute.name.as_str() {
+            "xlink:actuate" => "xlink actuate",
+            "xlink:arcrole" => "xlink arcrole",
+            "xlink:href" => "xlink href",
+            "xlink:role" => "xlink role",
+            "xlink:show" => "xlink show",
+            "xlink:title" => "xlink title",
+            "xlink:type" => "xlink type",
+            "xml:lang" => "xml lang",
+            "xml:space" => "xml space",
+            "xmlns:xlink" => "xmlns xlink",
+            _ => continue,
+        }
+        .to_owned();
+    }
+
+    attributes
+}
+
+fn adjust_foreign_attributes(
+    namespace: katz_dom::ElementNamespace,
+    attributes: Vec<katz_dom::Attribute>,
+) -> Vec<katz_dom::Attribute> {
+    let attributes = match namespace {
+        katz_dom::ElementNamespace::Svg => adjust_svg_attribute_names(attributes),
+        katz_dom::ElementNamespace::MathMl => adjust_mathml_attribute_names(attributes),
+        katz_dom::ElementNamespace::Html => attributes,
+    };
+
+    adjust_foreign_attribute_names(attributes)
 }
 
 fn is_foreign_breakout_start_tag(name: &str, attributes: &[Attribute]) -> bool {
@@ -7665,5 +7771,198 @@ mod html_recovery_edge_tests {
                 .all(|text| !text.contains('\0') && !text.contains('\u{FFFD}')),
             "Unexpected NUL or replacement character: {text_nodes:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod foreign_attribute_adjustment_tests {
+    use super::*;
+
+    fn names(attributes: &[katz_dom::Attribute]) -> Vec<&str> {
+        attributes
+            .iter()
+            .map(|attribute| attribute.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn adjusts_svg_attribute_names() {
+        let input = [
+            "attributename",
+            "attributetype",
+            "basefrequency",
+            "baseprofile",
+            "calcmode",
+            "clippathunits",
+            "diffuseconstant",
+            "edgemode",
+            "filterunits",
+            "glyphref",
+            "gradienttransform",
+            "gradientunits",
+            "kernelmatrix",
+            "kernelunitlength",
+            "keypoints",
+            "keysplines",
+            "keytimes",
+            "lengthadjust",
+            "limitingconeangle",
+            "markerheight",
+            "markerunits",
+            "markerwidth",
+            "maskcontentunits",
+            "maskunits",
+            "numoctaves",
+            "pathlength",
+            "patterncontentunits",
+            "patterntransform",
+            "patternunits",
+            "pointsatx",
+            "pointsaty",
+            "pointsatz",
+            "preservealpha",
+            "preserveaspectratio",
+            "primitiveunits",
+            "refx",
+            "refy",
+            "repeatcount",
+            "repeatdur",
+            "requiredextensions",
+            "requiredfeatures",
+            "specularconstant",
+            "specularexponent",
+            "spreadmethod",
+            "startoffset",
+            "stddeviation",
+            "stitchtiles",
+            "surfacescale",
+            "systemlanguage",
+            "tablevalues",
+            "targetx",
+            "targety",
+            "textlength",
+            "viewbox",
+            "viewtarget",
+            "xchannelselector",
+            "ychannelselector",
+            "zoomandpan",
+        ];
+
+        let expected = [
+            "attributeName",
+            "attributeType",
+            "baseFrequency",
+            "baseProfile",
+            "calcMode",
+            "clipPathUnits",
+            "diffuseConstant",
+            "edgeMode",
+            "filterUnits",
+            "glyphRef",
+            "gradientTransform",
+            "gradientUnits",
+            "kernelMatrix",
+            "kernelUnitLength",
+            "keyPoints",
+            "keySplines",
+            "keyTimes",
+            "lengthAdjust",
+            "limitingConeAngle",
+            "markerHeight",
+            "markerUnits",
+            "markerWidth",
+            "maskContentUnits",
+            "maskUnits",
+            "numOctaves",
+            "pathLength",
+            "patternContentUnits",
+            "patternTransform",
+            "patternUnits",
+            "pointsAtX",
+            "pointsAtY",
+            "pointsAtZ",
+            "preserveAlpha",
+            "preserveAspectRatio",
+            "primitiveUnits",
+            "refX",
+            "refY",
+            "repeatCount",
+            "repeatDur",
+            "requiredExtensions",
+            "requiredFeatures",
+            "specularConstant",
+            "specularExponent",
+            "spreadMethod",
+            "startOffset",
+            "stdDeviation",
+            "stitchTiles",
+            "surfaceScale",
+            "systemLanguage",
+            "tableValues",
+            "targetX",
+            "targetY",
+            "textLength",
+            "viewBox",
+            "viewTarget",
+            "xChannelSelector",
+            "yChannelSelector",
+            "zoomAndPan",
+        ];
+
+        let attributes = input
+            .iter()
+            .map(|name| katz_dom::Attribute::new(*name, ""))
+            .collect();
+
+        let adjusted = adjust_foreign_attributes(katz_dom::ElementNamespace::Svg, attributes);
+
+        assert_eq!(names(&adjusted), expected);
+    }
+
+    #[test]
+    fn adjusts_mathml_and_qualified_foreign_attribute_names() {
+        let input = [
+            "definitionurl",
+            "xlink:href",
+            "xlink:show",
+            "xml:lang",
+            "xml:space",
+            "xml:base",
+            "xmlns:xlink",
+            "xmlns",
+        ];
+
+        let expected = [
+            "definitionURL",
+            "xlink href",
+            "xlink show",
+            "xml lang",
+            "xml space",
+            "xml:base",
+            "xmlns xlink",
+            "xmlns",
+        ];
+
+        let attributes = input
+            .iter()
+            .map(|name| katz_dom::Attribute::new(*name, ""))
+            .collect();
+
+        let adjusted = adjust_foreign_attributes(katz_dom::ElementNamespace::MathMl, attributes);
+
+        assert_eq!(names(&adjusted), expected);
+    }
+
+    #[test]
+    fn leaves_unrecognized_foreign_attribute_names_unchanged() {
+        let attributes = vec![
+            katz_dom::Attribute::new("id", "sample"),
+            katz_dom::Attribute::new("data-value", "42"),
+            katz_dom::Attribute::new("viewbox-extra", "test"),
+        ];
+
+        let adjusted = adjust_foreign_attributes(katz_dom::ElementNamespace::Svg, attributes);
+
+        assert_eq!(names(&adjusted), ["id", "data-value", "viewbox-extra"]);
     }
 }
