@@ -533,6 +533,7 @@ fn parse_tokens_with_fragment_context(
     let mut after_frameset = false;
     let mut after_after_frameset = false;
     let mut after_head = false;
+    let mut temporary_head_element: Option<String> = None;
     let mut template_stack: Vec<TemplateFrame> = Vec::new();
 
     // The fragment parsing algorithm starts in template insertion mode
@@ -1354,7 +1355,19 @@ fn parse_tokens_with_fragment_context(
                     continue;
                 }
 
-                if after_head && name != "head" && !is_head_element(&name) {
+                // Reopen the head temporarily for non-void head elements
+                // encountered after </head>.
+                if fragment_context_node.is_none()
+                    && after_head
+                    && is_head_element(&name)
+                    && !is_void_element(&name)
+                    && name != "template"
+                {
+                    after_head = false;
+                    in_body = false;
+                    open_elements = vec![root, html, head];
+                    temporary_head_element = Some(name.clone());
+                } else if after_head && name != "head" && !is_head_element(&name) {
                     after_head = false;
                 }
 
@@ -1981,6 +1994,15 @@ fn parse_tokens_with_fragment_context(
                         }
                     }
 
+                    continue;
+                }
+
+                if temporary_head_element.as_deref() == Some(name.as_str()) {
+                    handle_generic_end_tag(&document, &mut open_elements, &name);
+                    temporary_head_element = None;
+                    after_head = true;
+                    in_body = false;
+                    open_elements = vec![root, html];
                     continue;
                 }
 

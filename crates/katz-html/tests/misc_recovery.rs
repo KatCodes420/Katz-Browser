@@ -193,3 +193,116 @@ fn nested_select_without_trailing_text_does_not_remain_nested() {
 
     child_element(&document, children[1], "option");
 }
+
+#[test]
+fn non_void_style_and_script_after_head_end_stay_in_head() {
+    for (input, expected_tag) in [
+        ("<head></head><style></style>", "style"),
+        ("<head></head><script></script>", "script"),
+    ] {
+        let document = parse(input);
+        let html = child_element(&document, document.root(), "html");
+        let head = child_element(&document, html, "head");
+        let body = child_element(&document, html, "body");
+
+        let head_children = document.get(head).unwrap().children();
+        assert_eq!(head_children.len(), 1, "{input}");
+
+        assert_eq!(
+            document
+                .get(head_children[0])
+                .unwrap()
+                .element()
+                .unwrap()
+                .tag_name,
+            expected_tag,
+            "{input}"
+        );
+        assert!(document.get(body).unwrap().children().is_empty(), "{input}");
+    }
+}
+
+#[test]
+fn title_after_head_end_stays_in_head_with_its_text() {
+    let document = parse("<!doctype html><head></head><title>X</title>");
+    let html = child_element(&document, document.root(), "html");
+    let head = child_element(&document, html, "head");
+    let body = child_element(&document, html, "body");
+    let title = child_element(&document, head, "title");
+
+    let title_children = document.get(title).unwrap().children();
+    assert_eq!(title_children.len(), 1);
+    assert_eq!(
+        document.get(title_children[0]).unwrap().kind(),
+        &NodeKind::Text("X".into())
+    );
+    assert!(document.get(body).unwrap().children().is_empty());
+}
+
+#[test]
+fn comments_after_head_surrounding_temporary_head_elements_stay_outside_head() {
+    let document = parse("<head></head><!-- --><style></style><!-- --><script></script>");
+    let html = child_element(&document, document.root(), "html");
+    let head = child_element(&document, html, "head");
+    let body = child_element(&document, html, "body");
+
+    let html_children = document.get(html).unwrap().children();
+    assert_eq!(html_children.len(), 4);
+    assert_eq!(html_children[0], head);
+    assert!(matches!(
+        document.get(html_children[1]).unwrap().kind(),
+        NodeKind::Comment(_)
+    ));
+    assert!(matches!(
+        document.get(html_children[2]).unwrap().kind(),
+        NodeKind::Comment(_)
+    ));
+    assert_eq!(html_children[3], body);
+
+    let head_children = document.get(head).unwrap().children();
+    assert_eq!(head_children.len(), 2);
+    assert_eq!(
+        document
+            .get(head_children[0])
+            .unwrap()
+            .element()
+            .unwrap()
+            .tag_name,
+        "style"
+    );
+    assert_eq!(
+        document
+            .get(head_children[1])
+            .unwrap()
+            .element()
+            .unwrap()
+            .tag_name,
+        "script"
+    );
+}
+
+#[test]
+fn whitespace_after_head_precedes_body_when_style_is_reopened() {
+    let document = parse("<head></head> <style></style>ddd");
+    let html = child_element(&document, document.root(), "html");
+    let head = child_element(&document, html, "head");
+    let body = child_element(&document, html, "body");
+
+    let html_children = document.get(html).unwrap().children();
+    assert_eq!(html_children.len(), 3);
+    assert_eq!(html_children[0], head);
+    assert_eq!(
+        document.get(html_children[1]).unwrap().kind(),
+        &NodeKind::Text(" ".into())
+    );
+    assert_eq!(html_children[2], body);
+
+    child_element(&document, head, "style");
+
+    let body_children = document.get(body).unwrap().children();
+    assert_eq!(body_children.len(), 1);
+    assert_eq!(
+        document.get(body_children[0]).unwrap().kind(),
+        &NodeKind::Text("ddd".into())
+    );
+}
