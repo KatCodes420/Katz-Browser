@@ -3968,6 +3968,13 @@ fn handle_table_end_tag(
         }
 
         "tbody" | "thead" | "tfoot" => {
+            // In table-body and cell insertion modes, a section end tag
+            // without a matching HTML section in table scope is ignored.
+            // In particular, do not close an open cell before this check.
+            if !has_element_in_table_scope(document, open_elements, name) {
+                return true;
+            }
+
             close_table_cell(document, open_elements, active_formatting_elements);
             close_table_row(document, open_elements);
 
@@ -4594,6 +4601,28 @@ fn has_element_in_scope(document: &Document, open_elements: &[NodeId], target: &
         }
 
         if is_scope_boundary_element(element) {
+            return false;
+        }
+    }
+
+    false
+}
+
+fn has_element_in_table_scope(document: &Document, open_elements: &[NodeId], target: &str) -> bool {
+    for id in open_elements.iter().rev() {
+        let Some(element) = document.get(*id).and_then(|node| node.element()) else {
+            continue;
+        };
+
+        if element.namespace != katz_dom::ElementNamespace::Html {
+            continue;
+        }
+
+        if element.tag_name == target {
+            return true;
+        }
+
+        if matches!(element.tag_name.as_str(), "html" | "table" | "template") {
             return false;
         }
     }
@@ -8218,5 +8247,67 @@ mod select_recovery_tests {
         let body = body_id(&document);
 
         assert_eq!(child_element_tags(&document, body), ["select", "input"]);
+    }
+}
+
+#[cfg(test)]
+mod table_end_tag_scope_tests {
+    use super::*;
+
+    fn find_html_element(document: &Document, parent: NodeId, target: &str) -> Option<NodeId> {
+        let node = document.get(parent)?;
+
+        if node.element().is_some_and(|element| {
+            element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == target
+        }) {
+            return Some(parent);
+        }
+
+        for child in node.children() {
+            if let Some(found) = find_html_element(document, *child, target) {
+                return Some(found);
+            }
+        }
+
+        None
+    }
+
+    fn assert_cell_remains_open_with_text(input: &str) {
+        let document = parse(input);
+
+        let cell_id = find_html_element(&document, document.root(), "td")
+            .expect("The table cell should remain in the document");
+
+        let cell = document.get(cell_id).expect("Cell should exist");
+
+        assert_eq!(
+            cell.children().len(),
+            1,
+            "The following text must remain inside the cell: {input}"
+        );
+
+        let child = document
+            .get(cell.children()[0])
+            .expect("Cell text child should exist");
+
+        assert!(
+            child.element().is_none(),
+            "The cell child should be text, not an element: {input}"
+        );
+    }
+
+    #[test]
+    fn unmatched_thead_end_tag_does_not_close_cell() {
+        assert_cell_remains_open_with_text("<table><td></thead>A");
+    }
+
+    #[test]
+    fn unmatched_tfoot_end_tag_does_not_close_cell() {
+        assert_cell_remains_open_with_text("<table><td></tfoot>A");
+    }
+
+    #[test]
+    fn unmatched_tbody_end_tag_does_not_close_cell() {
+        assert_cell_remains_open_with_text("<table><thead><td></tbody>A");
     }
 }
