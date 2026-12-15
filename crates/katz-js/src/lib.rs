@@ -2,6 +2,60 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+const MAX_ARRAY_LENGTH: usize = 1_000_000;
+
+pub struct ObjectValue {
+    properties: HashMap<String, Value>,
+}
+
+pub struct ArrayValue {
+    elements: RefCell<Vec<Value>>,
+    properties: RefCell<HashMap<String, Value>>,
+}
+
+enum NativeFunctionKind {
+    ArrayPush(Rc<ArrayValue>),
+    ArrayPop(Rc<ArrayValue>),
+}
+
+pub struct NativeFunctionValue {
+    name: String,
+    kind: NativeFunctionKind,
+}
+
+impl std::fmt::Debug for ObjectValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObjectValue")
+            .field("property_count", &self.properties.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ArrayValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let length = self
+            .elements
+            .try_borrow()
+            .map(|elements| elements.len())
+            .unwrap_or_default();
+
+        formatter
+            .debug_struct("ArrayValue")
+            .field("length", &length)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for NativeFunctionValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeFunctionValue")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Undefined,
@@ -10,6 +64,9 @@ pub enum Value {
     Number(f64),
     String(String),
     Function(Rc<FunctionValue>),
+    Object(Rc<RefCell<ObjectValue>>),
+    Array(Rc<ArrayValue>),
+    NativeFunction(Rc<NativeFunctionValue>),
 }
 
 impl PartialEq for Value {
@@ -21,6 +78,9 @@ impl PartialEq for Value {
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Function(a), Self::Function(b)) => Rc::ptr_eq(a, b),
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::NativeFunction(a), Self::NativeFunction(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -38,12 +98,24 @@ impl Value {
                 }
             }
             Self::Null => 0.0,
-            Self::Undefined | Self::Function(_) => f64::NAN,
+            Self::Undefined
+            | Self::Function(_)
+            | Self::Object(_)
+            | Self::Array(_)
+            | Self::NativeFunction(_) => f64::NAN,
             Self::String(value) => value.trim().parse().unwrap_or(f64::NAN),
         }
     }
 
     pub fn to_js_string(&self) -> String {
+        self.to_js_string_inner(&mut Vec::new(), 0)
+    }
+
+    fn to_js_string_inner(&self, seen: &mut Vec<usize>, depth: usize) -> String {
+        if depth >= 64 {
+            return "...".into();
+        }
+
         match self {
             Self::Undefined => "undefined".into(),
             Self::Null => "null".into(),
@@ -59,6 +131,36 @@ impl Value {
             Self::Function(function) => {
                 format!("function {}() {{ [interpreted code] }}", function.name)
             }
+            Self::NativeFunction(function) => {
+                format!("function {}() {{ [native code] }}", function.name)
+            }
+            Self::Object(_) => "[object Object]".into(),
+            Self::Array(array) => {
+                let identity = Rc::as_ptr(array) as usize;
+
+                if seen.contains(&identity) {
+                    return String::new();
+                }
+
+                seen.push(identity);
+
+                let result = array
+                    .elements
+                    .borrow()
+                    .iter()
+                    .map(|value| {
+                        if matches!(value, Self::Undefined | Self::Null) {
+                            String::new()
+                        } else {
+                            value.to_js_string_inner(seen, depth + 1)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+
+                let _ = seen.pop();
+                result
+            }
         }
     }
 
@@ -68,7 +170,7 @@ impl Value {
             Self::Boolean(value) => *value,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
-            Self::Function(_) => true,
+            Self::Function(_) | Self::NativeFunction(_) | Self::Object(_) | Self::Array(_) => true,
         }
     }
 }
@@ -119,8 +221,12 @@ enum Token {
     Semicolon,
     LeftParen,
     RightParen,
+    LeftBracket,
+    RightBracket,
     LeftBrace,
     RightBrace,
+    Colon,
+    Dot,
     Plus,
     Minus,
     Star,
@@ -299,8 +405,12 @@ fn tokenize(source: &str) -> Result<Vec<Token>, JsError> {
                 ';' => Token::Semicolon,
                 '(' => Token::LeftParen,
                 ')' => Token::RightParen,
+                '[' => Token::LeftBracket,
+                ']' => Token::RightBracket,
                 '{' => Token::LeftBrace,
                 '}' => Token::RightBrace,
+                ':' => Token::Colon,
+                '.' => Token::Dot,
                 '+' => Token::Plus,
                 '-' => Token::Minus,
                 '*' => Token::Star,
@@ -330,9 +440,13 @@ fn tokenize(source: &str) -> Result<Vec<Token>, JsError> {
 enum Expr {
     Literal(Value),
     Variable(String),
+    Object(Vec<(String, Expr)>),
+    Array(Vec<Expr>),
+    Member(Box<Expr>, String),
+    ComputedMember(Box<Expr>, Box<Expr>),
     Unary(Token, Box<Expr>),
     Binary(Box<Expr>, Token, Box<Expr>),
-    Assign(String, Box<Expr>),
+    Assign(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
 }
 
@@ -567,8 +681,11 @@ impl Parser {
             self.advance();
             let value = self.assignment()?;
 
-            if let Expr::Variable(name) = expression {
-                return Ok(Expr::Assign(name, Box::new(value)));
+            if matches!(
+                &expression,
+                Expr::Variable(_) | Expr::Member(_, _) | Expr::ComputedMember(_, _)
+            ) {
+                return Ok(Expr::Assign(Box::new(expression), Box::new(value)));
             }
 
             return Err(JsError::Syntax("Invalid assignment target".into()));
@@ -667,31 +784,140 @@ impl Parser {
     fn call(&mut self) -> Result<Expr, JsError> {
         let mut expression = self.primary()?;
 
-        while *self.current() == Token::LeftParen {
-            self.advance();
-            let mut arguments = Vec::new();
-
-            if *self.current() != Token::RightParen {
-                loop {
-                    arguments.push(self.expression()?);
-
-                    if arguments.len() > 255 {
-                        return Err(JsError::LimitExceeded("function arguments"));
-                    }
-
-                    if *self.current() != Token::Comma {
-                        break;
-                    }
-
+        loop {
+            match self.current() {
+                Token::LeftParen => {
                     self.advance();
-                }
-            }
+                    let mut arguments = Vec::new();
 
-            self.consume(Token::RightParen)?;
-            expression = Expr::Call(Box::new(expression), arguments);
+                    if *self.current() != Token::RightParen {
+                        loop {
+                            arguments.push(self.expression()?);
+
+                            if arguments.len() > 255 {
+                                return Err(JsError::LimitExceeded("function arguments"));
+                            }
+
+                            if *self.current() != Token::Comma {
+                                break;
+                            }
+
+                            self.advance();
+                        }
+                    }
+
+                    self.consume(Token::RightParen)?;
+                    expression = Expr::Call(Box::new(expression), arguments);
+                }
+
+                Token::Dot => {
+                    self.advance();
+
+                    let property = match self.advance() {
+                        Token::Identifier(name) => name,
+                        other => {
+                            return Err(JsError::Syntax(format!(
+                                "Expected property name after '.', found {other:?}"
+                            )));
+                        }
+                    };
+
+                    expression = Expr::Member(Box::new(expression), property);
+                }
+
+                Token::LeftBracket => {
+                    self.advance();
+                    let property = self.expression()?;
+                    self.consume(Token::RightBracket)?;
+                    expression = Expr::ComputedMember(Box::new(expression), Box::new(property));
+                }
+
+                _ => break,
+            }
         }
 
         Ok(expression)
+    }
+
+    fn object_literal(&mut self) -> Result<Expr, JsError> {
+        let mut properties = Vec::new();
+
+        while *self.current() != Token::RightBrace {
+            if *self.current() == Token::Eof {
+                return Err(JsError::Syntax("Unterminated object literal".into()));
+            }
+
+            let key = match self.advance() {
+                Token::Identifier(name) | Token::String(name) => name,
+                Token::Number(value) => Value::Number(value).to_js_string(),
+                Token::True => "true".into(),
+                Token::False => "false".into(),
+                Token::Null => "null".into(),
+                Token::Undefined => "undefined".into(),
+                Token::Let => "let".into(),
+                Token::Const => "const".into(),
+                Token::If => "if".into(),
+                Token::Else => "else".into(),
+                Token::While => "while".into(),
+                Token::Function => "function".into(),
+                Token::Return => "return".into(),
+                other => {
+                    return Err(JsError::Syntax(format!(
+                        "Invalid object property name: {other:?}"
+                    )));
+                }
+            };
+
+            self.consume(Token::Colon)?;
+            let value = self.expression()?;
+            properties.push((key, value));
+
+            if properties.len() > MAX_ARRAY_LENGTH {
+                return Err(JsError::LimitExceeded("object properties"));
+            }
+
+            if *self.current() == Token::Comma {
+                self.advance();
+
+                if *self.current() == Token::RightBrace {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.consume(Token::RightBrace)?;
+        Ok(Expr::Object(properties))
+    }
+
+    fn array_literal(&mut self) -> Result<Expr, JsError> {
+        let mut elements = Vec::new();
+
+        while *self.current() != Token::RightBracket {
+            if *self.current() == Token::Eof {
+                return Err(JsError::Syntax("Unterminated array literal".into()));
+            }
+
+            elements.push(self.expression()?);
+
+            if elements.len() > MAX_ARRAY_LENGTH {
+                return Err(JsError::LimitExceeded("array length"));
+            }
+
+            if *self.current() == Token::Comma {
+                self.advance();
+
+                if *self.current() == Token::RightBracket {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.consume(Token::RightBracket)?;
+        Ok(Expr::Array(elements))
     }
 
     fn primary(&mut self) -> Result<Expr, JsError> {
@@ -710,6 +936,9 @@ impl Parser {
                 Ok(expression)
             }
 
+            Token::LeftBrace => self.object_literal(),
+            Token::LeftBracket => self.array_literal(),
+
             other => Err(JsError::Syntax(format!("Unexpected token: {other:?}"))),
         }
     }
@@ -724,6 +953,11 @@ struct Binding {
 enum Completion {
     Normal(Value),
     Return(Value),
+}
+
+enum AssignmentTarget {
+    Binding(BindingRef),
+    Property(Value, String),
 }
 
 pub struct Runtime {
@@ -962,33 +1196,103 @@ impl Runtime {
         }
     }
 
+    fn resolve_assignment_target(
+        &mut self,
+        target: &Expr,
+        budget: &mut usize,
+    ) -> Result<AssignmentTarget, JsError> {
+        match target {
+            Expr::Variable(name) => {
+                let binding = self
+                    .find_binding(name)
+                    .ok_or_else(|| JsError::Reference(format!("{name} is not defined")))?;
+
+                Ok(AssignmentTarget::Binding(binding))
+            }
+
+            Expr::Member(object, property) => {
+                let object = self.eval(object, budget)?;
+                Ok(AssignmentTarget::Property(object, property.clone()))
+            }
+
+            Expr::ComputedMember(object, property) => {
+                let object = self.eval(object, budget)?;
+                let property = self.eval(property, budget)?.to_js_string();
+                Ok(AssignmentTarget::Property(object, property))
+            }
+
+            _ => Err(JsError::Syntax("Invalid assignment target".into())),
+        }
+    }
+
     fn eval(&mut self, expression: &Expr, budget: &mut usize) -> Result<Value, JsError> {
         Self::tick(budget)?;
 
         match expression {
             Expr::Literal(value) => Ok(value.clone()),
 
+            Expr::Object(properties) => {
+                let object = Rc::new(RefCell::new(ObjectValue {
+                    properties: HashMap::new(),
+                }));
+
+                for (key, expression) in properties {
+                    let value = self.eval(expression, budget)?;
+                    object.borrow_mut().properties.insert(key.clone(), value);
+                }
+
+                Ok(Value::Object(object))
+            }
+
+            Expr::Array(elements) => {
+                let mut values = Vec::with_capacity(elements.len());
+
+                for expression in elements {
+                    values.push(self.eval(expression, budget)?);
+                }
+
+                Ok(Value::Array(Rc::new(ArrayValue {
+                    elements: RefCell::new(values),
+                    properties: RefCell::new(HashMap::new()),
+                })))
+            }
+
             Expr::Variable(name) => self
                 .find_binding(name)
                 .map(|binding| binding.borrow().value.clone())
                 .ok_or_else(|| JsError::Reference(format!("{name} is not defined"))),
 
-            Expr::Assign(name, expression) => {
+            Expr::Member(object, property) => {
+                let object = self.eval(object, budget)?;
+                get_property(&object, property)
+            }
+
+            Expr::ComputedMember(object, property) => {
+                let object = self.eval(object, budget)?;
+                let property = self.eval(property, budget)?.to_js_string();
+                get_property(&object, &property)
+            }
+
+            Expr::Assign(target, expression) => {
+                let target = self.resolve_assignment_target(target, budget)?;
                 let value = self.eval(expression, budget)?;
 
-                let binding = self
-                    .find_binding(name)
-                    .ok_or_else(|| JsError::Reference(format!("{name} is not defined")))?;
+                match target {
+                    AssignmentTarget::Binding(binding) => {
+                        let mut binding = binding.borrow_mut();
 
-                let mut binding = binding.borrow_mut();
+                        if binding.constant {
+                            return Err(JsError::Type("Assignment to constant variable".into()));
+                        }
 
-                if binding.constant {
-                    return Err(JsError::Type(format!(
-                        "Assignment to constant variable '{name}'"
-                    )));
+                        binding.value = value.clone();
+                    }
+
+                    AssignmentTarget::Property(object, property) => {
+                        set_property(&object, &property, value.clone())?;
+                    }
                 }
 
-                binding.value = value.clone();
                 Ok(value)
             }
 
@@ -1005,18 +1309,17 @@ impl Runtime {
 
             Expr::Call(callee, arguments) => {
                 let callee = self.eval(callee, budget)?;
-
-                let Value::Function(function) = callee else {
-                    return Err(JsError::Type("Value is not callable".into()));
-                };
-
                 let mut values = Vec::with_capacity(arguments.len());
 
                 for argument in arguments {
                     values.push(self.eval(argument, budget)?);
                 }
 
-                self.call_function(function, values, budget)
+                match callee {
+                    Value::Function(function) => self.call_function(function, values, budget),
+                    Value::NativeFunction(function) => call_native_function(function, values),
+                    _ => Err(JsError::Type("Value is not callable".into())),
+                }
             }
 
             Expr::Binary(left, operator, right) => {
@@ -1062,6 +1365,171 @@ impl Runtime {
                 }
             }
         }
+    }
+}
+
+fn array_index(property: &str) -> Option<usize> {
+    let index = property.parse::<usize>().ok()?;
+
+    if index.to_string() == property {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+fn get_property(object: &Value, property: &str) -> Result<Value, JsError> {
+    match object {
+        Value::Object(object) => Ok(object
+            .borrow()
+            .properties
+            .get(property)
+            .cloned()
+            .unwrap_or(Value::Undefined)),
+
+        Value::Array(array) => {
+            if property == "length" {
+                return Ok(Value::Number(array.elements.borrow().len() as f64));
+            }
+
+            if let Some(value) = array.properties.borrow().get(property).cloned() {
+                return Ok(value);
+            }
+
+            match property {
+                "push" => {
+                    return Ok(Value::NativeFunction(Rc::new(NativeFunctionValue {
+                        name: "push".into(),
+                        kind: NativeFunctionKind::ArrayPush(array.clone()),
+                    })));
+                }
+                "pop" => {
+                    return Ok(Value::NativeFunction(Rc::new(NativeFunctionValue {
+                        name: "pop".into(),
+                        kind: NativeFunctionKind::ArrayPop(array.clone()),
+                    })));
+                }
+                _ => {}
+            }
+
+            if let Some(index) = array_index(property) {
+                return Ok(array
+                    .elements
+                    .borrow()
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(Value::Undefined));
+            }
+
+            Ok(Value::Undefined)
+        }
+
+        Value::String(value) => {
+            if property == "length" {
+                return Ok(Value::Number(value.chars().count() as f64));
+            }
+
+            if let Some(index) = array_index(property) {
+                return Ok(value
+                    .chars()
+                    .nth(index)
+                    .map(|character| Value::String(character.to_string()))
+                    .unwrap_or(Value::Undefined));
+            }
+
+            Ok(Value::Undefined)
+        }
+
+        Value::Null | Value::Undefined => Err(JsError::Type(format!(
+            "Cannot read properties of {}",
+            object.to_js_string()
+        ))),
+
+        Value::Boolean(_) | Value::Number(_) | Value::Function(_) | Value::NativeFunction(_) => {
+            Ok(Value::Undefined)
+        }
+    }
+}
+
+fn set_property(object: &Value, property: &str, value: Value) -> Result<(), JsError> {
+    match object {
+        Value::Object(object) => {
+            object
+                .borrow_mut()
+                .properties
+                .insert(property.into(), value);
+            Ok(())
+        }
+
+        Value::Array(array) => {
+            if property == "length" {
+                let length = value.to_number();
+
+                if !length.is_finite()
+                    || length < 0.0
+                    || length.fract() != 0.0
+                    || length > MAX_ARRAY_LENGTH as f64
+                {
+                    return Err(JsError::Type(
+                        "Array length must be a non-negative integer within the limit".into(),
+                    ));
+                }
+
+                array
+                    .elements
+                    .borrow_mut()
+                    .resize(length as usize, Value::Undefined);
+
+                return Ok(());
+            }
+
+            if let Some(index) = array_index(property) {
+                if index >= MAX_ARRAY_LENGTH {
+                    return Err(JsError::LimitExceeded("array length"));
+                }
+
+                let mut elements = array.elements.borrow_mut();
+
+                if index >= elements.len() {
+                    elements.resize(index + 1, Value::Undefined);
+                }
+
+                elements[index] = value;
+                return Ok(());
+            }
+
+            array.properties.borrow_mut().insert(property.into(), value);
+            Ok(())
+        }
+
+        _ => Err(JsError::Type(format!(
+            "Cannot set property '{property}' on {}",
+            object.to_js_string()
+        ))),
+    }
+}
+
+fn call_native_function(
+    function: Rc<NativeFunctionValue>,
+    arguments: Vec<Value>,
+) -> Result<Value, JsError> {
+    match &function.kind {
+        NativeFunctionKind::ArrayPush(array) => {
+            let mut elements = array.elements.borrow_mut();
+
+            if elements.len().saturating_add(arguments.len()) > MAX_ARRAY_LENGTH {
+                return Err(JsError::LimitExceeded("array length"));
+            }
+
+            elements.extend(arguments);
+            Ok(Value::Number(elements.len() as f64))
+        }
+
+        NativeFunctionKind::ArrayPop(array) => Ok(array
+            .elements
+            .borrow_mut()
+            .pop()
+            .unwrap_or(Value::Undefined)),
     }
 }
 
@@ -1251,6 +1719,176 @@ mod tests {
 
         assert!(matches!(
             runtime.evaluate("let x = 4; x();"),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn supports_object_literals_and_property_access() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate("let profile = { name: 'Katz', level: 2 }; profile.name")
+            .unwrap();
+
+        assert_eq!(result, Value::String("Katz".into()));
+        assert_eq!(
+            runtime.evaluate("profile.level").unwrap(),
+            Value::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn supports_nested_and_computed_object_properties() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let key = 'score'; \
+                 let app = { user: { score: 7 }, items: [3, 5] }; \
+                 app.user[key] + app.items[1]",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(12.0));
+    }
+
+    #[test]
+    fn supports_object_property_mutation_and_aliasing() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let first = { name: 'before' }; \
+                 let second = first; \
+                 second.name = 'after'; \
+                 first.name",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::String("after".into()));
+    }
+
+    #[test]
+    fn supports_array_literals_indexing_and_length() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate("let values = [10, 20, 30]; values[1] + values.length")
+            .unwrap();
+
+        assert_eq!(result, Value::Number(23.0));
+    }
+
+    #[test]
+    fn supports_array_push_and_pop() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let values = []; \
+                 let newLength = values.push(4, 5, 6); \
+                 let removed = values.pop(); \
+                 newLength + removed + values.length",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(11.0));
+        assert_eq!(
+            runtime.evaluate("values[0] + values[1]").unwrap(),
+            Value::Number(9.0)
+        );
+    }
+
+    #[test]
+    fn supports_array_mutation_through_aliases_and_const_bindings() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "const values = [1]; \
+                 let alias = values; \
+                 alias[0] = 9; \
+                 values.push(10); \
+                 values[0] + values[1]",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(19.0));
+    }
+
+    #[test]
+    fn supports_array_length_changes_and_sparse_indices() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let values = [1, 2, 3]; \
+                 values.length = 2; \
+                 values[4] = 9; \
+                 values.length",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(5.0));
+        assert_eq!(
+            runtime.evaluate("values[2] == undefined").unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(runtime.evaluate("values[4]").unwrap(), Value::Number(9.0));
+    }
+
+    #[test]
+    fn objects_and_arrays_use_reference_identity() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let object = {}; \
+                 let sameObject = object; \
+                 let otherObject = {}; \
+                 let array = []; \
+                 let sameArray = array; \
+                 (object == sameObject) && \
+                 (object != otherObject) && \
+                 (array == sameArray)",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Boolean(true));
+    }
+
+    #[test]
+    fn supports_custom_array_properties() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let values = [2]; \
+                 values.label = 'scores'; \
+                 values.label + values[0]",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::String("scores2".into()));
+    }
+
+    #[test]
+    fn property_access_on_null_is_rejected() {
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate("let value = null; value.name"),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn assigning_properties_to_primitives_is_rejected() {
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate("let value = 5; value.name = 'test';"),
             Err(JsError::Type(_))
         ));
     }
