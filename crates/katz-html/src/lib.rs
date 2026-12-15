@@ -5751,15 +5751,18 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 end += 1;
             }
 
-            if content_start < end {
-                tokens.push(Token::Cdata(chars[content_start..end].iter().collect()));
+            // If EOF arrives before the CDATA terminator, all remaining
+            // characters are still CDATA content.
+            let has_terminator = end + 2 < chars.len();
+            let content_end = if has_terminator { end } else { chars.len() };
+
+            if content_start < content_end {
+                tokens.push(Token::Cdata(
+                    chars[content_start..content_end].iter().collect(),
+                ));
             }
 
-            cursor = if end + 2 < chars.len() {
-                end + 3
-            } else {
-                chars.len()
-            };
+            cursor = if has_terminator { end + 3 } else { chars.len() };
             continue;
         }
 
@@ -8637,5 +8640,34 @@ mod table_end_tag_scope_tests {
     #[test]
     fn unmatched_tbody_end_tag_does_not_close_cell() {
         assert_cell_remains_open_with_text("<table><thead><td></tbody>A");
+    }
+}
+
+#[cfg(test)]
+mod svg_cdata_eof_tests {
+    use super::{Token, tokenize};
+
+    #[test]
+    fn unterminated_foreign_cdata_emits_every_character_through_eof() {
+        let cases = [
+            ("<svg><![CDATA[foo", "foo"),
+            ("<svg><![CDATA[]]", "]]"),
+            ("<svg><![CDATA[]", "]"),
+            ("<svg><![CDATA[]>a", "]>a"),
+            ("<svg><![CDATA[<svg>a", "<svg>a"),
+            ("<svg><![CDATA[</svg>a", "</svg>a"),
+        ];
+
+        for (input, expected) in cases {
+            let tokens = tokenize(input);
+
+            assert!(
+                matches!(
+                    tokens.get(1),
+                    Some(Token::Cdata(text)) if text == expected
+                ),
+                "Incorrect CDATA output for {input:?}; expected {expected:?}, got {tokens:?}"
+            );
+        }
     }
 }
