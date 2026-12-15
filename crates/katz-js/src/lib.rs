@@ -59,6 +59,12 @@ impl std::fmt::Debug for NativeFunctionValue {
     }
 }
 
+/// Opaque object provided by a trusted embedding application.
+pub trait HostObject: std::fmt::Debug {
+    fn get(&self, property: &str) -> Result<Value, JsError>;
+    fn set(&self, property: &str, value: Value) -> Result<(), JsError>;
+}
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Undefined,
@@ -70,6 +76,7 @@ pub enum Value {
     Object(Rc<RefCell<ObjectValue>>),
     Array(Rc<ArrayValue>),
     NativeFunction(Rc<NativeFunctionValue>),
+    HostObject(Rc<dyn HostObject>),
 }
 
 impl PartialEq for Value {
@@ -84,12 +91,24 @@ impl PartialEq for Value {
             (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             (Self::NativeFunction(a), Self::NativeFunction(b)) => Rc::ptr_eq(a, b),
+            (Self::HostObject(a), Self::HostObject(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
 }
 
 impl Value {
+    /// Creates a native function backed by trusted embedding code.
+    pub fn native_function<F>(name: impl Into<String>, callback: F) -> Self
+    where
+        F: Fn(&[Value]) -> Result<Value, JsError> + 'static,
+    {
+        Self::NativeFunction(Rc::new(NativeFunctionValue {
+            name: name.into(),
+            kind: NativeFunctionKind::Host(Rc::new(callback)),
+        }))
+    }
+
     pub fn to_number(&self) -> f64 {
         match self {
             Self::Number(value) => *value,
@@ -105,7 +124,8 @@ impl Value {
             | Self::Function(_)
             | Self::Object(_)
             | Self::Array(_)
-            | Self::NativeFunction(_) => f64::NAN,
+            | Self::NativeFunction(_)
+            | Self::HostObject(_) => f64::NAN,
             Self::String(value) => value.trim().parse().unwrap_or(f64::NAN),
         }
     }
@@ -137,6 +157,7 @@ impl Value {
             Self::NativeFunction(function) => {
                 format!("function {}() {{ [native code] }}", function.name)
             }
+            Self::HostObject(_) => "[object HostObject]".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Array(array) => {
                 let identity = Rc::as_ptr(array) as usize;
@@ -173,7 +194,11 @@ impl Value {
             Self::Boolean(value) => *value,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
-            Self::Function(_) | Self::NativeFunction(_) | Self::Object(_) | Self::Array(_) => true,
+            Self::Function(_)
+            | Self::NativeFunction(_)
+            | Self::Object(_)
+            | Self::Array(_)
+            | Self::HostObject(_) => true,
         }
     }
 }
@@ -1066,6 +1091,39 @@ impl Runtime {
         Ok(())
     }
 
+    /// Registers an opaque host object as an immutable global binding.
+    pub fn register_host_object(
+        &mut self,
+        name: impl Into<String>,
+        object: Rc<dyn HostObject>,
+    ) -> Result<(), JsError> {
+        let name = name.into();
+
+        if !is_valid_native_name(&name) {
+            return Err(JsError::Syntax(format!("Invalid host object name: {name}")));
+        }
+
+        if self.globals.contains_key(&name) {
+            return Err(JsError::Syntax(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+
+        if self.globals.len() >= self.binding_limit {
+            return Err(JsError::LimitExceeded("bindings per scope"));
+        }
+
+        self.globals.insert(
+            name,
+            Rc::new(RefCell::new(Binding {
+                value: Value::HostObject(object),
+                constant: true,
+            })),
+        );
+
+        Ok(())
+    }
+
     pub fn get_global(&self, name: &str) -> Option<Value> {
         self.globals
             .get(name)
@@ -1558,6 +1616,8 @@ fn get_property(object: &Value, property: &str) -> Result<Value, JsError> {
             Ok(Value::Undefined)
         }
 
+        Value::HostObject(host) => host.get(property),
+
         Value::String(value) => {
             if property == "length" {
                 return Ok(Value::Number(value.chars().count() as f64));
@@ -1652,6 +1712,8 @@ fn set_property(
             Ok(())
         }
 
+        Value::HostObject(host) => host.set(property, value),
+
         _ => Err(JsError::Type(format!(
             "Cannot set property '{property}' on {}",
             object.to_js_string()
@@ -1686,7 +1748,47 @@ fn call_native_function(
 
 #[cfg(test)]
 mod tests {
-    use super::{JsError, Runtime, Value};
+    use super::{HostObject, JsError, Runtime, Value};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct TestHostObject {
+        value: RefCell<Value>,
+    }
+
+    impl HostObject for TestHostObject {
+        fn get(&self, property: &str) -> Result<Value, JsError> {
+            match property {
+                "value" => Ok(self.value.borrow().clone()),
+                "add" => Ok(Value::native_function("add", |arguments| {
+                    let left = arguments
+                        .first()
+                        .ok_or_else(|| JsError::Type("missing first argument".into()))?
+                        .to_number();
+                    let right = arguments
+                        .get(1)
+                        .ok_or_else(|| JsError::Type("missing second argument".into()))?
+                        .to_number();
+
+                    Ok(Value::Number(left + right))
+                })),
+                _ => Ok(Value::Undefined),
+            }
+        }
+
+        fn set(&self, property: &str, value: Value) -> Result<(), JsError> {
+            match property {
+                "value" => {
+                    *self.value.borrow_mut() = value;
+                    Ok(())
+                }
+                _ => Err(JsError::Type(format!(
+                    "Host property '{property}' is read-only or unavailable"
+                ))),
+            }
+        }
+    }
 
     #[test]
     fn evaluates_arithmetic_and_precedence() {
@@ -2196,6 +2298,61 @@ mod tests {
 
         assert!(matches!(
             runtime.register_native_function("let", |_arguments| Ok(Value::Undefined)),
+            Err(JsError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn host_objects_support_restricted_property_reads_and_writes() {
+        let mut runtime = Runtime::new();
+        let host = Rc::new(TestHostObject {
+            value: RefCell::new(Value::Number(7.0)),
+        });
+
+        runtime.register_host_object("host", host.clone()).unwrap();
+
+        assert_eq!(runtime.evaluate("host.value").unwrap(), Value::Number(7.0));
+
+        runtime.evaluate("host.value = 42").unwrap();
+        assert_eq!(*host.value.borrow(), Value::Number(42.0));
+
+        assert_eq!(
+            runtime.evaluate("host.add(20, 22)").unwrap(),
+            Value::Number(42.0)
+        );
+
+        assert_eq!(
+            runtime.evaluate("host.unknownProperty").unwrap(),
+            Value::Undefined
+        );
+
+        assert!(matches!(
+            runtime.evaluate("host.other = 1"),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn host_object_global_binding_is_immutable() {
+        let mut runtime = Runtime::new();
+        let host = Rc::new(TestHostObject {
+            value: RefCell::new(Value::Null),
+        });
+
+        runtime.register_host_object("host", host).unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("host = 42"),
+            Err(JsError::Type(_))
+        ));
+
+        assert!(matches!(
+            runtime.register_host_object(
+                "host",
+                Rc::new(TestHostObject {
+                    value: RefCell::new(Value::Null),
+                }),
+            ),
             Err(JsError::Syntax(_))
         ));
     }
