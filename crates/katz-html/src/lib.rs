@@ -53,6 +53,25 @@ struct TemplateFrame {
     resume_before_head: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ParserStructure {
+    html: NodeId,
+    head: Option<NodeId>,
+    body: Option<NodeId>,
+    materialize_head_body: bool,
+    frameset_replaced_body: bool,
+}
+
+impl ParserStructure {
+    fn head_or_html(self) -> NodeId {
+        self.head.unwrap_or(self.html)
+    }
+
+    fn body_or_html(self) -> NodeId {
+        self.body.unwrap_or(self.html)
+    }
+}
+
 pub fn parse(input: &str) -> Document {
     parse_tokens(tokenize(input))
 }
@@ -96,18 +115,6 @@ fn parse_tokens_with_fragment_context(
         let html_namespace = katz_dom::ElementNamespace::Html;
         let context_is_html_root =
             context.namespace == html_namespace && context.tag_name == "html";
-
-        let (head, body) = if context_is_html_root {
-            let head = document.create_element("head", Vec::new());
-            let body = document.create_element("body", Vec::new());
-            append(&mut document, html, head);
-            append(&mut document, html, body);
-            (head, body)
-        } else {
-            // Ordinary fragment contexts do not need synthetic head/body
-            // elements. The HTML root acts as an inert compatibility sentinel.
-            (html, html)
-        };
 
         let mut context_parent = html;
         let mut fragment_ancestors = Vec::new();
@@ -205,7 +212,13 @@ fn parse_tokens_with_fragment_context(
         };
 
         (
-            Some((html, head, body)),
+            Some(ParserStructure {
+                html,
+                head: None,
+                body: None,
+                materialize_head_body: context_is_html_root,
+                frameset_replaced_body: false,
+            }),
             fragment_open_elements,
             fragment_in_body,
             fragment_before_head,
@@ -271,22 +284,30 @@ fn parse_tokens_with_fragment_context(
             Token::Comment(text) => {
                 // In the "before head" insertion mode, comments belong
                 // directly under html, before the implied head element.
-                if let Some((html, head, body)) = structure {
+                if let Some(parser_structure) = structure {
+                    let html = parser_structure.html;
+
                     if before_head && !in_body {
                         let id = document.create_comment(text);
                         append(&mut document, html, id);
-                        document
-                            .move_child_before(html, id, Some(head))
-                            .expect("Could not place comment before head");
+
+                        if let Some(head) = parser_structure.head {
+                            document
+                                .move_child_before(html, id, Some(head))
+                                .expect("Could not place comment before head");
+                        }
                         continue;
                     }
 
                     if after_head {
                         let id = document.create_comment(text);
                         append(&mut document, html, id);
-                        document
-                            .move_child_before(html, id, Some(body))
-                            .expect("Could not place comment after head");
+
+                        if let Some(body) = parser_structure.body {
+                            document
+                                .move_child_before(html, id, Some(body))
+                                .expect("Could not place comment after head");
+                        }
                         continue;
                     }
                 }
@@ -294,7 +315,7 @@ fn parse_tokens_with_fragment_context(
                 let parent = match structure {
                     None => root,
                     Some(_) if after_after_body => root,
-                    Some((html, _, _)) if after_body => html,
+                    Some(parser_structure) if after_body => parser_structure.html,
                     Some(_) => current_insertion_target(&document, &open_elements),
                 };
 
@@ -303,22 +324,30 @@ fn parse_tokens_with_fragment_context(
             }
 
             Token::ProcessingInstruction { target, data } => {
-                if let Some((html, head, body)) = structure {
+                if let Some(parser_structure) = structure {
+                    let html = parser_structure.html;
+
                     if before_head && !in_body {
                         let id = document.create_processing_instruction(target, data);
                         append(&mut document, html, id);
-                        document
-                            .move_child_before(html, id, Some(head))
-                            .expect("Could not place processing instruction before head");
+
+                        if let Some(head) = parser_structure.head {
+                            document
+                                .move_child_before(html, id, Some(head))
+                                .expect("Could not place processing instruction before head");
+                        }
                         continue;
                     }
 
                     if after_head {
                         let id = document.create_processing_instruction(target, data);
                         append(&mut document, html, id);
-                        document
-                            .move_child_before(html, id, Some(body))
-                            .expect("Could not place processing instruction after head");
+
+                        if let Some(body) = parser_structure.body {
+                            document
+                                .move_child_before(html, id, Some(body))
+                                .expect("Could not place processing instruction after head");
+                        }
                         continue;
                     }
                 }
@@ -326,7 +355,7 @@ fn parse_tokens_with_fragment_context(
                 let parent = match structure {
                     None => root,
                     Some(_) if after_after_body => root,
-                    Some((html, _, _)) if after_body => html,
+                    Some(parser_structure) if after_body => parser_structure.html,
                     Some(_) => current_insertion_target(&document, &open_elements),
                 };
 
@@ -349,7 +378,7 @@ fn parse_tokens_with_fragment_context(
                     text
                 };
 
-                let (html, head, body) = ensure_document_structure(
+                let (html, mut head, mut body) = ensure_document_structure(
                     &mut document,
                     root,
                     &mut structure,
@@ -375,8 +404,8 @@ fn parse_tokens_with_fragment_context(
 
                     if leading_whitespace_len > 0 {
                         document
-                            .insert_text_before(html, Some(head), &text[..leading_whitespace_len])
-                            .expect("Could not insert text before the fragment head");
+                            .append_text_child(html, &text[..leading_whitespace_len])
+                            .expect("Could not append whitespace before the fragment head");
                     }
 
                     if leading_whitespace_len == text.len() {
@@ -384,6 +413,8 @@ fn parse_tokens_with_fragment_context(
                     }
 
                     text = text[leading_whitespace_len..].to_owned();
+                    head = ensure_fragment_head(&mut document, &mut structure)
+                        .expect("HTML fragment head could not be created");
                     open_elements = vec![root, html, head];
                     before_head = false;
                 }
@@ -465,6 +496,8 @@ fn parse_tokens_with_fragment_context(
                     }
 
                     // Reprocess the remaining non-whitespace content in body.
+                    body = ensure_fragment_body(&mut document, &mut structure)
+                        .expect("HTML fragment body could not be created");
                     open_elements = vec![root, html, body];
                     in_body = true;
 
@@ -517,20 +550,70 @@ fn parse_tokens_with_fragment_context(
                     name
                 };
 
-                if name == "head" || is_head_element(&name) {
-                    before_head = false;
-                }
-
                 // HTML ignores the self-closing flag on ordinary HTML
                 // elements. Preserve it for future foreign-content support.
                 let _self_closing_flag = self_closing;
 
-                let (html, head, body) = ensure_document_structure(
+                let (html, mut head, mut body) = ensure_document_structure(
                     &mut document,
                     root,
                     &mut structure,
                     &mut open_elements,
                 );
+
+                let is_html_fragment_context = fragment_context_node == Some(html)
+                    && structure.is_some_and(|state| state.materialize_head_body);
+
+                if is_html_fragment_context {
+                    if before_head && open_elements.last() == Some(&html) && name != "html" {
+                        head = ensure_fragment_head(&mut document, &mut structure)
+                            .expect("HTML fragment head could not be created");
+
+                        if name == "head" || is_head_element(&name) {
+                            open_elements = vec![root, html, head];
+                        } else if name == "frameset" {
+                            after_head = true;
+                            open_elements = vec![root, html];
+                        } else {
+                            body = ensure_fragment_body(&mut document, &mut structure)
+                                .expect("HTML fragment body could not be created");
+                            open_elements = vec![root, html, body];
+                            in_body = true;
+                            after_head = false;
+                        }
+
+                        before_head = false;
+                    } else if after_head && is_head_element(&name) && name != "template" {
+                        head = ensure_fragment_head(&mut document, &mut structure)
+                            .expect("HTML fragment head could not be created");
+                        open_elements = vec![root, html, head];
+                        in_body = false;
+                    } else if after_head
+                        && !matches!(name.as_str(), "html" | "head" | "frameset" | "template")
+                        && !is_head_element(&name)
+                    {
+                        body = ensure_fragment_body(&mut document, &mut structure)
+                            .expect("HTML fragment body could not be created");
+                        open_elements = vec![root, html, body];
+                        in_body = true;
+                        after_head = false;
+                    } else if !in_body
+                        && !before_head
+                        && open_elements.last() == Some(&head)
+                        && name != "head"
+                        && name != "frameset"
+                        && !is_head_element(&name)
+                    {
+                        body = ensure_fragment_body(&mut document, &mut structure)
+                            .expect("HTML fragment body could not be created");
+                        open_elements = vec![root, html, body];
+                        in_body = true;
+                    }
+                }
+
+                if name == "head" || is_head_element(&name) {
+                    before_head = false;
+                }
 
                 // SVG and MathML foreign-content handling.
                 let current_is_foreign_content = current_node_uses_foreign_content_for_start_tag(
@@ -671,10 +754,14 @@ fn parse_tokens_with_fragment_context(
                         continue;
                     }
 
-                    let body_is_empty = document
-                        .get(body)
-                        .is_some_and(|node| node.children().is_empty());
-                    let body_is_on_stack = open_elements.contains(&body);
+                    let body_node = structure.and_then(|state| state.body);
+                    let body_is_empty = body_node.is_none_or(|body_id| {
+                        document
+                            .get(body_id)
+                            .is_some_and(|node| node.children().is_empty())
+                    });
+                    let body_is_on_stack =
+                        body_node.is_some_and(|body_id| open_elements.contains(&body_id));
 
                     let in_fragment_context = open_elements.iter().any(|id| {
                         is_synthetic_fragment_context_node(&document, *id, fragment_context_node)
@@ -696,9 +783,17 @@ fn parse_tokens_with_fragment_context(
                             ))
                         && can_replace_body
                     {
-                        document
-                            .remove_child(html, body)
-                            .expect("Could not remove the body for frameset");
+                        if let Some(body_node) = body_node {
+                            document
+                                .remove_child(html, body_node)
+                                .expect("Could not remove the body for frameset");
+                        }
+
+                        if let Some(mut state) = structure {
+                            state.body = None;
+                            state.frameset_replaced_body = true;
+                            structure = Some(state);
+                        }
 
                         let frameset = document.create_element("frameset", attributes);
                         append(&mut document, html, frameset);
@@ -743,7 +838,7 @@ fn parse_tokens_with_fragment_context(
                     continue;
                 }
 
-                if after_head {
+                if after_head && name != "head" && !is_head_element(&name) {
                     after_head = false;
                 }
 
@@ -1117,12 +1212,43 @@ fn parse_tokens_with_fragment_context(
             }
 
             Token::EndTag(name) => {
-                let (html, head, body) = ensure_document_structure(
+                let (html, mut head, mut body) = ensure_document_structure(
                     &mut document,
                     root,
                     &mut structure,
                     &mut open_elements,
                 );
+
+                let is_html_fragment_context = fragment_context_node == Some(html)
+                    && structure.is_some_and(|state| state.materialize_head_body);
+
+                if is_html_fragment_context {
+                    if before_head {
+                        if name == "head" {
+                            head = ensure_fragment_head(&mut document, &mut structure)
+                                .expect("HTML fragment head could not be created");
+                        } else if name != "html" {
+                            // End tags other than html/head are ignored in
+                            // the before-head insertion mode.
+                            continue;
+                        }
+                    } else if name == "body" {
+                        body = ensure_fragment_body(&mut document, &mut structure)
+                            .expect("HTML fragment body could not be created");
+                    } else if after_head
+                        && !matches!(name.as_str(), "head" | "html" | "frameset")
+                        && !open_elements
+                            .last()
+                            .and_then(|id| element_tag(&document, *id))
+                            .is_some_and(|tag| tag == name && is_head_element(tag))
+                    {
+                        body = ensure_fragment_body(&mut document, &mut structure)
+                            .expect("HTML fragment body could not be created");
+                        open_elements = vec![root, html, body];
+                        in_body = true;
+                        after_head = false;
+                    }
+                }
 
                 // End tags in SVG and MathML are matched in foreign content.
                 if current_node_namespace(&document, &open_elements, fragment_context_node)
@@ -1352,7 +1478,12 @@ fn parse_tokens_with_fragment_context(
                         before_head = false;
                         in_body = true;
                         after_head = true;
-                        open_elements = vec![root, html, body];
+
+                        if is_html_fragment_context {
+                            open_elements = vec![root, html];
+                        } else {
+                            open_elements = vec![root, html, body];
+                        }
                         continue;
                     }
 
@@ -1518,6 +1649,17 @@ fn parse_tokens_with_fragment_context(
     }
 
     if let Some(context_node) = fragment_context_node {
+        // The HTML fragment context starts in "before head". If parsing
+        // never needed document structure, the implied head and body are
+        // created during the EOF transition.
+        if structure.is_some_and(|state| state.materialize_head_body) {
+            ensure_fragment_head(&mut document, &mut structure);
+
+            if !structure.is_some_and(|state| state.frameset_replaced_body) {
+                ensure_fragment_body(&mut document, &mut structure);
+            }
+        }
+
         // Template contents are stored in their own DocumentFragment.
         let child_container = document
             .get(context_node)
@@ -1594,7 +1736,7 @@ fn parse_tokens_with_fragment_context(
 
         let html = structure
             .expect("Native fragment parsing must have document scaffolding")
-            .0;
+            .html;
 
         document
             .remove_child(root, html)
@@ -4065,14 +4207,70 @@ fn close_current_heading(document: &Document, open_elements: &mut Vec<NodeId>) {
     }
 }
 
+fn ensure_fragment_head(
+    document: &mut Document,
+    structure: &mut Option<ParserStructure>,
+) -> Option<NodeId> {
+    let mut state = (*structure)?;
+
+    if !state.materialize_head_body {
+        return state.head;
+    }
+
+    if let Some(head) = state.head {
+        return Some(head);
+    }
+
+    let head = document.create_element("head", Vec::new());
+    append(document, state.html, head);
+
+    if let Some(body) = state.body {
+        document
+            .move_child_before(state.html, head, Some(body))
+            .expect("Could not place implied head before body");
+    }
+
+    state.head = Some(head);
+    *structure = Some(state);
+    Some(head)
+}
+
+fn ensure_fragment_body(
+    document: &mut Document,
+    structure: &mut Option<ParserStructure>,
+) -> Option<NodeId> {
+    ensure_fragment_head(document, structure)?;
+
+    let mut state = (*structure)?;
+
+    if !state.materialize_head_body || state.frameset_replaced_body {
+        return state.body;
+    }
+
+    if let Some(body) = state.body {
+        return Some(body);
+    }
+
+    let body = document.create_element("body", Vec::new());
+    append(document, state.html, body);
+
+    state.body = Some(body);
+    *structure = Some(state);
+    Some(body)
+}
+
 fn ensure_document_structure(
     document: &mut Document,
     root: NodeId,
-    structure: &mut Option<(NodeId, NodeId, NodeId)>,
+    structure: &mut Option<ParserStructure>,
     open_elements: &mut Vec<NodeId>,
 ) -> (NodeId, NodeId, NodeId) {
     if let Some(existing) = *structure {
-        return existing;
+        return (
+            existing.html,
+            existing.head_or_html(),
+            existing.body_or_html(),
+        );
     }
 
     let html = document.create_element("html", Vec::new());
@@ -4086,7 +4284,13 @@ fn ensure_document_structure(
 
     let result = (html, head, body);
 
-    *structure = Some(result);
+    *structure = Some(ParserStructure {
+        html,
+        head: Some(head),
+        body: Some(body),
+        materialize_head_body: true,
+        frameset_replaced_body: false,
+    });
     *open_elements = vec![root, html, head];
 
     result
@@ -5512,6 +5716,232 @@ mod adjusted_current_node_tests {
     fn nested_head_tags_do_not_redirect_fragment_content() {
         assert_section_contains_two_spans(
             "<section><head><span>one</span></head><span>two</span></section>",
+        );
+    }
+
+    #[test]
+    fn html_fragment_comment_only_creates_head_and_body_at_eof() {
+        let document = parse_fragment_native("<!--before-->", ElementNamespace::Html, "html");
+
+        let children = document
+            .get(document.root())
+            .expect("Fragment root should exist")
+            .children();
+
+        assert_eq!(children.len(), 3);
+
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            katz_dom::NodeKind::Comment(text) if text == "before"
+        ));
+
+        assert_eq!(
+            document
+                .get(children[1])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("head")
+        );
+
+        assert_eq!(
+            document
+                .get(children[2])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("body")
+        );
+    }
+
+    #[test]
+    fn html_fragment_first_body_tag_materializes_head_and_body() {
+        let document = parse_fragment_native("<span>value</span>", ElementNamespace::Html, "html");
+
+        let children = document
+            .get(document.root())
+            .expect("Fragment root should exist")
+            .children();
+
+        assert_eq!(children.len(), 2);
+
+        assert_eq!(
+            document
+                .get(children[0])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("head")
+        );
+
+        let body = document.get(children[1]).expect("Body should exist");
+        assert_eq!(
+            body.element().map(|element| element.tag_name.as_str()),
+            Some("body")
+        );
+
+        assert_eq!(
+            body.children()
+                .iter()
+                .filter_map(|id| document.get(*id))
+                .filter_map(|node| node.element())
+                .map(|element| element.tag_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["span"]
+        );
+    }
+
+    #[test]
+    fn html_fragment_whitespace_only_materializes_head_and_body_at_eof() {
+        let document = parse_fragment_native(" \n\t", ElementNamespace::Html, "html");
+
+        let children = document
+            .get(document.root())
+            .expect("Fragment root should exist")
+            .children();
+
+        assert_eq!(children.len(), 3);
+        assert!(matches!(
+            document.get(children[0]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == " \n\t"
+        ));
+
+        assert_eq!(
+            document
+                .get(children[1])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("head")
+        );
+        assert_eq!(
+            document
+                .get(children[2])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("body")
+        );
+    }
+
+    #[test]
+    fn html_fragment_head_content_stays_in_lazily_created_head() {
+        let document = parse_fragment_native(
+            "<title>heading</title><meta name=\"test\">",
+            ElementNamespace::Html,
+            "html",
+        );
+
+        let children = document
+            .get(document.root())
+            .expect("Fragment root should exist")
+            .children();
+
+        assert_eq!(children.len(), 2);
+
+        let head = document.get(children[0]).expect("Head should exist");
+        let body = document.get(children[1]).expect("Body should exist");
+
+        assert_eq!(
+            head.element().map(|element| element.tag_name.as_str()),
+            Some("head")
+        );
+        assert_eq!(
+            body.element().map(|element| element.tag_name.as_str()),
+            Some("body")
+        );
+
+        let head_children = head.children();
+        assert_eq!(head_children.len(), 2);
+
+        assert_eq!(
+            document
+                .get(head_children[0])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("title")
+        );
+        assert_eq!(
+            document
+                .get(head_children[1])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("meta")
+        );
+
+        let title_children = document
+            .get(head_children[0])
+            .expect("Title should exist")
+            .children();
+
+        assert_eq!(title_children.len(), 1);
+        assert!(matches!(
+            document.get(title_children[0]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == "heading"
+        ));
+
+        assert!(body.children().is_empty());
+    }
+
+    #[test]
+    fn html_fragment_head_tags_after_head_end_stay_in_head() {
+        let document = parse_fragment_native(
+            "<head></head><title>late</title><meta name=\"test\"><span>body</span>",
+            ElementNamespace::Html,
+            "html",
+        );
+
+        let children = document
+            .get(document.root())
+            .expect("Fragment root should exist")
+            .children();
+
+        assert_eq!(children.len(), 2);
+
+        let head = document.get(children[0]).expect("Head should exist");
+        let body = document.get(children[1]).expect("Body should exist");
+
+        assert_eq!(
+            head.element().map(|element| element.tag_name.as_str()),
+            Some("head")
+        );
+        assert_eq!(
+            body.element().map(|element| element.tag_name.as_str()),
+            Some("body")
+        );
+
+        let head_children = head.children();
+        assert_eq!(head_children.len(), 2);
+
+        assert_eq!(
+            document
+                .get(head_children[0])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("title")
+        );
+        assert_eq!(
+            document
+                .get(head_children[1])
+                .and_then(|node| node.element())
+                .map(|element| element.tag_name.as_str()),
+            Some("meta")
+        );
+
+        let title_children = document
+            .get(head_children[0])
+            .expect("Title should exist")
+            .children();
+
+        assert_eq!(title_children.len(), 1);
+        assert!(matches!(
+            document.get(title_children[0]).unwrap().kind(),
+            katz_dom::NodeKind::Text(text) if text == "late"
+        ));
+
+        assert_eq!(
+            body.children()
+                .iter()
+                .filter_map(|id| document.get(*id))
+                .filter_map(|node| node.element())
+                .map(|element| element.tag_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["span"]
         );
     }
 }
