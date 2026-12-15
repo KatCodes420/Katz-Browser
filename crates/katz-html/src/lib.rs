@@ -89,6 +89,301 @@ fn append_fragment_scaffold_element(
     element
 }
 
+fn is_html_element_named(document: &Document, id: NodeId, name: &str) -> bool {
+    document
+        .get(id)
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.namespace == katz_dom::ElementNamespace::Html && element.tag_name == name
+        })
+}
+
+fn has_html_attribute(document: &Document, id: NodeId, name: &str) -> bool {
+    document
+        .get(id)
+        .and_then(|node| node.element())
+        .is_some_and(|element| {
+            element.namespace == katz_dom::ElementNamespace::Html
+                && element
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name == name)
+        })
+}
+
+fn collect_html_descendants_named(
+    document: &Document,
+    parent: NodeId,
+    name: &str,
+    output: &mut Vec<NodeId>,
+) {
+    let children = document
+        .get(parent)
+        .map(|node| node.children().to_vec())
+        .unwrap_or_default();
+
+    for child in children {
+        if is_html_element_named(document, child, name) {
+            output.push(child);
+        }
+
+        collect_html_descendants_named(document, child, name, output);
+    }
+}
+
+fn collect_select_options(document: &Document, select: NodeId) -> Vec<NodeId> {
+    fn walk(document: &Document, parent: NodeId, optgroup_depth: usize, output: &mut Vec<NodeId>) {
+        let children = document
+            .get(parent)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default();
+
+        for child in children {
+            let element = document.get(child).and_then(|node| node.element());
+
+            if let Some(element) = element {
+                if element.namespace == katz_dom::ElementNamespace::Html {
+                    match element.tag_name.as_str() {
+                        "option" => {
+                            output.push(child);
+                            continue;
+                        }
+                        "select" | "hr" | "datalist" | "selectedcontent" => continue,
+                        "optgroup" if optgroup_depth > 0 => continue,
+                        _ => {}
+                    }
+
+                    let next_depth = if element.tag_name == "optgroup" {
+                        optgroup_depth + 1
+                    } else {
+                        optgroup_depth
+                    };
+
+                    walk(document, child, next_depth, output);
+                    continue;
+                }
+            }
+
+            walk(document, child, optgroup_depth, output);
+        }
+    }
+
+    let mut options = Vec::new();
+    walk(document, select, 0, &mut options);
+    options
+}
+
+fn option_is_disabled(document: &Document, option: NodeId, select: NodeId) -> bool {
+    if has_html_attribute(document, option, "disabled") {
+        return true;
+    }
+
+    let mut ancestor = document.get(option).and_then(|node| node.parent());
+
+    while let Some(id) = ancestor {
+        if id == select {
+            break;
+        }
+
+        if is_html_element_named(document, id, "optgroup")
+            && has_html_attribute(document, id, "disabled")
+        {
+            return true;
+        }
+
+        ancestor = document.get(id).and_then(|node| node.parent());
+    }
+
+    false
+}
+
+fn clone_node_for_selectedcontent(document: &mut Document, source: NodeId) -> Option<NodeId> {
+    let source_node = document.get(source)?.clone();
+    let source_kind = source_node.kind().clone();
+    let source_children = source_node.children().to_vec();
+    let source_template_contents = source_node.template_contents();
+
+    let clone = match source_kind {
+        katz_dom::NodeKind::Element(element) => {
+            let excluded = match element.namespace {
+                katz_dom::ElementNamespace::Html => {
+                    matches!(
+                        element.tag_name.as_str(),
+                        "script" | "frame" | "iframe" | "embed" | "object"
+                    )
+                }
+                katz_dom::ElementNamespace::Svg => element.tag_name == "script",
+                katz_dom::ElementNamespace::MathMl => false,
+            };
+
+            if excluded {
+                return None;
+            }
+
+            document.create_element_in_namespace(
+                element.namespace,
+                element.tag_name,
+                element.attributes,
+            )
+        }
+        katz_dom::NodeKind::Text(text) => document.create_text(text),
+        katz_dom::NodeKind::Comment(text) => document.create_comment(text),
+        katz_dom::NodeKind::ProcessingInstruction { target, data } => {
+            document.create_processing_instruction(target, data)
+        }
+        katz_dom::NodeKind::DocumentType {
+            name,
+            public_identifier,
+            system_identifier,
+            force_quirks,
+        } => document.create_document_type_with_identifiers(
+            name,
+            public_identifier,
+            system_identifier,
+            force_quirks,
+        ),
+        katz_dom::NodeKind::Document | katz_dom::NodeKind::DocumentFragment => return None,
+    };
+
+    for child in source_children {
+        if let Some(child_clone) = clone_node_for_selectedcontent(document, child) {
+            document
+                .append_child(clone, child_clone)
+                .expect("Could not append selectedcontent child clone");
+        }
+    }
+
+    if let Some(source_template) = source_template_contents {
+        let target_template = document
+            .get(clone)
+            .and_then(|node| node.template_contents());
+
+        if let Some(target_template) = target_template {
+            let template_children = document
+                .get(source_template)
+                .map(|node| node.children().to_vec())
+                .unwrap_or_default();
+
+            for child in template_children {
+                if let Some(child_clone) = clone_node_for_selectedcontent(document, child) {
+                    document
+                        .append_child(target_template, child_clone)
+                        .expect("Could not append template-content clone");
+                }
+            }
+        }
+    }
+
+    Some(clone)
+}
+
+fn update_selectedcontent_after_parse(document: &mut Document) {
+    let mut selects = Vec::new();
+    collect_html_descendants_named(document, document.root(), "select", &mut selects);
+
+    for select in selects {
+        let first_element_child = document
+            .get(select)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .find(|child| {
+                document
+                    .get(*child)
+                    .and_then(|node| node.element())
+                    .is_some()
+            });
+
+        let Some(button) = first_element_child else {
+            continue;
+        };
+
+        if !is_html_element_named(document, button, "button") {
+            continue;
+        }
+
+        let mut selectedcontents = Vec::new();
+        collect_html_descendants_named(document, button, "selectedcontent", &mut selectedcontents);
+
+        if selectedcontents.is_empty() {
+            continue;
+        }
+
+        let options = collect_select_options(document, select);
+        let multiple = has_html_attribute(document, select, "multiple");
+
+        let selected_option = if multiple {
+            None
+        } else {
+            let explicitly_selected = options
+                .iter()
+                .rev()
+                .copied()
+                .find(|option| has_html_attribute(document, *option, "selected"));
+
+            let display_size_is_one = document
+                .get(select)
+                .and_then(|node| node.element())
+                .and_then(|element| {
+                    element
+                        .attributes
+                        .iter()
+                        .find(|attribute| attribute.name == "size")
+                })
+                .and_then(|attribute| attribute.value.parse::<usize>().ok())
+                .map(|size| size == 1)
+                .unwrap_or(!multiple);
+
+            explicitly_selected.or_else(|| {
+                if !display_size_is_one {
+                    return None;
+                }
+
+                options
+                    .iter()
+                    .copied()
+                    .find(|option| !option_is_disabled(document, *option, select))
+            })
+        };
+
+        for selectedcontent in selectedcontents {
+            let old_children = document
+                .get(selectedcontent)
+                .map(|node| node.children().to_vec())
+                .unwrap_or_default();
+
+            for child in old_children {
+                document
+                    .remove_child(selectedcontent, child)
+                    .expect("Could not clear selectedcontent");
+            }
+
+            if multiple {
+                for option in &options {
+                    if let Some(option_clone) = clone_node_for_selectedcontent(document, *option) {
+                        document
+                            .append_child(selectedcontent, option_clone)
+                            .expect("Could not append cloned option");
+                    }
+                }
+            } else if let Some(option) = selected_option {
+                let option_children = document
+                    .get(option)
+                    .map(|node| node.children().to_vec())
+                    .unwrap_or_default();
+
+                for child in option_children {
+                    if let Some(child_clone) = clone_node_for_selectedcontent(document, child) {
+                        document
+                            .append_child(selectedcontent, child_clone)
+                            .expect("Could not append selected option content");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn parse_tokens(tokens: Vec<Token>) -> Document {
     parse_tokens_with_fragment_context(tokens, None)
 }
@@ -2105,6 +2400,7 @@ fn parse_tokens_with_fragment_context(
         ensure_document_structure(&mut document, root, &mut structure, &mut open_elements);
     }
 
+    update_selectedcontent_after_parse(&mut document);
     document
 }
 
@@ -5695,8 +5991,9 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 cursor += 1;
             }
         } else {
-            tokens.push(Token::Text("<".into()));
-            cursor += 1;
+            // The input began a start tag but reached EOF before its
+            // closing delimiter. Discard the incomplete tag.
+            cursor = chars.len();
         }
     }
 
@@ -5978,6 +6275,7 @@ fn parse_start_tag(chars: &[char], start: usize) -> Option<(Token, usize)> {
 
     let mut attributes = Vec::new();
     let mut self_closing = false;
+    let mut terminated = false;
 
     while cursor < chars.len() {
         while cursor < chars.len() && chars[cursor].is_ascii_whitespace() {
@@ -5990,12 +6288,14 @@ fn parse_start_tag(chars: &[char], start: usize) -> Option<(Token, usize)> {
 
         if chars[cursor] == '>' {
             cursor += 1;
+            terminated = true;
             break;
         }
 
         if chars[cursor] == '/' && cursor + 1 < chars.len() && chars[cursor + 1] == '>' {
             self_closing = true;
             cursor += 2;
+            terminated = true;
             break;
         }
 
@@ -6062,6 +6362,11 @@ fn parse_start_tag(chars: &[char], start: usize) -> Option<(Token, usize)> {
         if !attributes.iter().any(|a: &Attribute| a.name == attr_name) {
             attributes.push(Attribute::new(attr_name, decode_entities(&value, true)));
         }
+    }
+
+    // EOF before the closing delimiter aborts the entire start tag.
+    if !terminated {
+        return None;
     }
 
     Some((
@@ -6289,6 +6594,29 @@ mod tests {
         assert_eq!(
             document.get(text_id).unwrap().kind(),
             &NodeKind::Text("Hello Katz".into())
+        );
+    }
+
+    #[test]
+    fn ignores_incomplete_start_tag_at_eof() {
+        let document =
+            parse(r#"<html><body><img src="" border="0" alt="><div>A</div></body></html>"#);
+
+        let html = first_element(&document, document.root(), "html");
+        let body = first_element(&document, html, "body");
+
+        assert!(document.get(body).unwrap().children().is_empty());
+    }
+
+    #[test]
+    fn less_than_not_followed_by_a_letter_remains_text() {
+        let document = parse("<p>2 < 3</p>");
+        let paragraph = first_element(&document, document.root(), "p");
+        let text = document.get(paragraph).unwrap().children()[0];
+
+        assert_eq!(
+            document.get(text).unwrap().kind(),
+            &NodeKind::Text("2 < 3".into())
         );
     }
 
