@@ -5634,6 +5634,127 @@ fn parse_doctype(chars: &[char], keyword_start: usize) -> (Token, usize) {
     )
 }
 
+// Find the closing delimiter of an end tag while respecting quoted
+// attribute values. State values follow the end-tag attribute states.
+fn find_end_tag_end(chars: &[char], mut cursor: usize) -> Option<usize> {
+    // 0 before attribute name
+    // 1 attribute name
+    // 2 after attribute name
+    // 3 before attribute value
+    // 4 double-quoted attribute value
+    // 5 single-quoted attribute value
+    // 6 unquoted attribute value
+    // 7 after quoted attribute value
+    // 8 self-closing start tag
+    let mut state = 0u8;
+
+    while cursor < chars.len() {
+        let character = chars[cursor];
+
+        match state {
+            0 => match character {
+                '\t' | '\n' | '\u{000C}' | '\r' | ' ' => cursor += 1,
+                '/' => {
+                    state = 8;
+                    cursor += 1;
+                }
+                '>' => return Some(cursor + 1),
+                _ => state = 1,
+            },
+
+            1 => match character {
+                '\t' | '\n' | '\u{000C}' | '\r' | ' ' => {
+                    state = 2;
+                    cursor += 1;
+                }
+                '/' => state = 2,
+                '=' => {
+                    state = 3;
+                    cursor += 1;
+                }
+                '>' => return Some(cursor + 1),
+                _ => cursor += 1,
+            },
+
+            2 => match character {
+                '\t' | '\n' | '\u{000C}' | '\r' | ' ' => cursor += 1,
+                '/' => {
+                    state = 8;
+                    cursor += 1;
+                }
+                '=' => {
+                    state = 3;
+                    cursor += 1;
+                }
+                '>' => return Some(cursor + 1),
+                _ => state = 1,
+            },
+
+            3 => match character {
+                '\t' | '\n' | '\u{000C}' | '\r' | ' ' => cursor += 1,
+                '"' => {
+                    state = 4;
+                    cursor += 1;
+                }
+                '\'' => {
+                    state = 5;
+                    cursor += 1;
+                }
+                '>' => return Some(cursor + 1),
+                _ => state = 6,
+            },
+
+            4 => {
+                if character == '"' {
+                    state = 7;
+                }
+                cursor += 1;
+            }
+
+            5 => {
+                if character == '\'' {
+                    state = 7;
+                }
+                cursor += 1;
+            }
+
+            6 => match character {
+                '\t' | '\n' | '\u{000C}' | '\r' | ' ' => {
+                    state = 0;
+                    cursor += 1;
+                }
+                '>' => return Some(cursor + 1),
+                _ => cursor += 1,
+            },
+
+            7 => match character {
+                '\t' | '\n' | '\u{000C}' | '\r' | ' ' => {
+                    state = 0;
+                    cursor += 1;
+                }
+                '/' => {
+                    state = 8;
+                    cursor += 1;
+                }
+                '>' => return Some(cursor + 1),
+                _ => state = 1,
+            },
+
+            8 => {
+                if character == '>' {
+                    return Some(cursor + 1);
+                }
+                state = 0;
+            }
+
+            _ => unreachable!("Invalid end-tag scanner state"),
+        }
+    }
+
+    // EOF inside an end tag: do not emit an incomplete token.
+    None
+}
+
 fn tokenize(input: &str) -> Vec<Token> {
     tokenize_with_context(input, None)
 }
@@ -5854,13 +5975,10 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 .collect::<String>()
                 .to_ascii_lowercase();
 
-            while end < chars.len() && chars[end] != '>' {
-                end += 1;
-            }
-
-            if end < chars.len() {
-                end += 1;
-            }
+            let Some(next_cursor) = find_end_tag_end(&chars, end) else {
+                cursor = chars.len();
+                continue;
+            };
 
             if let Some(position) = foreign_stack
                 .iter()
@@ -5870,7 +5988,7 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
             }
 
             tokens.push(Token::EndTag(name));
-            cursor = end;
+            cursor = next_cursor;
             continue;
         }
 
@@ -8669,5 +8787,41 @@ mod svg_cdata_eof_tests {
                 "Incorrect CDATA output for {input:?}; expected {expected:?}, got {tokens:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod quoted_end_tag_tests {
+    use super::{Token, tokenize};
+
+    #[test]
+    fn quoted_greater_than_does_not_terminate_script_end_tag() {
+        let tokens = tokenize(r#"FOO<script></script foo=">" dd>BAR"#);
+
+        assert_eq!(tokens.len(), 4);
+        assert!(matches!(&tokens[0], Token::Text(text) if text == "FOO"));
+        assert!(matches!(&tokens[1], Token::StartTag { name, .. } if name == "script"));
+        assert!(matches!(&tokens[2], Token::EndTag(name) if name == "script"));
+        assert!(matches!(&tokens[3], Token::Text(text) if text == "BAR"));
+    }
+
+    #[test]
+    fn unterminated_quoted_end_tag_is_ignored_at_eof() {
+        let tokens = tokenize("<script>content</script foo=\"");
+
+        assert!(matches!(
+            tokens.first(),
+            Some(Token::StartTag { name, .. }) if name == "script"
+        ));
+
+        assert!(matches!(
+            tokens.get(1),
+            Some(Token::Text(text)) if text == "content"
+        ));
+
+        assert!(
+            !tokens.iter().any(|token| matches!(token, Token::EndTag(_))),
+            "Incomplete end tag should not be emitted: {tokens:?}"
+        );
     }
 }
