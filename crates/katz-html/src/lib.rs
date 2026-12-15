@@ -534,6 +534,7 @@ fn parse_tokens_with_fragment_context(
     let mut after_after_frameset = false;
     let mut after_head = false;
     let mut quirks_mode = true;
+    let mut ignore_initial_line_feed = false;
     let mut temporary_head_element: Option<String> = None;
     let mut template_stack: Vec<TemplateFrame> = Vec::new();
 
@@ -563,6 +564,9 @@ fn parse_tokens_with_fragment_context(
     }
 
     for token in tokens {
+        let ignore_initial_line_feed_for_token =
+            std::mem::replace(&mut ignore_initial_line_feed, false);
+
         match token {
             Token::Doctype {
                 name,
@@ -709,6 +713,11 @@ fn parse_tokens_with_fragment_context(
             }
 
             Token::Text(text) => {
+                let text = if ignore_initial_line_feed_for_token {
+                    text.strip_prefix('\n').unwrap_or(&text).to_owned()
+                } else {
+                    text
+                };
                 let frameset_text = text.replace('\0', "");
                 let mut text = if structure.is_none() {
                     let remaining = text.trim_start_matches(|character| {
@@ -1793,6 +1802,17 @@ fn parse_tokens_with_fragment_context(
                         .and_then(|node| node.element())
                         .is_some_and(|element| {
                             element.namespace != katz_dom::ElementNamespace::Html
+                        });
+
+                    ignore_initial_line_feed = document
+                        .get(id)
+                        .and_then(|node| node.element())
+                        .is_some_and(|element| {
+                            element.namespace == katz_dom::ElementNamespace::Html
+                                && matches!(
+                                    element.tag_name.as_str(),
+                                    "pre" | "listing" | "textarea"
+                                )
                         });
 
                     if !is_void_element(&name) && !(self_closing && is_foreign_element) {
@@ -6104,8 +6124,6 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
         }
 
         if let Some((token, next)) = parse_start_tag(&chars, cursor) {
-            let mut ignore_initial_line_feed = false;
-
             if let Token::StartTag {
                 name,
                 attributes,
@@ -6149,9 +6167,6 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                 } else {
                     parent_namespace
                 };
-
-                ignore_initial_line_feed = namespace == ElementNamespace::Html
-                    && matches!(name.as_str(), "pre" | "listing" | "textarea");
 
                 let adjusted_name = if namespace == ElementNamespace::Svg {
                     adjust_svg_tag_name(name).to_ascii_lowercase()
@@ -6210,10 +6225,6 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
 
             tokens.push(token);
             cursor = next;
-
-            if ignore_initial_line_feed && chars.get(cursor) == Some(&'\n') {
-                cursor += 1;
-            }
         } else {
             // The input began a start tag but reached EOF before its
             // closing delimiter. Discard the incomplete tag.
@@ -8150,7 +8161,7 @@ mod html_recovery_edge_tests {
     }
 
     #[test]
-    fn pre_listing_and_textarea_skip_their_initial_line_feed() {
+    fn pre_listing_and_textarea_preserve_initial_line_feed_for_tree_builder() {
         for input in [
             "<pre>\r\nA</pre>",
             "<listing>\rA</listing>",
@@ -8160,9 +8171,9 @@ mod html_recovery_edge_tests {
             assert!(
                 matches!(
                     tokens.iter().find(|token| matches!(token, Token::Text(_))),
-                    Some(Token::Text(text)) if text == "A"
+                    Some(Token::Text(text)) if text == "\nA"
                 ),
-                "initial LF was not skipped for {input:?}: {tokens:?}"
+                "tokenizer should preserve initial LF for {input:?}: {tokens:?}"
             );
         }
     }

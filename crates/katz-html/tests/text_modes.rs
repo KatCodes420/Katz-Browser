@@ -87,3 +87,30 @@ fn closing_tag_prefixes_do_not_close_script() {
 
     assert_eq!(text_content(&document, script), "alpha</scripture>omega");
 }
+
+#[test]
+fn pre_listing_and_textarea_ignore_only_one_initial_decoded_line_feed() {
+    let cases = [
+        ("pre", "\r\nA", "A"),
+        ("pre", "&#10;&#10;A", "\nA"),
+        ("listing", "\rA", "A"),
+        ("listing", "&#x0a;&#x0a;A", "\nA"),
+        ("textarea", "\nA", "A"),
+        ("textarea", "&#10;&#10;A", "\nA"),
+        // A comment is a separate token, so the subsequent LF is preserved.
+        ("pre", "<!-- comment -->\nA", "\nA"),
+    ];
+
+    for (tag, content, expected) in cases {
+        let markup = format!("<!doctype html><{tag}>{content}</{tag}>");
+        let document = parse(&markup);
+        let element = find_element(&document, document.root(), tag)
+            .unwrap_or_else(|| panic!("Missing {tag} in {markup:?}"));
+
+        assert_eq!(
+            text_content(&document, element),
+            expected,
+            "Incorrect initial-newline handling for {markup:?}"
+        );
+    }
+}
