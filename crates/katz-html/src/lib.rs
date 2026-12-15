@@ -106,8 +106,8 @@ fn parse_tokens_with_fragment_context(
         let mut fragment_ancestors = Vec::new();
         let mut fragment_table_node = None;
 
-        match context.namespace {
-            katz_dom::ElementNamespace::Html => match context.tag_name {
+        if context.namespace == html_namespace {
+            match context.tag_name {
                 "table" => {}
 
                 "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup" => {
@@ -160,33 +160,7 @@ fn parse_tokens_with_fragment_context(
                 }
 
                 _ => {}
-            },
-
-            katz_dom::ElementNamespace::Svg if context.tag_name != "svg" => {
-                let svg = append_fragment_scaffold_element(
-                    &mut document,
-                    context_parent,
-                    katz_dom::ElementNamespace::Svg,
-                    "svg",
-                    Vec::new(),
-                );
-                context_parent = svg;
-                fragment_ancestors.push(svg);
             }
-
-            katz_dom::ElementNamespace::MathMl if context.tag_name != "math" => {
-                let math = append_fragment_scaffold_element(
-                    &mut document,
-                    context_parent,
-                    katz_dom::ElementNamespace::MathMl,
-                    "math",
-                    Vec::new(),
-                );
-                context_parent = math;
-                fragment_ancestors.push(math);
-            }
-
-            _ => {}
         }
 
         // The context and table scaffold are tracked privately by NodeId.
