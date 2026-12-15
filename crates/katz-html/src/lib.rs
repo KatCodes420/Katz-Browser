@@ -93,16 +93,23 @@ fn parse_tokens_with_fragment_context(
         let html = document.create_element("html", Vec::new());
         append(&mut document, root, html);
 
-        let head = document.create_element("head", Vec::new());
-        let body = document.create_element("body", Vec::new());
-        append(&mut document, html, head);
-        append(&mut document, html, body);
-
         let html_namespace = katz_dom::ElementNamespace::Html;
         let context_is_html_root =
             context.namespace == html_namespace && context.tag_name == "html";
 
-        let mut context_parent = body;
+        let (head, body) = if context_is_html_root {
+            let head = document.create_element("head", Vec::new());
+            let body = document.create_element("body", Vec::new());
+            append(&mut document, html, head);
+            append(&mut document, html, body);
+            (head, body)
+        } else {
+            // Ordinary fragment contexts do not need synthetic head/body
+            // elements. The HTML root acts as an inert compatibility sentinel.
+            (html, html)
+        };
+
+        let mut context_parent = html;
         let mut fragment_ancestors = Vec::new();
         let mut fragment_table_node = None;
 
@@ -184,11 +191,7 @@ fn parse_tokens_with_fragment_context(
             fragment_table_node = Some(context_node);
         }
 
-        let mut fragment_open_elements = if context_is_html_root {
-            vec![root, html]
-        } else {
-            vec![root, html, body]
-        };
+        let mut fragment_open_elements = vec![root, html];
 
         if !context_is_html_root {
             fragment_open_elements.extend(fragment_ancestors);
@@ -762,11 +765,13 @@ fn parse_tokens_with_fragment_context(
                     "head" => continue,
 
                     "body"
-                        if current_node_is_synthetic_fragment_context(
-                            &document,
-                            &open_elements,
-                            fragment_context_node,
-                        ) =>
+                        if fragment_context_node
+                            .is_some_and(|context_node| context_node != html)
+                            || current_node_is_synthetic_fragment_context(
+                                &document,
+                                &open_elements,
+                                fragment_context_node,
+                            ) =>
                     {
                         continue;
                     }
@@ -1226,6 +1231,12 @@ fn parse_tokens_with_fragment_context(
                         }
                     }
 
+                    continue;
+                }
+
+                if fragment_context_node.is_some_and(|context_node| context_node != html)
+                    && matches!(name.as_str(), "html" | "head" | "body")
+                {
                     continue;
                 }
 
@@ -5411,7 +5422,7 @@ mod comment_tokenizer_tests {
 
 #[cfg(test)]
 mod adjusted_current_node_tests {
-    use super::adjusted_current_node_id;
+    use super::{adjusted_current_node_id, parse_fragment_native};
     use katz_dom::{Document, ElementNamespace};
 
     #[test]
@@ -5454,6 +5465,53 @@ mod adjusted_current_node_tests {
         assert_eq!(
             adjusted_current_node_id(&document, &[root, html], None),
             Some(html)
+        );
+    }
+
+    fn assert_section_contains_two_spans(input: &str) {
+        let document = parse_fragment_native(input, ElementNamespace::Html, "div");
+
+        let root_children = document
+            .get(document.root())
+            .expect("Fragment document root should exist")
+            .children();
+
+        assert_eq!(root_children.len(), 1);
+
+        let section = document
+            .get(root_children[0])
+            .expect("Section should exist");
+
+        assert_eq!(
+            section.element().map(|element| element.tag_name.as_str()),
+            Some("section")
+        );
+
+        let children = section.children();
+        assert_eq!(children.len(), 2);
+
+        for child in children {
+            assert_eq!(
+                document
+                    .get(*child)
+                    .and_then(|node| node.element())
+                    .map(|element| element.tag_name.as_str()),
+                Some("span")
+            );
+        }
+    }
+
+    #[test]
+    fn nested_body_tags_do_not_redirect_fragment_content() {
+        assert_section_contains_two_spans(
+            "<section><body><span>one</span></body><span>two</span></section>",
+        );
+    }
+
+    #[test]
+    fn nested_head_tags_do_not_redirect_fragment_content() {
+        assert_section_contains_two_spans(
+            "<section><head><span>one</span></head><span>two</span></section>",
         );
     }
 }
