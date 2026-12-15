@@ -87,6 +87,7 @@ pub struct KatzDomRuntime {
     _events: Rc<EventRegistry>,
     scripting_enabled: bool,
     attempted_scripts: HashSet<NodeId>,
+    parser_script_report: Option<ScriptExecutionReport>,
 }
 
 impl KatzDomRuntime {
@@ -100,6 +101,12 @@ impl KatzDomRuntime {
     /// Script errors are recorded in the report and do not prevent later
     /// scripts from running. External scripts and modules are not implemented.
     pub fn execute_inline_scripts(&mut self) -> Result<ScriptExecutionReport, JsError> {
+        // Preserve the report generated during parsing. Subsequent calls can
+        // process additional inline scripts added to the document afterwards.
+        if let Some(report) = self.parser_script_report.take() {
+            return Ok(report);
+        }
+
         let script_ids = {
             let document = borrow_document(&self.environment)?;
             collect_html_script_nodes(&document)
@@ -138,6 +145,70 @@ impl KatzDomRuntime {
         }
 
         Ok(report)
+    }
+
+    fn execute_parser_inline_script(
+        &mut self,
+        parser_document: &mut Document,
+        id: NodeId,
+        report: &mut ScriptExecutionReport,
+    ) {
+        let script_index = report.discovered + 1;
+        report.discovered += 1;
+
+        if self.attempted_scripts.contains(&id) {
+            report.skipped += 1;
+            return;
+        }
+
+        let (connected, has_src, classic_type, script_source) =
+            match inline_script_data(parser_document, id) {
+                Ok(data) => data,
+                Err(error) => {
+                    report.errors.push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+                    return;
+                }
+            };
+
+        if !self.scripting_enabled || !connected || has_src || !classic_type {
+            report.skipped += 1;
+            return;
+        }
+
+        // Mark before evaluation so an exception cannot cause a retry.
+        self.attempted_scripts.insert(id);
+
+        // Temporarily expose the parser's in-progress document through the
+        // existing DOM host objects. Release the RefCell borrow before JS runs.
+        {
+            let mut shared_document = self.environment.document.borrow_mut();
+            std::mem::swap(&mut *shared_document, parser_document);
+        }
+
+        let evaluation = self.runtime.evaluate(&script_source);
+
+        // Restore the parser's document, including all mutations made by JS.
+        {
+            let mut shared_document = self.environment.document.borrow_mut();
+            std::mem::swap(&mut *shared_document, parser_document);
+        }
+
+        match evaluation {
+            Ok(_) => report.executed += 1,
+            Err(error) => report.errors.push(ScriptExecutionError {
+                script_index,
+                error,
+            }),
+        }
+    }
+
+    /// Access the report produced while parsing, until it is consumed by
+    /// `execute_inline_scripts`.
+    pub fn parser_script_report(&self) -> Option<&ScriptExecutionReport> {
+        self.parser_script_report.as_ref()
     }
 
     pub fn js_runtime(&self) -> &JsRuntime {
@@ -179,10 +250,10 @@ impl KatzEngine {
         self.dom_runtime(Document::new(), true)
     }
 
-    /// Parse HTML and expose the resulting document to a JavaScript runtime.
+    /// Parse HTML and expose the document to a JavaScript runtime.
     ///
-    /// Scripting is enabled by default. Call `execute_inline_scripts` on the
-    /// returned runtime to evaluate supported inline classic scripts.
+    /// Supported inline classic scripts execute when the parser reaches their
+    /// closing tags. Their DOM mutations affect subsequent tree construction.
     pub fn parse_html_runtime(&self, source: &str) -> Result<KatzDomRuntime, JsError> {
         self.parse_html_runtime_with_scripting(source, true)
     }
@@ -193,8 +264,25 @@ impl KatzEngine {
         source: &str,
         scripting_enabled: bool,
     ) -> Result<KatzDomRuntime, JsError> {
-        let document = katz_html::parse_with_scripting(source, scripting_enabled);
-        self.dom_runtime(document, scripting_enabled)
+        let mut browser = self.dom_runtime(Document::new(), scripting_enabled)?;
+        let mut script_report = ScriptExecutionReport::default();
+
+        let parsed_document = katz_html::parse_with_scripting_and_script_handler(
+            source,
+            scripting_enabled,
+            |parser_document, script_id| {
+                browser.execute_parser_inline_script(
+                    parser_document,
+                    script_id,
+                    &mut script_report,
+                );
+            },
+        );
+
+        *browser.environment.document.borrow_mut() = parsed_document;
+        browser.parser_script_report = Some(script_report);
+
+        Ok(browser)
     }
 
     fn dom_runtime(
@@ -230,6 +318,7 @@ impl KatzEngine {
             _events: events,
             scripting_enabled,
             attempted_scripts: HashSet::new(),
+            parser_script_report: None,
         })
     }
 }
@@ -2240,12 +2329,12 @@ mod tests {
             .parse_html_runtime(
                 r#"
                 <html><body>
+                    <p id="output"></p>
                     <script>let sequence = "first";</script>
                     <script>
                         sequence = sequence + "-second";
                         document.getElementById("output").textContent = sequence;
                     </script>
-                    <p id="output"></p>
                 </body></html>
                 "#,
             )
@@ -2275,11 +2364,11 @@ mod tests {
             .parse_html_runtime(
                 r#"
                 <html><body>
+                    <p id="output"></p>
                     <script src="/external.js">externalRan = true;</script>
                     <script type="module">moduleRan = true;</script>
                     <script type="application/json">{"key":"value"}</script>
                     <script>document.getElementById("output").textContent = "classic";</script>
-                    <p id="output"></p>
                 </body></html>
                 "#,
             )
@@ -2306,9 +2395,9 @@ mod tests {
             .parse_html_runtime(
                 r#"
                 <html><body>
+                    <p id="output"></p>
                     <script>missingKatzFunction();</script>
                     <script>document.getElementById("output").textContent = "continued";</script>
-                    <p id="output"></p>
                 </body></html>
                 "#,
             )
@@ -2418,6 +2507,36 @@ mod tests {
         assert_eq!(second.errors.len(), 0);
         assert_eq!(second.skipped, 1);
         assert_eq!(second.executed, 0);
+    }
+
+    #[test]
+    fn inline_scripts_execute_at_their_parser_positions() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>document.body.setAttribute("div-count-before", document.getElementsByTagName("div").length);</script><div id="later"></div><script>document.body.setAttribute("div-count-after", document.getElementsByTagName("div").length);</script></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.body.getAttribute("div-count-before")"#)
+                .unwrap(),
+            JsValue::String("0".to_owned())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.body.getAttribute("div-count-after")"#)
+                .unwrap(),
+            JsValue::String("1".to_owned())
+        );
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
     }
 
     #[test]

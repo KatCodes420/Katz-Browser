@@ -79,8 +79,27 @@ pub fn parse(input: &str) -> Document {
 
 /// Parse a complete HTML document with an explicit scripting setting.
 pub fn parse_with_scripting(input: &str, scripting_enabled: bool) -> Document {
+    parse_with_scripting_and_script_handler(input, scripting_enabled, |_, _| {})
+}
+
+/// Parse a document and invoke a callback when the parser closes an HTML script
+/// element outside template contents. The callback receives the live,
+/// partially constructed document and the completed script element.
+pub fn parse_with_scripting_and_script_handler<F>(
+    input: &str,
+    scripting_enabled: bool,
+    mut script_handler: F,
+) -> Document
+where
+    F: FnMut(&mut Document, katz_dom::NodeId),
+{
     let tokens = tokenize_with_context_and_scripting(input, None, scripting_enabled);
-    parse_tokens_with_fragment_context_and_scripting(tokens, None, scripting_enabled)
+    parse_tokens_with_fragment_context_and_scripting(
+        tokens,
+        None,
+        scripting_enabled,
+        &mut script_handler,
+    )
 }
 
 fn append_fragment_scaffold_element(
@@ -394,6 +413,7 @@ fn parse_tokens_with_fragment_context_and_scripting(
     tokens: Vec<Token>,
     fragment_context: Option<TokenizerContext<'_>>,
     scripting_enabled: bool,
+    script_handler: &mut dyn FnMut(&mut Document, katz_dom::NodeId),
 ) -> Document {
     let mut document = Document::new();
     let root = document.root();
@@ -2087,7 +2107,21 @@ fn parse_tokens_with_fragment_context_and_scripting(
                 }
 
                 if temporary_head_element.as_deref() == Some(name.as_str()) {
+                    let parser_script = if name == "script" && template_stack.is_empty() {
+                        open_elements
+                            .last()
+                            .copied()
+                            .filter(|id| is_html_element_named(&document, *id, "script"))
+                    } else {
+                        None
+                    };
+
                     handle_generic_end_tag(&document, &mut open_elements, &name);
+
+                    if let Some(script_id) = parser_script {
+                        script_handler(&mut document, script_id);
+                    }
+
                     temporary_head_element = None;
                     after_head = true;
                     in_body = false;
@@ -2413,7 +2447,20 @@ fn parse_tokens_with_fragment_context_and_scripting(
                     continue;
                 }
 
+                let parser_script = if name == "script" && template_stack.is_empty() {
+                    open_elements
+                        .last()
+                        .copied()
+                        .filter(|id| is_html_element_named(&document, *id, "script"))
+                } else {
+                    None
+                };
+
                 handle_generic_end_tag(&document, &mut open_elements, &name);
+
+                if let Some(script_id) = parser_script {
+                    script_handler(&mut document, script_id);
+                }
             }
         }
     }
@@ -2559,7 +2606,13 @@ pub fn parse_fragment_native_with_scripting(
     };
 
     let tokens = tokenize_with_context_and_scripting(input, Some(context), scripting_enabled);
-    parse_tokens_with_fragment_context_and_scripting(tokens, Some(context), scripting_enabled)
+    let mut ignore_script = |_: &mut Document, _: katz_dom::NodeId| {};
+    parse_tokens_with_fragment_context_and_scripting(
+        tokens,
+        Some(context),
+        scripting_enabled,
+        &mut ignore_script,
+    )
 }
 
 pub fn parse_fragment(input: &str, context_tag: &str) -> Document {
