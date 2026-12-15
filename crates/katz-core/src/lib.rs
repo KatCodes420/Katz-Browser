@@ -16,6 +16,7 @@ pub struct KatzEngine;
 struct DomEnvironment {
     document: RefCell<Document>,
     nodes: RefCell<HashMap<NodeId, Weak<DomNode>>>,
+    node_lists: RefCell<HashMap<NodeId, Weak<DomNodeList>>>,
 }
 
 /// A JavaScript runtime connected to one shared Katz DOM document.
@@ -82,6 +83,7 @@ impl KatzEngine {
         let environment = Rc::new(DomEnvironment {
             document: RefCell::new(document),
             nodes: RefCell::new(HashMap::new()),
+            node_lists: RefCell::new(HashMap::new()),
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -141,11 +143,24 @@ impl HostObject for DomNode {
                 Some(id) => wrap_node(&self.environment, id),
                 None => Ok(JsValue::Null),
             },
+            "parentElement" => match parent_element_id(&self.environment, self.id)? {
+                Some(id) => wrap_node(&self.environment, id),
+                None => Ok(JsValue::Null),
+            },
             "firstChild" => match first_child {
                 Some(id) => wrap_node(&self.environment, id),
                 None => Ok(JsValue::Null),
             },
             "lastChild" => match last_child {
+                Some(id) => wrap_node(&self.environment, id),
+                None => Ok(JsValue::Null),
+            },
+            "childNodes" => wrap_node_list(&self.environment, self.id),
+            "nextSibling" => match sibling_id(&self.environment, self.id, true)? {
+                Some(id) => wrap_node(&self.environment, id),
+                None => Ok(JsValue::Null),
+            },
+            "previousSibling" => match sibling_id(&self.environment, self.id, false)? {
                 Some(id) => wrap_node(&self.environment, id),
                 None => Ok(JsValue::Null),
             },
@@ -234,6 +249,34 @@ impl HostObject for DomNode {
                 ))
             }
 
+            "contains" => {
+                let node = (*self).clone();
+                Ok(JsValue::native_function("contains", move |arguments| {
+                    let Some(candidate) = arguments.first() else {
+                        return Ok(JsValue::Boolean(false));
+                    };
+
+                    if matches!(candidate, JsValue::Null | JsValue::Undefined) {
+                        return Ok(JsValue::Boolean(false));
+                    }
+
+                    let candidate_id = node_id_from_value(candidate, &node.environment)?;
+                    let document = borrow_document(&node.environment)?;
+                    let mut current = Some(candidate_id);
+
+                    while let Some(current_id) = current {
+                        if current_id == node.id {
+                            return Ok(JsValue::Boolean(true));
+                        }
+
+                        current = document
+                            .get(current_id)
+                            .and_then(|current_node| current_node.parent());
+                    }
+
+                    Ok(JsValue::Boolean(false))
+                }))
+            }
             "appendChild" => {
                 let parent = (*self).clone();
                 Ok(JsValue::native_function("appendChild", move |arguments| {
@@ -270,6 +313,33 @@ impl HostObject for DomNode {
                         .move_child_before(parent.id, child_id, before_id)
                         .map_err(dom_error)?;
                     Ok(child_value)
+                }))
+            }
+
+            "replaceChild" => {
+                let parent = (*self).clone();
+                Ok(JsValue::native_function("replaceChild", move |arguments| {
+                    let new_value = required_argument(arguments, 0, "replaceChild")?.clone();
+                    let old_value = required_argument(arguments, 1, "replaceChild")?.clone();
+
+                    let new_id = node_id_from_value(&new_value, &parent.environment)?;
+                    let old_id = node_id_from_value(&old_value, &parent.environment)?;
+
+                    let mut document = borrow_document_mut(&parent.environment)?;
+
+                    // This validates that oldChild belongs to this parent.
+                    // It is also a no-op when newChild and oldChild are identical.
+                    document
+                        .move_child_before(parent.id, new_id, Some(old_id))
+                        .map_err(dom_error)?;
+
+                    if new_id != old_id {
+                        document
+                            .remove_child(parent.id, old_id)
+                            .map_err(dom_error)?;
+                    }
+
+                    Ok(old_value)
                 }))
             }
 
@@ -376,6 +446,167 @@ impl HostObject for DomNode {
             ))),
         }
     }
+}
+
+/// A live, cached NodeList view over one node's current children.
+#[derive(Clone, Debug)]
+struct DomNodeList {
+    environment: Rc<DomEnvironment>,
+    parent: NodeId,
+}
+
+impl HostObject for DomNodeList {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn get(&self, property: &str) -> Result<JsValue, JsError> {
+        match property {
+            "length" => {
+                let document = borrow_document(&self.environment)?;
+                let length = document
+                    .get(self.parent)
+                    .ok_or_else(|| JsError::Type("Invalid NodeList parent".into()))?
+                    .children()
+                    .len();
+
+                Ok(JsValue::Number(length as f64))
+            }
+            "item" => {
+                let list = self.clone();
+                Ok(JsValue::native_function("item", move |arguments| {
+                    let Some(index) = optional_index_argument(arguments)? else {
+                        return Ok(JsValue::Null);
+                    };
+
+                    let document = borrow_document(&list.environment)?;
+                    let child = document
+                        .get(list.parent)
+                        .and_then(|parent| parent.children().get(index))
+                        .copied();
+
+                    drop(document);
+
+                    match child {
+                        Some(id) => wrap_node(&list.environment, id),
+                        None => Ok(JsValue::Null),
+                    }
+                }))
+            }
+            _ => {
+                let Ok(index) = property.parse::<usize>() else {
+                    return Ok(JsValue::Undefined);
+                };
+
+                // Only canonical decimal index properties are indexed entries.
+                if index.to_string() != property {
+                    return Ok(JsValue::Undefined);
+                }
+
+                let document = borrow_document(&self.environment)?;
+                let child = document
+                    .get(self.parent)
+                    .and_then(|parent| parent.children().get(index))
+                    .copied();
+
+                drop(document);
+
+                match child {
+                    Some(id) => wrap_node(&self.environment, id),
+                    None => Ok(JsValue::Undefined),
+                }
+            }
+        }
+    }
+
+    fn set(&self, property: &str, _value: JsValue) -> Result<(), JsError> {
+        Err(JsError::Type(format!(
+            "NodeList property '{property}' is read-only"
+        )))
+    }
+}
+
+fn wrap_node_list(environment: &Rc<DomEnvironment>, parent: NodeId) -> Result<JsValue, JsError> {
+    let mut lists = environment
+        .node_lists
+        .try_borrow_mut()
+        .map_err(|_| JsError::Type("NodeList registry is already borrowed".into()))?;
+
+    if let Some(existing) = lists.get(&parent).and_then(Weak::upgrade) {
+        return Ok(JsValue::HostObject(existing));
+    }
+
+    let list = Rc::new(DomNodeList {
+        environment: environment.clone(),
+        parent,
+    });
+
+    lists.insert(parent, Rc::downgrade(&list));
+    Ok(JsValue::HostObject(list))
+}
+
+fn optional_index_argument(arguments: &[JsValue]) -> Result<Option<usize>, JsError> {
+    let value = required_argument(arguments, 0, "item")?;
+    let number = value.to_number();
+
+    if !number.is_finite() || number < 0.0 {
+        return Ok(None);
+    }
+
+    Ok(Some(number as usize))
+}
+
+fn parent_element_id(
+    environment: &Rc<DomEnvironment>,
+    id: NodeId,
+) -> Result<Option<NodeId>, JsError> {
+    let document = borrow_document(environment)?;
+    let node = document
+        .get(id)
+        .ok_or_else(|| JsError::Type("Invalid DOM node".into()))?;
+
+    let Some(parent) = node.parent() else {
+        return Ok(None);
+    };
+
+    let is_element = document
+        .get(parent)
+        .is_some_and(|parent_node| parent_node.element().is_some());
+
+    Ok(is_element.then_some(parent))
+}
+
+fn sibling_id(
+    environment: &Rc<DomEnvironment>,
+    id: NodeId,
+    next: bool,
+) -> Result<Option<NodeId>, JsError> {
+    let document = borrow_document(environment)?;
+    let node = document
+        .get(id)
+        .ok_or_else(|| JsError::Type("Invalid DOM node".into()))?;
+
+    let Some(parent) = node.parent() else {
+        return Ok(None);
+    };
+
+    let siblings = document
+        .get(parent)
+        .ok_or_else(|| JsError::Type("Invalid DOM parent".into()))?
+        .children();
+
+    let position = siblings
+        .iter()
+        .position(|sibling| *sibling == id)
+        .ok_or_else(|| JsError::Type("DOM parent-child relationship is inconsistent".into()))?;
+
+    let sibling_position = if next {
+        position.checked_add(1)
+    } else {
+        position.checked_sub(1)
+    };
+
+    Ok(sibling_position.and_then(|index| siblings.get(index).copied()))
 }
 
 fn borrow_document(environment: &Rc<DomEnvironment>) -> Result<Ref<'_, Document>, JsError> {
@@ -762,6 +993,113 @@ mod tests {
                 document.appendChild(parent);
                 let removed = parent.removeChild(child);
                 removed == child;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn child_nodes_is_live_indexed_and_preserves_node_identity() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let first = document.createElement("main");
+                document.appendChild(first);
+                let children = document.childNodes;
+                let cachedFirst = children.item(0);
+                let second = document.createTextNode("tail");
+                document.appendChild(second);
+                children.length == 2
+                    && children[1] == second
+                    && children.item(0) == cachedFirst
+                    && children == document.childNodes;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn sibling_and_parent_element_navigation_tracks_tree_mutations() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("div");
+                let first = document.createElement("span");
+                let second = document.createElement("b");
+                parent.appendChild(first);
+                parent.appendChild(second);
+                document.appendChild(parent);
+                first.nextSibling == second
+                    && second.previousSibling == first
+                    && first.parentElement == parent
+                    && parent.parentElement == null
+                    && second.nextSibling == null;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn contains_and_replace_child_update_the_shared_dom() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("div");
+                let oldChild = document.createElement("i");
+                let newChild = document.createElement("strong");
+                parent.appendChild(oldChild);
+                document.appendChild(parent);
+                let containedBefore = parent.contains(oldChild);
+                let returned = parent.replaceChild(newChild, oldChild);
+                containedBefore
+                    && returned == oldChild
+                    && parent.firstChild == newChild
+                    && parent.contains(newChild)
+                    && !parent.contains(oldChild)
+                    && !parent.contains(null);
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+        assert_eq!(
+            browser
+                .evaluate("document.firstChild.firstChild.nodeName")
+                .unwrap(),
+            JsValue::String("STRONG".into())
+        );
+    }
+
+    #[test]
+    fn replacing_a_node_with_itself_is_a_no_op() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("div");
+                let child = document.createElement("span");
+                parent.appendChild(child);
+                document.appendChild(parent);
+                parent.replaceChild(child, child) == child
+                    && parent.firstChild == child
+                    && parent.childNodes.length == 1;
                 "#,
             )
             .unwrap();
