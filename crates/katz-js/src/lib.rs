@@ -13,9 +13,12 @@ pub struct ArrayValue {
     properties: RefCell<HashMap<String, Value>>,
 }
 
+type HostCallback = dyn Fn(&[Value]) -> Result<Value, JsError>;
+
 enum NativeFunctionKind {
     ArrayPush(Rc<ArrayValue>),
     ArrayPop(Rc<ArrayValue>),
+    Host(Rc<HostCallback>),
 }
 
 pub struct NativeFunctionValue {
@@ -966,6 +969,9 @@ pub struct Runtime {
     scopes: Vec<HashMap<String, BindingRef>>,
     instruction_limit: usize,
     call_depth_limit: usize,
+    scope_depth_limit: usize,
+    binding_limit: usize,
+    object_property_limit: usize,
     call_depth: usize,
 }
 
@@ -982,6 +988,9 @@ impl Runtime {
             scopes: Vec::new(),
             instruction_limit: 100_000,
             call_depth_limit: 128,
+            scope_depth_limit: 256,
+            binding_limit: 100_000,
+            object_property_limit: 10_000,
             call_depth: 0,
         }
     }
@@ -996,6 +1005,67 @@ impl Runtime {
         self
     }
 
+    pub fn with_scope_depth_limit(mut self, limit: usize) -> Self {
+        self.scope_depth_limit = limit;
+        self
+    }
+
+    pub fn with_binding_limit(mut self, limit: usize) -> Self {
+        self.binding_limit = limit;
+        self
+    }
+
+    pub fn with_object_property_limit(mut self, limit: usize) -> Self {
+        self.object_property_limit = limit;
+        self
+    }
+
+    /// Registers a trusted host callback as an immutable global function.
+    ///
+    /// Only callbacks explicitly registered by the embedding application are
+    /// visible to scripts. Host callbacks should be bounded and avoid panicking.
+    pub fn register_native_function<F>(
+        &mut self,
+        name: impl Into<String>,
+        callback: F,
+    ) -> Result<(), JsError>
+    where
+        F: Fn(&[Value]) -> Result<Value, JsError> + 'static,
+    {
+        let name = name.into();
+
+        if !is_valid_native_name(&name) {
+            return Err(JsError::Syntax(format!(
+                "Invalid native function name: {name}"
+            )));
+        }
+
+        if self.globals.contains_key(&name) {
+            return Err(JsError::Syntax(format!(
+                "Identifier '{name}' has already been declared"
+            )));
+        }
+
+        if self.globals.len() >= self.binding_limit {
+            return Err(JsError::LimitExceeded("bindings per scope"));
+        }
+
+        let value = Value::NativeFunction(Rc::new(NativeFunctionValue {
+            name: name.clone(),
+            kind: NativeFunctionKind::Host(Rc::new(callback)),
+        }));
+
+        self.globals.insert(
+            name,
+            Rc::new(RefCell::new(Binding {
+                value,
+                constant: true,
+            })),
+        );
+
+        Ok(())
+    }
+
     pub fn get_global(&self, name: &str) -> Option<Value> {
         self.globals
             .get(name)
@@ -1003,6 +1073,7 @@ impl Runtime {
     }
 
     fn declare(&mut self, name: &str, value: Value, constant: bool) -> Result<(), JsError> {
+        let binding_limit = self.binding_limit;
         let target = if let Some(scope) = self.scopes.last_mut() {
             scope
         } else {
@@ -1013,6 +1084,10 @@ impl Runtime {
             return Err(JsError::Syntax(format!(
                 "Identifier '{name}' has already been declared"
             )));
+        }
+
+        if target.len() >= binding_limit {
+            return Err(JsError::LimitExceeded("bindings per scope"));
         }
 
         target.insert(
@@ -1086,6 +1161,10 @@ impl Runtime {
             }
 
             Stmt::Block(statements) => {
+                if self.scopes.len() >= self.scope_depth_limit {
+                    return Err(JsError::LimitExceeded("scope depth"));
+                }
+
                 self.scopes.push(HashMap::new());
                 let result = self.execute_statements(statements, budget);
                 self.scopes.pop();
@@ -1156,38 +1235,48 @@ impl Runtime {
             return Err(JsError::LimitExceeded("call depth"));
         }
 
-        let previous_scopes = std::mem::replace(&mut self.scopes, function.closure.clone());
+        if function.closure.len().saturating_add(1) > self.scope_depth_limit {
+            return Err(JsError::LimitExceeded("scope depth"));
+        }
 
+        let previous_scopes = std::mem::replace(&mut self.scopes, function.closure.clone());
+        let previous_call_depth = self.call_depth;
+        let binding_limit = self.binding_limit;
+
+        self.call_depth = previous_call_depth.saturating_add(1);
         self.scopes.push(HashMap::new());
 
-        // Bind the function's own name to support direct recursion.
-        if !function.name.is_empty() {
-            let self_value = Value::Function(function.clone());
-            self.declare(&function.name, self_value, false)?;
-        }
+        // All fallible setup and execution happen inside this closure.
+        let result = (|| {
+            if !function.name.is_empty() {
+                let self_value = Value::Function(function.clone());
+                self.declare(&function.name, self_value, false)?;
+            }
 
-        for (index, parameter) in function.parameters.iter().enumerate() {
-            let value = arguments.get(index).cloned().unwrap_or(Value::Undefined);
+            for (index, parameter) in function.parameters.iter().enumerate() {
+                let value = arguments.get(index).cloned().unwrap_or(Value::Undefined);
+                let scope = self
+                    .scopes
+                    .last_mut()
+                    .expect("function activation scope exists");
 
-            // Parameters are mutable bindings in the activation scope.
-            let scope = self
-                .scopes
-                .last_mut()
-                .expect("function activation scope exists");
+                if !scope.contains_key(parameter) && scope.len() >= binding_limit {
+                    return Err(JsError::LimitExceeded("bindings per scope"));
+                }
 
-            scope.insert(
-                parameter.clone(),
-                Rc::new(RefCell::new(Binding {
-                    value,
-                    constant: false,
-                })),
-            );
-        }
+                scope.insert(
+                    parameter.clone(),
+                    Rc::new(RefCell::new(Binding {
+                        value,
+                        constant: false,
+                    })),
+                );
+            }
 
-        self.call_depth += 1;
-        let result = self.execute_statements(&function.body, budget);
-        self.call_depth -= 1;
+            self.execute_statements(&function.body, budget)
+        })();
 
+        self.call_depth = previous_call_depth;
         self.scopes = previous_scopes;
 
         match result? {
@@ -1238,7 +1327,15 @@ impl Runtime {
 
                 for (key, expression) in properties {
                     let value = self.eval(expression, budget)?;
-                    object.borrow_mut().properties.insert(key.clone(), value);
+                    let mut object = object.borrow_mut();
+
+                    if !object.properties.contains_key(key)
+                        && object.properties.len() >= self.object_property_limit
+                    {
+                        return Err(JsError::LimitExceeded("object properties"));
+                    }
+
+                    object.properties.insert(key.clone(), value);
                 }
 
                 Ok(Value::Object(object))
@@ -1289,7 +1386,12 @@ impl Runtime {
                     }
 
                     AssignmentTarget::Property(object, property) => {
-                        set_property(&object, &property, value.clone())?;
+                        set_property(
+                            &object,
+                            &property,
+                            value.clone(),
+                            self.object_property_limit,
+                        )?;
                     }
                 }
 
@@ -1366,6 +1468,38 @@ impl Runtime {
             }
         }
     }
+}
+
+fn is_valid_native_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+
+    if !characters
+        .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '$')
+    {
+        return false;
+    }
+
+    !matches!(
+        name,
+        "let"
+            | "const"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "if"
+            | "else"
+            | "while"
+            | "function"
+            | "return"
+    )
 }
 
 fn array_index(property: &str) -> Option<usize> {
@@ -1451,13 +1585,23 @@ fn get_property(object: &Value, property: &str) -> Result<Value, JsError> {
     }
 }
 
-fn set_property(object: &Value, property: &str, value: Value) -> Result<(), JsError> {
+fn set_property(
+    object: &Value,
+    property: &str,
+    value: Value,
+    property_limit: usize,
+) -> Result<(), JsError> {
     match object {
         Value::Object(object) => {
-            object
-                .borrow_mut()
-                .properties
-                .insert(property.into(), value);
+            let mut object = object.borrow_mut();
+
+            if !object.properties.contains_key(property)
+                && object.properties.len() >= property_limit
+            {
+                return Err(JsError::LimitExceeded("object properties"));
+            }
+
+            object.properties.insert(property.into(), value);
             Ok(())
         }
 
@@ -1498,7 +1642,13 @@ fn set_property(object: &Value, property: &str, value: Value) -> Result<(), JsEr
                 return Ok(());
             }
 
-            array.properties.borrow_mut().insert(property.into(), value);
+            let mut properties = array.properties.borrow_mut();
+
+            if !properties.contains_key(property) && properties.len() >= property_limit {
+                return Err(JsError::LimitExceeded("object properties"));
+            }
+
+            properties.insert(property.into(), value);
             Ok(())
         }
 
@@ -1530,6 +1680,7 @@ fn call_native_function(
             .borrow_mut()
             .pop()
             .unwrap_or(Value::Undefined)),
+        NativeFunctionKind::Host(callback) => callback(&arguments),
     }
 }
 
@@ -1890,6 +2041,162 @@ mod tests {
         assert!(matches!(
             runtime.evaluate("let value = 5; value.name = 'test';"),
             Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn restores_function_context_after_native_error() {
+        let mut runtime = Runtime::new().with_call_depth_limit(1);
+        runtime
+            .register_native_function("reject", |_arguments| {
+                Err(JsError::Type("host operation rejected".into()))
+            })
+            .unwrap();
+
+        runtime
+            .evaluate(
+                r#"function outer() { { let privateValue = 1; reject(); } }
+                   function safe() { return 42; }"#,
+            )
+            .unwrap();
+
+        assert!(matches!(runtime.evaluate("outer()"), Err(JsError::Type(_))));
+        assert_eq!(runtime.get_global("privateValue"), None);
+        assert_eq!(runtime.evaluate("safe()").unwrap(), Value::Number(42.0));
+    }
+
+    #[test]
+    fn restores_function_context_after_parameter_binding_limit() {
+        let mut runtime = Runtime::new().with_binding_limit(2);
+        runtime
+            .evaluate("function pair(a, b) { return a + b; }")
+            .unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("pair(1, 2)"),
+            Err(JsError::LimitExceeded("bindings per scope"))
+        ));
+
+        assert_eq!(
+            runtime
+                .evaluate("let recovered = 40; recovered + 2")
+                .unwrap(),
+            Value::Number(42.0)
+        );
+    }
+
+    #[test]
+    fn restores_call_depth_after_recursion_limit() {
+        let mut runtime = Runtime::new().with_call_depth_limit(4);
+        runtime
+            .evaluate(
+                r#"function recurse() { return recurse(); }
+                   function safe() { return 42; }"#,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("recurse()"),
+            Err(JsError::LimitExceeded("call depth"))
+        ));
+        assert_eq!(runtime.evaluate("safe()").unwrap(), Value::Number(42.0));
+    }
+
+    #[test]
+    fn enforces_scope_depth_and_recovers_after_limit_error() {
+        let mut runtime = Runtime::new().with_scope_depth_limit(2);
+
+        assert!(matches!(
+            runtime.evaluate("{{{ 1; }}}"),
+            Err(JsError::LimitExceeded("scope depth"))
+        ));
+
+        assert_eq!(runtime.evaluate("40 + 2").unwrap(), Value::Number(42.0));
+    }
+
+    #[test]
+    fn enforces_binding_limit_per_scope() {
+        let mut runtime = Runtime::new().with_binding_limit(2);
+
+        assert!(matches!(
+            runtime.evaluate("let first = 1; let second = 2; let third = 3;"),
+            Err(JsError::LimitExceeded("bindings per scope"))
+        ));
+
+        assert_eq!(
+            runtime.evaluate("first + second").unwrap(),
+            Value::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn enforces_object_and_array_property_limits() {
+        let mut runtime = Runtime::new().with_object_property_limit(1);
+        runtime
+            .evaluate("let object = { first: 1 }; let values = [];")
+            .unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("object.second = 2"),
+            Err(JsError::LimitExceeded("object properties"))
+        ));
+        assert!(matches!(
+            runtime.evaluate("values.label = 'items'; values.extra = 1"),
+            Err(JsError::LimitExceeded("object properties"))
+        ));
+
+        assert_eq!(
+            runtime.evaluate("object.first").unwrap(),
+            Value::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn exposes_only_explicitly_registered_native_capabilities() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate("hostAdd(20, 22)"),
+            Err(JsError::Reference(_))
+        ));
+
+        let calls = Rc::new(Cell::new(0));
+        let observed_calls = calls.clone();
+
+        runtime
+            .register_native_function("hostAdd", move |arguments| {
+                observed_calls.set(observed_calls.get() + 1);
+
+                let left = arguments
+                    .first()
+                    .ok_or_else(|| JsError::Type("missing first argument".into()))?
+                    .to_number();
+                let right = arguments
+                    .get(1)
+                    .ok_or_else(|| JsError::Type("missing second argument".into()))?
+                    .to_number();
+
+                Ok(Value::Number(left + right))
+            })
+            .unwrap();
+
+        assert_eq!(
+            runtime.evaluate("hostAdd(20, 22)").unwrap(),
+            Value::Number(42.0)
+        );
+        assert_eq!(calls.get(), 1);
+
+        assert!(matches!(
+            runtime.evaluate("hostAdd = 0"),
+            Err(JsError::Type(_))
+        ));
+
+        assert!(matches!(
+            runtime.register_native_function("let", |_arguments| Ok(Value::Undefined)),
+            Err(JsError::Syntax(_))
         ));
     }
 }
