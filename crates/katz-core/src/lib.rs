@@ -2,12 +2,19 @@
 
 use katz_dom::Document;
 
+pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KatzEngine;
 
 impl KatzEngine {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Create an isolated JavaScript runtime with no browser or host capabilities.
+    pub fn new_js_runtime(&self) -> JsRuntime {
+        JsRuntime::new()
     }
 
     /// Parse HTML using Katz's own HTML and DOM implementations.

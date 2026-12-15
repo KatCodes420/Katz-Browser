@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "katz-dom",
  "katz-html",
+ "katz-js",
 ]
 
 [[package]]
@@ -20,3 +21,7 @@ version = "0.1.0"
 dependencies = [
  "katz-dom",
 ]
+
+[[package]]
+name = "katz-js"
+version = "0.1.0"

@@ -4,6 +4,7 @@ members = [
     "crates/katz-dom",
     "crates/katz-html",
     "crates/katz-core",
+    "crates/katz-js",
 ]
 
 [workspace.package]
