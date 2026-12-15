@@ -60,7 +60,9 @@ impl std::fmt::Debug for NativeFunctionValue {
 }
 
 /// Opaque object provided by a trusted embedding application.
-pub trait HostObject: std::fmt::Debug {
+pub trait HostObject: std::fmt::Debug + std::any::Any {
+    /// Provides a Rust-side type view for validating host-object arguments.
+    fn as_any(&self) -> &dyn std::any::Any;
     fn get(&self, property: &str) -> Result<Value, JsError>;
     fn set(&self, property: &str, value: Value) -> Result<(), JsError>;
 }
@@ -1758,6 +1760,10 @@ mod tests {
     }
 
     impl HostObject for TestHostObject {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
         fn get(&self, property: &str) -> Result<Value, JsError> {
             match property {
                 "value" => Ok(self.value.borrow().clone()),

@@ -104,6 +104,7 @@ pub enum DomError {
     DocumentFragmentCannotBeChild,
     Cycle,
     NotAChild(NodeId),
+    NotCharacterData(NodeId),
 }
 
 impl fmt::Display for DomError {
@@ -165,6 +166,83 @@ impl Document {
             {
                 element.attributes.push(attribute.clone());
             }
+        }
+
+        Ok(())
+    }
+
+    /// Return an element attribute by name.
+    pub fn get_attribute(&self, id: NodeId, name: &str) -> Result<Option<&str>, DomError> {
+        let node = self.nodes.get(id.0).ok_or(DomError::InvalidNode(id))?;
+        let NodeKind::Element(element) = &node.kind else {
+            return Err(DomError::NotElement(id));
+        };
+
+        Ok(element
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == name)
+            .map(|attribute| attribute.value.as_str()))
+    }
+
+    /// Set an element attribute, replacing its value when it already exists.
+    pub fn set_attribute(
+        &mut self,
+        id: NodeId,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), DomError> {
+        let name = name.into();
+        let value = value.into();
+        let node = self.nodes.get_mut(id.0).ok_or(DomError::InvalidNode(id))?;
+        let NodeKind::Element(element) = &mut node.kind else {
+            return Err(DomError::NotElement(id));
+        };
+
+        if let Some(attribute) = element
+            .attributes
+            .iter_mut()
+            .find(|attribute| attribute.name == name)
+        {
+            attribute.value = value;
+        } else {
+            element.attributes.push(Attribute::new(name, value));
+        }
+
+        Ok(())
+    }
+
+    /// Remove an element attribute and return its previous value, if present.
+    pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> Result<Option<String>, DomError> {
+        let node = self.nodes.get_mut(id.0).ok_or(DomError::InvalidNode(id))?;
+        let NodeKind::Element(element) = &mut node.kind else {
+            return Err(DomError::NotElement(id));
+        };
+
+        let Some(position) = element
+            .attributes
+            .iter()
+            .position(|attribute| attribute.name == name)
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(element.attributes.remove(position).value))
+    }
+
+    /// Replace the data of a text, comment, or processing-instruction node.
+    pub fn set_character_data(
+        &mut self,
+        id: NodeId,
+        data: impl Into<String>,
+    ) -> Result<(), DomError> {
+        let data = data.into();
+        let node = self.nodes.get_mut(id.0).ok_or(DomError::InvalidNode(id))?;
+
+        match &mut node.kind {
+            NodeKind::Text(value) | NodeKind::Comment(value) => *value = data,
+            NodeKind::ProcessingInstruction { data: value, .. } => *value = data,
+            _ => return Err(DomError::NotCharacterData(id)),
         }
 
         Ok(())

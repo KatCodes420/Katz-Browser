@@ -1,11 +1,56 @@
 //! Main orchestration entry point for Katz Browser.
 
-use katz_dom::Document;
+use std::cell::{Ref, RefCell, RefMut};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
+use katz_js::HostObject;
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KatzEngine;
+
+#[derive(Debug)]
+struct DomEnvironment {
+    document: RefCell<Document>,
+    nodes: RefCell<HashMap<NodeId, Weak<DomNode>>>,
+}
+
+/// A JavaScript runtime connected to one shared Katz DOM document.
+///
+/// Node handles are opaque to JavaScript. Repeated retrieval of the same
+/// node reuses its wrapper, preserving JavaScript object identity.
+pub struct KatzDomRuntime {
+    runtime: JsRuntime,
+    environment: Rc<DomEnvironment>,
+}
+
+impl KatzDomRuntime {
+    /// Evaluate JavaScript with access to the `document` host object.
+    pub fn evaluate(&mut self, source: &str) -> Result<JsValue, JsError> {
+        self.runtime.evaluate(source)
+    }
+
+    pub fn js_runtime(&self) -> &JsRuntime {
+        &self.runtime
+    }
+
+    pub fn js_runtime_mut(&mut self) -> &mut JsRuntime {
+        &mut self.runtime
+    }
+
+    /// Borrow the document for inspection by trusted Rust code.
+    pub fn document(&self) -> Ref<'_, Document> {
+        self.environment.document.borrow()
+    }
+
+    /// Mutably borrow the document for trusted Rust-side operations.
+    pub fn document_mut(&self) -> RefMut<'_, Document> {
+        self.environment.document.borrow_mut()
+    }
+}
 
 impl KatzEngine {
     pub fn new() -> Self {
@@ -21,6 +66,620 @@ impl KatzEngine {
     pub fn parse_html(&self, source: &str) -> Document {
         katz_html::parse(source)
     }
+
+    /// Create a new DOM-backed runtime with an initially empty document.
+    pub fn new_dom_runtime(&self) -> Result<KatzDomRuntime, JsError> {
+        self.dom_runtime(Document::new())
+    }
+
+    /// Parse HTML and expose the resulting document to a JavaScript runtime.
+    pub fn parse_html_runtime(&self, source: &str) -> Result<KatzDomRuntime, JsError> {
+        self.dom_runtime(self.parse_html(source))
+    }
+
+    fn dom_runtime(&self, document: Document) -> Result<KatzDomRuntime, JsError> {
+        let root = document.root();
+        let environment = Rc::new(DomEnvironment {
+            document: RefCell::new(document),
+            nodes: RefCell::new(HashMap::new()),
+        });
+
+        let document_value = wrap_node(&environment, root)?;
+        let JsValue::HostObject(document_host) = document_value else {
+            return Err(JsError::Type(
+                "Failed to create document host object".into(),
+            ));
+        };
+
+        let mut runtime = JsRuntime::new();
+        runtime.register_host_object("document", document_host)?;
+
+        Ok(KatzDomRuntime {
+            runtime,
+            environment,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DomNode {
+    environment: Rc<DomEnvironment>,
+    id: NodeId,
+}
+
+impl HostObject for DomNode {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn get(&self, property: &str) -> Result<JsValue, JsError> {
+        let (kind, parent, first_child, last_child) = {
+            let document = borrow_document(&self.environment)?;
+            let node = document
+                .get(self.id)
+                .ok_or_else(|| JsError::Type("DOM node is no longer valid".into()))?;
+
+            (
+                node.kind().clone(),
+                node.parent(),
+                node.children().first().copied(),
+                node.children().last().copied(),
+            )
+        };
+
+        match property {
+            "nodeType" => Ok(JsValue::Number(node_type(&kind) as f64)),
+            "nodeName" => Ok(JsValue::String(node_name(&kind))),
+            "tagName" => match &kind {
+                NodeKind::Element(_) => Ok(JsValue::String(node_name(&kind))),
+                _ => Ok(JsValue::Undefined),
+            },
+            "nodeValue" | "data" => Ok(character_data_value(&kind)),
+            "textContent" => node_text_content(&self.environment, self.id),
+
+            "parentNode" => match parent {
+                Some(id) => wrap_node(&self.environment, id),
+                None => Ok(JsValue::Null),
+            },
+            "firstChild" => match first_child {
+                Some(id) => wrap_node(&self.environment, id),
+                None => Ok(JsValue::Null),
+            },
+            "lastChild" => match last_child {
+                Some(id) => wrap_node(&self.environment, id),
+                None => Ok(JsValue::Null),
+            },
+            "ownerDocument" => {
+                if matches!(&kind, NodeKind::Document) {
+                    Ok(JsValue::Null)
+                } else {
+                    let root = borrow_document(&self.environment)?.root();
+                    wrap_node(&self.environment, root)
+                }
+            }
+
+            "documentElement" if matches!(&kind, NodeKind::Document) => {
+                let document = borrow_document(&self.environment)?;
+                let root = document
+                    .get(self.id)
+                    .ok_or_else(|| JsError::Type("Invalid document node".into()))?;
+
+                let found = root.children().iter().copied().find(|child| {
+                    document
+                        .get(*child)
+                        .and_then(|node| node.element())
+                        .is_some_and(|element| {
+                            element.namespace == ElementNamespace::Html
+                                && element.tag_name.eq_ignore_ascii_case("html")
+                        })
+                });
+
+                drop(document);
+                match found {
+                    Some(id) => wrap_node(&self.environment, id),
+                    None => Ok(JsValue::Null),
+                }
+            }
+            "body" | "head" if matches!(&kind, NodeKind::Document) => {
+                match find_element_by_tag(&self.environment, self.id, property)? {
+                    Some(id) => wrap_node(&self.environment, id),
+                    None => Ok(JsValue::Null),
+                }
+            }
+
+            "id" | "className" if matches!(&kind, NodeKind::Element(_)) => {
+                let name = if property == "id" { "id" } else { "class" };
+                Ok(JsValue::String(
+                    read_attribute(&self.environment, self.id, name)?.unwrap_or_default(),
+                ))
+            }
+
+            "createElement" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+                Ok(JsValue::native_function(
+                    "createElement",
+                    move |arguments| {
+                        let name = argument_string(arguments, 0, "createElement")?;
+                        let mut document = borrow_document_mut(&environment)?;
+                        let id = document.create_element(name.to_ascii_lowercase(), Vec::new());
+                        drop(document);
+                        wrap_node(&environment, id)
+                    },
+                ))
+            }
+            "createTextNode" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+                Ok(JsValue::native_function(
+                    "createTextNode",
+                    move |arguments| {
+                        let text = argument_string(arguments, 0, "createTextNode")?;
+                        let mut document = borrow_document_mut(&environment)?;
+                        let id = document.create_text(text);
+                        drop(document);
+                        wrap_node(&environment, id)
+                    },
+                ))
+            }
+            "getElementById" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+                Ok(JsValue::native_function(
+                    "getElementById",
+                    move |arguments| {
+                        let wanted = argument_string(arguments, 0, "getElementById")?;
+                        match find_element_by_id(&environment, &wanted)? {
+                            Some(id) => wrap_node(&environment, id),
+                            None => Ok(JsValue::Null),
+                        }
+                    },
+                ))
+            }
+
+            "appendChild" => {
+                let parent = (*self).clone();
+                Ok(JsValue::native_function("appendChild", move |arguments| {
+                    let child_value = required_argument(arguments, 0, "appendChild")?.clone();
+                    let child_id = node_id_from_value(&child_value, &parent.environment)?;
+                    borrow_document_mut(&parent.environment)?
+                        .move_child_before(parent.id, child_id, None)
+                        .map_err(dom_error)?;
+                    Ok(child_value)
+                }))
+            }
+            "removeChild" => {
+                let parent = (*self).clone();
+                Ok(JsValue::native_function("removeChild", move |arguments| {
+                    let child_value = required_argument(arguments, 0, "removeChild")?.clone();
+                    let child_id = node_id_from_value(&child_value, &parent.environment)?;
+                    borrow_document_mut(&parent.environment)?
+                        .remove_child(parent.id, child_id)
+                        .map_err(dom_error)?;
+                    Ok(child_value)
+                }))
+            }
+            "insertBefore" => {
+                let parent = (*self).clone();
+                Ok(JsValue::native_function("insertBefore", move |arguments| {
+                    let child_value = required_argument(arguments, 0, "insertBefore")?.clone();
+                    let child_id = node_id_from_value(&child_value, &parent.environment)?;
+                    let before_id = match arguments.get(1) {
+                        None | Some(JsValue::Null) | Some(JsValue::Undefined) => None,
+                        Some(value) => Some(node_id_from_value(value, &parent.environment)?),
+                    };
+
+                    borrow_document_mut(&parent.environment)?
+                        .move_child_before(parent.id, child_id, before_id)
+                        .map_err(dom_error)?;
+                    Ok(child_value)
+                }))
+            }
+
+            "getAttribute" if matches!(&kind, NodeKind::Element(_)) => {
+                let node = (*self).clone();
+                Ok(JsValue::native_function("getAttribute", move |arguments| {
+                    let name = argument_string(arguments, 0, "getAttribute")?;
+                    let document = borrow_document(&node.environment)?;
+                    let name = normalize_attribute_name(&document, node.id, &name)?;
+                    let value = document
+                        .get_attribute(node.id, &name)
+                        .map_err(dom_error)?
+                        .map(str::to_owned);
+                    Ok(value.map(JsValue::String).unwrap_or(JsValue::Null))
+                }))
+            }
+            "hasAttribute" if matches!(&kind, NodeKind::Element(_)) => {
+                let node = (*self).clone();
+                Ok(JsValue::native_function("hasAttribute", move |arguments| {
+                    let name = argument_string(arguments, 0, "hasAttribute")?;
+                    let document = borrow_document(&node.environment)?;
+                    let name = normalize_attribute_name(&document, node.id, &name)?;
+                    let exists = document
+                        .get_attribute(node.id, &name)
+                        .map_err(dom_error)?
+                        .is_some();
+                    Ok(JsValue::Boolean(exists))
+                }))
+            }
+            "setAttribute" if matches!(&kind, NodeKind::Element(_)) => {
+                let node = (*self).clone();
+                Ok(JsValue::native_function("setAttribute", move |arguments| {
+                    let name = argument_string(arguments, 0, "setAttribute")?;
+                    let value = argument_string(arguments, 1, "setAttribute")?;
+                    let mut document = borrow_document_mut(&node.environment)?;
+                    let name = normalize_attribute_name(&document, node.id, &name)?;
+                    document
+                        .set_attribute(node.id, name, value)
+                        .map_err(dom_error)?;
+                    Ok(JsValue::Undefined)
+                }))
+            }
+            "removeAttribute" if matches!(&kind, NodeKind::Element(_)) => {
+                let node = (*self).clone();
+                Ok(JsValue::native_function(
+                    "removeAttribute",
+                    move |arguments| {
+                        let name = argument_string(arguments, 0, "removeAttribute")?;
+                        let mut document = borrow_document_mut(&node.environment)?;
+                        let name = normalize_attribute_name(&document, node.id, &name)?;
+                        document
+                            .remove_attribute(node.id, &name)
+                            .map_err(dom_error)?;
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+
+            _ => Ok(JsValue::Undefined),
+        }
+    }
+
+    fn set(&self, property: &str, value: JsValue) -> Result<(), JsError> {
+        match property {
+            "textContent" => set_text_content(&self.environment, self.id, value.to_js_string()),
+            "nodeValue" | "data" => {
+                let data = value.to_js_string();
+                let kind = {
+                    let document = borrow_document(&self.environment)?;
+                    document
+                        .get(self.id)
+                        .ok_or_else(|| JsError::Type("Invalid DOM node".into()))?
+                        .kind()
+                        .clone()
+                };
+
+                if matches!(
+                    &kind,
+                    NodeKind::Text(_)
+                        | NodeKind::Comment(_)
+                        | NodeKind::ProcessingInstruction { .. }
+                ) {
+                    borrow_document_mut(&self.environment)?
+                        .set_character_data(self.id, data)
+                        .map_err(dom_error)
+                } else if property == "nodeValue" {
+                    Ok(())
+                } else {
+                    Err(JsError::Type(
+                        "The data property requires CharacterData".into(),
+                    ))
+                }
+            }
+            "id" | "className" => {
+                let name = if property == "id" { "id" } else { "class" };
+                let mut document = borrow_document_mut(&self.environment)?;
+                let name = normalize_attribute_name(&document, self.id, name)?;
+                document
+                    .set_attribute(self.id, name, value.to_js_string())
+                    .map_err(dom_error)
+            }
+            _ => Err(JsError::Type(format!(
+                "DOM property '{property}' is read-only or unavailable"
+            ))),
+        }
+    }
+}
+
+fn borrow_document(environment: &Rc<DomEnvironment>) -> Result<Ref<'_, Document>, JsError> {
+    environment
+        .document
+        .try_borrow()
+        .map_err(|_| JsError::Type("DOM document is already mutably borrowed".into()))
+}
+
+fn borrow_document_mut(environment: &Rc<DomEnvironment>) -> Result<RefMut<'_, Document>, JsError> {
+    environment
+        .document
+        .try_borrow_mut()
+        .map_err(|_| JsError::Type("DOM document is already borrowed".into()))
+}
+
+fn wrap_node(environment: &Rc<DomEnvironment>, id: NodeId) -> Result<JsValue, JsError> {
+    let mut nodes = environment
+        .nodes
+        .try_borrow_mut()
+        .map_err(|_| JsError::Type("DOM node registry is already borrowed".into()))?;
+
+    if let Some(existing) = nodes.get(&id).and_then(Weak::upgrade) {
+        return Ok(JsValue::HostObject(existing));
+    }
+
+    let node = Rc::new(DomNode {
+        environment: environment.clone(),
+        id,
+    });
+    nodes.insert(id, Rc::downgrade(&node));
+    Ok(JsValue::HostObject(node))
+}
+
+fn node_id_from_value(
+    value: &JsValue,
+    environment: &Rc<DomEnvironment>,
+) -> Result<NodeId, JsError> {
+    let JsValue::HostObject(host) = value else {
+        return Err(JsError::Type("Expected a DOM Node object".into()));
+    };
+
+    let node = host
+        .as_any()
+        .downcast_ref::<DomNode>()
+        .filter(|node| Rc::ptr_eq(&node.environment, environment))
+        .ok_or_else(|| JsError::Type("Node belongs to a different DOM document".into()))?;
+
+    Ok(node.id)
+}
+
+fn node_type(kind: &NodeKind) -> u8 {
+    match kind {
+        NodeKind::Element(_) => 1,
+        NodeKind::Text(_) => 3,
+        NodeKind::ProcessingInstruction { .. } => 7,
+        NodeKind::Comment(_) => 8,
+        NodeKind::Document => 9,
+        NodeKind::DocumentType { .. } => 10,
+        NodeKind::DocumentFragment => 11,
+    }
+}
+
+fn node_name(kind: &NodeKind) -> String {
+    match kind {
+        NodeKind::Document => "#document".into(),
+        NodeKind::DocumentFragment => "#document-fragment".into(),
+        NodeKind::DocumentType { name, .. } => name.clone(),
+        NodeKind::Element(element) if element.namespace == ElementNamespace::Html => {
+            element.tag_name.to_ascii_uppercase()
+        }
+        NodeKind::Element(element) => element.tag_name.clone(),
+        NodeKind::Text(_) => "#text".into(),
+        NodeKind::Comment(_) => "#comment".into(),
+        NodeKind::ProcessingInstruction { target, .. } => target.clone(),
+    }
+}
+
+fn character_data_value(kind: &NodeKind) -> JsValue {
+    match kind {
+        NodeKind::Text(value) | NodeKind::Comment(value) => JsValue::String(value.clone()),
+        NodeKind::ProcessingInstruction { data, .. } => JsValue::String(data.clone()),
+        _ => JsValue::Null,
+    }
+}
+
+fn node_text_content(environment: &Rc<DomEnvironment>, id: NodeId) -> Result<JsValue, JsError> {
+    let document = borrow_document(environment)?;
+    let node = document
+        .get(id)
+        .ok_or_else(|| JsError::Type("Invalid DOM node".into()))?;
+
+    match node.kind() {
+        NodeKind::Document | NodeKind::DocumentType { .. } => Ok(JsValue::Null),
+        NodeKind::Text(value) | NodeKind::Comment(value) => Ok(JsValue::String(value.clone())),
+        NodeKind::ProcessingInstruction { data, .. } => Ok(JsValue::String(data.clone())),
+        NodeKind::Element(_) | NodeKind::DocumentFragment => {
+            let content_root = node.template_contents().unwrap_or(id);
+            let mut pending = document
+                .get(content_root)
+                .ok_or_else(|| JsError::Type("Invalid template contents".into()))?
+                .children()
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>();
+            let mut output = String::new();
+
+            while let Some(current) = pending.pop() {
+                let current_node = document
+                    .get(current)
+                    .ok_or_else(|| JsError::Type("Invalid DOM child".into()))?;
+
+                match current_node.kind() {
+                    NodeKind::Text(value) => output.push_str(value),
+                    NodeKind::Element(_) | NodeKind::DocumentFragment => {
+                        let child_root = current_node.template_contents().unwrap_or(current);
+                        pending.extend(
+                            document
+                                .get(child_root)
+                                .ok_or_else(|| JsError::Type("Invalid DOM child".into()))?
+                                .children()
+                                .iter()
+                                .rev()
+                                .copied(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(JsValue::String(output))
+        }
+    }
+}
+
+fn set_text_content(
+    environment: &Rc<DomEnvironment>,
+    id: NodeId,
+    value: String,
+) -> Result<(), JsError> {
+    let (kind, content_root) = {
+        let document = borrow_document(environment)?;
+        let node = document
+            .get(id)
+            .ok_or_else(|| JsError::Type("Invalid DOM node".into()))?;
+        (node.kind().clone(), node.template_contents().unwrap_or(id))
+    };
+
+    match kind {
+        NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. } => {
+            borrow_document_mut(environment)?
+                .set_character_data(id, value)
+                .map_err(dom_error)
+        }
+        NodeKind::Element(_) | NodeKind::DocumentFragment => {
+            let mut document = borrow_document_mut(environment)?;
+            let children = document
+                .get(content_root)
+                .ok_or_else(|| JsError::Type("Invalid DOM content container".into()))?
+                .children()
+                .to_vec();
+
+            for child in children {
+                document
+                    .remove_child(content_root, child)
+                    .map_err(dom_error)?;
+            }
+
+            if !value.is_empty() {
+                let text = document.create_text(value);
+                document
+                    .append_child(content_root, text)
+                    .map_err(dom_error)?;
+            }
+
+            Ok(())
+        }
+        NodeKind::Document | NodeKind::DocumentType { .. } => Ok(()),
+    }
+}
+
+fn find_element_by_tag(
+    environment: &Rc<DomEnvironment>,
+    root: NodeId,
+    wanted: &str,
+) -> Result<Option<NodeId>, JsError> {
+    let document = borrow_document(environment)?;
+    let root_node = document
+        .get(root)
+        .ok_or_else(|| JsError::Type("Invalid DOM root".into()))?;
+    let mut pending = root_node
+        .children()
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>();
+
+    while let Some(current) = pending.pop() {
+        let node = document
+            .get(current)
+            .ok_or_else(|| JsError::Type("Invalid DOM child".into()))?;
+
+        if node
+            .element()
+            .is_some_and(|element| element.tag_name.eq_ignore_ascii_case(wanted))
+        {
+            return Ok(Some(current));
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    Ok(None)
+}
+
+fn find_element_by_id(
+    environment: &Rc<DomEnvironment>,
+    wanted: &str,
+) -> Result<Option<NodeId>, JsError> {
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+
+    let document = borrow_document(environment)?;
+    let root_node = document
+        .get(document.root())
+        .ok_or_else(|| JsError::Type("Invalid document root".into()))?;
+    let mut pending = root_node
+        .children()
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>();
+
+    while let Some(current) = pending.pop() {
+        let node = document
+            .get(current)
+            .ok_or_else(|| JsError::Type("Invalid DOM child".into()))?;
+
+        if node.element().is_some_and(|element| {
+            element
+                .attributes
+                .iter()
+                .any(|attribute| attribute.name == "id" && attribute.value == wanted)
+        }) {
+            return Ok(Some(current));
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    Ok(None)
+}
+
+fn read_attribute(
+    environment: &Rc<DomEnvironment>,
+    id: NodeId,
+    name: &str,
+) -> Result<Option<String>, JsError> {
+    let document = borrow_document(environment)?;
+    let name = normalize_attribute_name(&document, id, name)?;
+    Ok(document
+        .get_attribute(id, &name)
+        .map_err(dom_error)?
+        .map(str::to_owned))
+}
+
+fn normalize_attribute_name(
+    document: &Document,
+    id: NodeId,
+    name: &str,
+) -> Result<String, JsError> {
+    let node = document
+        .get(id)
+        .ok_or_else(|| JsError::Type("Invalid DOM element".into()))?;
+
+    match node.element() {
+        Some(element) if element.namespace == ElementNamespace::Html => {
+            Ok(name.to_ascii_lowercase())
+        }
+        Some(_) => Ok(name.to_owned()),
+        None => Err(JsError::Type(
+            "Attribute operation requires an Element".into(),
+        )),
+    }
+}
+
+fn required_argument<'a>(
+    arguments: &'a [JsValue],
+    index: usize,
+    method: &str,
+) -> Result<&'a JsValue, JsError> {
+    arguments
+        .get(index)
+        .ok_or_else(|| JsError::Type(format!("{method} requires argument {}", index + 1)))
+}
+
+fn argument_string(arguments: &[JsValue], index: usize, method: &str) -> Result<String, JsError> {
+    Ok(required_argument(arguments, index, method)?.to_js_string())
+}
+
+fn dom_error(error: DomError) -> JsError {
+    JsError::Type(error.to_string())
 }
 
 #[cfg(test)]
@@ -33,5 +692,92 @@ mod tests {
         let document = engine.parse_html("<h1>Katz Browser</h1>");
 
         assert!(document.node_count() >= 3);
+    }
+
+    #[test]
+    fn javascript_can_create_nodes_mutate_attributes_and_read_text() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let main = document.createElement("main");
+                let paragraph = document.createElement("p");
+                paragraph.setAttribute("id", "greeting");
+                paragraph.setAttribute("class", "welcome");
+                paragraph.textContent = "Hello from Katz";
+                main.appendChild(paragraph);
+                document.appendChild(main);
+                document.getElementById("greeting").textContent;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("Hello from Katz".into()));
+
+        let document = browser.document();
+        let main = document.get(document.root()).unwrap().children()[0];
+        let paragraph = document.get(main).unwrap().children()[0];
+        assert_eq!(
+            document.get_attribute(paragraph, "class").unwrap(),
+            Some("welcome")
+        );
+    }
+
+    #[test]
+    fn parsed_document_is_shared_with_javascript_and_attribute_changes_persist() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime("<html><body><p id='target'>before</p></body></html>")
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                "document.body.firstChild.textContent = 'after'; \
+                 document.getElementById('target').getAttribute('id');",
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("target".into()));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('target').textContent")
+                .unwrap(),
+            JsValue::String("after".into())
+        );
+    }
+
+    #[test]
+    fn node_methods_move_and_remove_children_and_preserve_node_identity() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("div");
+                let child = document.createElement("span");
+                parent.appendChild(child);
+                document.appendChild(parent);
+                let removed = parent.removeChild(child);
+                removed == child;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn invalid_dom_method_arguments_are_rejected_without_mutating_the_tree() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        assert!(matches!(
+            browser.evaluate("let parent = document.createElement('div'); parent.appendChild(42);"),
+            Err(JsError::Type(_))
+        ));
+        assert_eq!(browser.document().node_count(), 2);
     }
 }
