@@ -74,7 +74,13 @@ impl ParserStructure {
 }
 
 pub fn parse(input: &str) -> Document {
-    parse_tokens(tokenize(input))
+    parse_with_scripting(input, true)
+}
+
+/// Parse a complete HTML document with an explicit scripting setting.
+pub fn parse_with_scripting(input: &str, scripting_enabled: bool) -> Document {
+    let tokens = tokenize_with_context_and_scripting(input, None, scripting_enabled);
+    parse_tokens_with_fragment_context_and_scripting(tokens, None, scripting_enabled)
 }
 
 fn append_fragment_scaffold_element(
@@ -384,13 +390,10 @@ fn update_selectedcontent_after_parse(document: &mut Document) {
     }
 }
 
-fn parse_tokens(tokens: Vec<Token>) -> Document {
-    parse_tokens_with_fragment_context(tokens, None)
-}
-
-fn parse_tokens_with_fragment_context(
+fn parse_tokens_with_fragment_context_and_scripting(
     tokens: Vec<Token>,
     fragment_context: Option<TokenizerContext<'_>>,
+    scripting_enabled: bool,
 ) -> Document {
     let mut document = Document::new();
     let root = document.root();
@@ -696,7 +699,7 @@ fn parse_tokens_with_fragment_context(
                 };
 
                 if template_stack.is_empty()
-                    && !is_text_mode_element(&document, &open_elements)
+                    && !is_text_mode_element(&document, &open_elements, scripting_enabled)
                     && !is_html_whitespace(&frameset_text)
                 {
                     frameset_ok = false;
@@ -718,6 +721,12 @@ fn parse_tokens_with_fragment_context(
                 } else {
                     text
                 };
+
+                if is_in_head_noscript(&document, &open_elements, scripting_enabled)
+                    && !is_html_whitespace(&text)
+                {
+                    open_elements.pop();
+                }
                 let frameset_text = text.replace('\0', "");
                 let mut text = if structure.is_none() {
                     let remaining = text.trim_start_matches(|character| {
@@ -857,7 +866,7 @@ fn parse_tokens_with_fragment_context(
                 }
 
                 if template_stack.is_empty()
-                    && !is_text_mode_element(&document, &open_elements)
+                    && !is_text_mode_element(&document, &open_elements, scripting_enabled)
                     && !is_html_whitespace(&frameset_text)
                 {
                     frameset_ok = false;
@@ -1008,7 +1017,7 @@ fn parse_tokens_with_fragment_context(
                     ) && is_html_whitespace(&text);
 
                     if in_body
-                        && (!is_text_mode_element(&document, &open_elements)
+                        && (!is_text_mode_element(&document, &open_elements, scripting_enabled)
                             || current_element_is(&document, &open_elements, "plaintext"))
                         && !whitespace_in_table
                     {
@@ -1059,6 +1068,33 @@ fn parse_tokens_with_fragment_context(
 
                 let is_html_fragment_context = fragment_context_node == Some(html)
                     && structure.is_some_and(|state| state.materialize_head_body);
+
+                if is_in_head_noscript(&document, &open_elements, scripting_enabled) {
+                    match name.as_str() {
+                        "html" => {}
+                        "head" | "noscript" => continue,
+                        "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style" => {
+                            let id = document.create_element(&name, attributes);
+                            insert_node_at_appropriate_place(
+                                &mut document,
+                                &open_elements,
+                                id,
+                                fragment_context_node,
+                            );
+
+                            if !is_void_element(&name) {
+                                open_elements.push(id);
+                            }
+
+                            continue;
+                        }
+                        _ => {
+                            // Leave the in-head-noscript mode and reprocess
+                            // this token using the ordinary head/body rules.
+                            open_elements.pop();
+                        }
+                    }
+                }
 
                 if fragment_context_node.is_none() && (after_frameset || after_after_frameset) {
                     match name.as_str() {
@@ -1854,6 +1890,20 @@ fn parse_tokens_with_fragment_context(
                 let is_html_fragment_context = fragment_context_node == Some(html)
                     && structure.is_some_and(|state| state.materialize_head_body);
 
+                if is_in_head_noscript(&document, &open_elements, scripting_enabled) {
+                    match name.as_str() {
+                        "noscript" => {
+                            open_elements.pop();
+                            continue;
+                        }
+                        "br" => {
+                            // Leave head-noscript and reprocess </br> using the ordinary in-body end-tag rules.
+                            open_elements.pop();
+                        }
+                        _ => continue,
+                    }
+                }
+
                 if name == "frameset"
                     && current_node_is_synthetic_fragment_context(
                         &document,
@@ -2477,6 +2527,17 @@ pub fn parse_fragment_native(
     namespace: katz_dom::ElementNamespace,
     context_tag: &str,
 ) -> Document {
+    parse_fragment_native_with_scripting(input, namespace, context_tag, true)
+}
+
+/// Parse a fragment using the native parser and an explicit scripting setting.
+#[cfg(any(test, feature = "native-fragment-test"))]
+pub fn parse_fragment_native_with_scripting(
+    input: &str,
+    namespace: katz_dom::ElementNamespace,
+    context_tag: &str,
+    scripting_enabled: bool,
+) -> Document {
     let mut tag = context_tag.trim().to_ascii_lowercase();
 
     if tag.is_empty()
@@ -2497,12 +2558,26 @@ pub fn parse_fragment_native(
         tag_name: &tag,
     };
 
-    let tokens = tokenize_with_context(input, Some(context));
-    parse_tokens_with_fragment_context(tokens, Some(context))
+    let tokens = tokenize_with_context_and_scripting(input, Some(context), scripting_enabled);
+    parse_tokens_with_fragment_context_and_scripting(tokens, Some(context), scripting_enabled)
 }
 
 pub fn parse_fragment(input: &str, context_tag: &str) -> Document {
     parse_fragment_in_namespace(input, katz_dom::ElementNamespace::Html, context_tag)
+}
+
+/// Parse fragment contents using HTML context and an explicit scripting setting.
+pub fn parse_fragment_with_scripting(
+    input: &str,
+    context_tag: &str,
+    scripting_enabled: bool,
+) -> Document {
+    parse_fragment_in_namespace_with_scripting(
+        input,
+        katz_dom::ElementNamespace::Html,
+        context_tag,
+        scripting_enabled,
+    )
 }
 
 /// Parse fragment contents using an explicit context namespace.
@@ -2510,6 +2585,16 @@ pub fn parse_fragment_in_namespace(
     input: &str,
     namespace: katz_dom::ElementNamespace,
     context_tag: &str,
+) -> Document {
+    parse_fragment_in_namespace_with_scripting(input, namespace, context_tag, true)
+}
+
+/// Parse fragment contents using an explicit namespace and scripting setting.
+pub fn parse_fragment_in_namespace_with_scripting(
+    input: &str,
+    namespace: katz_dom::ElementNamespace,
+    context_tag: &str,
+    scripting_enabled: bool,
 ) -> Document {
     let mut tag = context_tag.trim().to_ascii_lowercase();
 
@@ -2552,7 +2637,7 @@ pub fn parse_fragment_in_namespace(
         fragment_wrapper(&tag, namespace, &marker, &table_marker);
 
     let wrapped = format!("{prefix}{opening}{input}{closing}{suffix}");
-    let mut document = parse(&wrapped);
+    let mut document = parse_with_scripting(&wrapped, scripting_enabled);
     let root = document.root();
 
     let context =
@@ -4494,26 +4579,50 @@ fn reconstruct_active_formatting_elements(
     }
 }
 
-fn is_text_mode_element(document: &Document, open_elements: &[NodeId]) -> bool {
-    open_elements
-        .last()
-        .and_then(|id| document.get(*id))
-        .and_then(|node| node.element())
-        .is_some_and(|element| {
-            matches!(
-                element.tag_name.as_str(),
-                "script"
-                    | "style"
-                    | "title"
-                    | "textarea"
-                    | "xmp"
-                    | "iframe"
-                    | "noembed"
-                    | "noframes"
-                    | "noscript"
-                    | "plaintext"
-            )
-        })
+fn is_text_mode_element(
+    document: &Document,
+    open_elements: &[NodeId],
+    scripting_enabled: bool,
+) -> bool {
+    let Some(current) = open_elements.last().copied() else {
+        return false;
+    };
+
+    let Some(element) = document.get(current).and_then(|node| node.element()) else {
+        return false;
+    };
+
+    if element.namespace != katz_dom::ElementNamespace::Html {
+        return false;
+    }
+
+    if element.tag_name == "noscript" {
+        return scripting_enabled;
+    }
+
+    matches!(
+        element.tag_name.as_str(),
+        "script"
+            | "style"
+            | "title"
+            | "textarea"
+            | "xmp"
+            | "iframe"
+            | "noembed"
+            | "noframes"
+            | "plaintext"
+    )
+}
+
+fn is_in_head_noscript(
+    document: &Document,
+    open_elements: &[NodeId],
+    scripting_enabled: bool,
+) -> bool {
+    !scripting_enabled
+        && open_elements.len() >= 2
+        && element_tag(document, open_elements[open_elements.len() - 1]) == Some("noscript")
+        && element_tag(document, open_elements[open_elements.len() - 2]) == Some("head")
 }
 
 fn is_special_element(document: &Document, id: NodeId) -> bool {
@@ -5419,7 +5528,10 @@ struct TokenizerContext<'a> {
 
 type ForeignStackEntry = (String, katz_dom::ElementNamespace, bool, bool);
 
-fn initial_tokenizer_text_mode(context: TokenizerContext<'_>) -> Option<(String, TextMode)> {
+fn initial_tokenizer_text_mode(
+    context: TokenizerContext<'_>,
+    scripting_enabled: bool,
+) -> Option<(String, TextMode)> {
     if context.namespace != katz_dom::ElementNamespace::Html {
         return None;
     }
@@ -5429,11 +5541,14 @@ fn initial_tokenizer_text_mode(context: TokenizerContext<'_>) -> Option<(String,
     let mode = match tag.as_str() {
         "title" | "textarea" => TextMode::Rcdata,
         "style" | "xmp" | "iframe" | "noembed" | "noframes" => TextMode::RawText,
+        "noscript" if scripting_enabled => TextMode::RawText,
         "script" => TextMode::ScriptData,
         "plaintext" => TextMode::PlainText,
         _ => return None,
     };
 
+    // A fragment context is not a start-tag token emitted by the tokenizer.
+    // In Script Data state there is therefore no appropriate end tag to match.
     let appropriate_end_tag = if matches!(mode, TextMode::ScriptData) {
         String::new()
     } else {
@@ -5889,16 +6004,27 @@ fn find_end_tag_end(chars: &[char], mut cursor: usize) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn tokenize(input: &str) -> Vec<Token> {
     tokenize_with_context(input, None)
 }
 
+#[cfg(test)]
 fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> Vec<Token> {
+    tokenize_with_context_and_scripting(input, context, true)
+}
+
+fn tokenize_with_context_and_scripting(
+    input: &str,
+    context: Option<TokenizerContext<'_>>,
+    scripting_enabled: bool,
+) -> Vec<Token> {
     let normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
     let chars: Vec<char> = normalized_input.chars().collect();
     let mut cursor = 0;
     let mut tokens = Vec::new();
-    let mut text_mode = context.and_then(initial_tokenizer_text_mode);
+    let mut text_mode =
+        context.and_then(|context| initial_tokenizer_text_mode(context, scripting_enabled));
 
     // (lowercase tag name, is SVG namespace, is HTML integration point)
     use katz_dom::ElementNamespace;
@@ -6197,6 +6323,7 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
                         }
 
                         "script" => Some((name.clone(), TextMode::ScriptData)),
+                        "noscript" if scripting_enabled => Some((name.clone(), TextMode::RawText)),
                         "plaintext" => Some((name.clone(), TextMode::PlainText)),
 
                         _ => None,
@@ -7406,7 +7533,7 @@ mod fragment_tokenizer_context_tests {
             )]
         );
 
-        assert!(initial_tokenizer_text_mode(context).is_none());
+        assert!(initial_tokenizer_text_mode(context, true).is_none());
     }
 
     #[test]
@@ -7421,7 +7548,7 @@ mod fragment_tokenizer_context_tests {
             vec![("mi".to_owned(), ElementNamespace::MathMl, false, true,)]
         );
 
-        assert!(initial_tokenizer_text_mode(context).is_none());
+        assert!(initial_tokenizer_text_mode(context, true).is_none());
     }
 }
 

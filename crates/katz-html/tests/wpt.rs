@@ -8,7 +8,7 @@ struct FixtureCase {
     input: String,
     expected_tree: String,
     fragment_context: Option<String>,
-    unsupported: Option<String>,
+    scripting_enabled: bool,
 }
 
 #[test]
@@ -73,19 +73,13 @@ fn compares_wpt_tree_construction_fixtures() {
         for (case_index, case) in cases.iter().enumerate() {
             total += 1;
 
-            if let Some(reason) = &case.unsupported {
+            if fixture_requires_script_execution(filename) {
                 skipped += 1;
                 file_skipped += 1;
-
-                if diagnostics.len() < 100 {
-                    diagnostics.push(format!(
-                        "SKIPPED {filename} case {}: {} ({})",
-                        case_index + 1,
-                        case.description,
-                        reason
-                    ));
-                }
-
+                println!(
+                    "SKIPPED {filename} case {}: expected tree requires JavaScript execution",
+                    case_index + 1
+                );
                 continue;
             }
 
@@ -170,6 +164,18 @@ fn compares_wpt_tree_construction_fixtures() {
     );
 }
 
+// These WPT fixtures expect script execution and live DOM mutation.
+// The parser currently tests scripting modes but does not execute JavaScript.
+fn fixture_requires_script_execution(filename: &str) -> bool {
+    matches!(
+        filename,
+        "scripted_adoption01.dat"
+            | "scripted_ark.dat"
+            | "scripted_foster01.dat"
+            | "scripted_webkit01.dat"
+    )
+}
+
 fn parse_fixture_case(case: &FixtureCase, use_native_fragment_parser: bool) -> Document {
     #[cfg(not(feature = "native-fragment-test"))]
     let _ = use_native_fragment_parser;
@@ -184,17 +190,19 @@ fn parse_fixture_case(case: &FixtureCase, use_native_fragment_parser: bool) -> D
 
                     #[cfg(feature = "native-fragment-test")]
                     if use_native_fragment_parser {
-                        return katz_html::parse_fragment_native(
+                        return katz_html::parse_fragment_native_with_scripting(
                             &case.input,
                             katz_dom::ElementNamespace::Svg,
                             context_tag,
+                            case.scripting_enabled,
                         );
                     }
 
-                    katz_html::parse_fragment_in_namespace(
+                    katz_html::parse_fragment_in_namespace_with_scripting(
                         &case.input,
                         katz_dom::ElementNamespace::Svg,
                         context_tag,
+                        case.scripting_enabled,
                     )
                 }
 
@@ -203,36 +211,43 @@ fn parse_fixture_case(case: &FixtureCase, use_native_fragment_parser: bool) -> D
 
                     #[cfg(feature = "native-fragment-test")]
                     if use_native_fragment_parser {
-                        return katz_html::parse_fragment_native(
+                        return katz_html::parse_fragment_native_with_scripting(
                             &case.input,
                             katz_dom::ElementNamespace::MathMl,
                             context_tag,
+                            case.scripting_enabled,
                         );
                     }
 
-                    katz_html::parse_fragment_in_namespace(
+                    katz_html::parse_fragment_in_namespace_with_scripting(
                         &case.input,
                         katz_dom::ElementNamespace::MathMl,
                         context_tag,
+                        case.scripting_enabled,
                     )
                 }
 
                 _ => {
                     #[cfg(feature = "native-fragment-test")]
                     if use_native_fragment_parser {
-                        return katz_html::parse_fragment_native(
+                        return katz_html::parse_fragment_native_with_scripting(
                             &case.input,
                             katz_dom::ElementNamespace::Html,
                             context,
+                            case.scripting_enabled,
                         );
                     }
 
-                    katz_html::parse_fragment(&case.input, context)
+                    katz_html::parse_fragment_with_scripting(
+                        &case.input,
+                        context,
+                        case.scripting_enabled,
+                    )
                 }
             }
         }
 
-        None => katz_html::parse(&case.input),
+        None => katz_html::parse_with_scripting(&case.input, case.scripting_enabled),
     }
 }
 
@@ -291,7 +306,7 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
             index += 1;
         }
 
-        let mut unsupported = None;
+        let mut scripting_enabled = true;
         let mut fragment_context = None;
         let mut expected_lines = Vec::new();
         let mut found_document = false;
@@ -315,8 +330,13 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
                     }
                 }
 
-                "#script-off" | "#script-on" => {
-                    unsupported = Some("WPT scripting-mode control is not implemented".to_owned());
+                "#script-off" => {
+                    scripting_enabled = false;
+                    index += 1;
+                }
+
+                "#script-on" => {
+                    scripting_enabled = true;
                     index += 1;
                 }
 
@@ -370,7 +390,7 @@ fn parse_fixture_file(source: &str) -> Vec<FixtureCase> {
                 input,
                 expected_tree: expected_lines.join("\n"),
                 fragment_context,
-                unsupported,
+                scripting_enabled,
             });
         }
     }
@@ -388,6 +408,32 @@ fn fixture_parser_preserves_blank_lines_inside_multiline_text_nodes() {
         cases[0].expected_tree,
         "| <html>\n|   <body>\n|     \"\n\n\""
     );
+}
+
+#[test]
+fn fixture_parser_records_scripting_mode_per_case() {
+    let source = "#data\nx\n#errors\n#script-off\n#document\n| <html>\n\n\
+                  #data\ny\n#errors\n#script-on\n#document\n| <html>\n\n\
+                  #data\nz\n#errors\n#document\n| <html>\n";
+
+    let cases = parse_fixture_file(source);
+
+    assert_eq!(cases.len(), 3);
+    assert!(!cases[0].scripting_enabled);
+    assert!(cases[1].scripting_enabled);
+    assert!(cases[2].scripting_enabled);
+}
+
+#[test]
+fn script_execution_fixture_filter_is_explicit() {
+    assert!(fixture_requires_script_execution("scripted_adoption01.dat"));
+    assert!(fixture_requires_script_execution("scripted_ark.dat"));
+    assert!(fixture_requires_script_execution("scripted_foster01.dat"));
+    assert!(fixture_requires_script_execution("scripted_webkit01.dat"));
+
+    assert!(!fixture_requires_script_execution("noscript01.dat"));
+    assert!(!fixture_requires_script_execution("tests16.dat"));
+    assert!(!fixture_requires_script_execution("scriptdata01.dat"));
 }
 
 fn is_metadata_marker(line: &str) -> bool {
