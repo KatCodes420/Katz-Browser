@@ -533,6 +533,7 @@ fn parse_tokens_with_fragment_context(
     let mut after_frameset = false;
     let mut after_after_frameset = false;
     let mut after_head = false;
+    let mut quirks_mode = true;
     let mut temporary_head_element: Option<String> = None;
     let mut template_stack: Vec<TemplateFrame> = Vec::new();
 
@@ -578,6 +579,12 @@ fn parse_tokens_with_fragment_context(
                 });
 
                 if structure.is_none() && !already_has_doctype {
+                    quirks_mode = doctype_uses_quirks_mode(
+                        &name,
+                        public_identifier.as_deref(),
+                        system_identifier.as_deref(),
+                        force_quirks,
+                    );
                     let id = document.create_document_type_with_identifiers(
                         name,
                         public_identifier,
@@ -1603,7 +1610,9 @@ fn parse_tokens_with_fragment_context(
                         close_paragraph_if_in_button_scope(&document, &mut open_elements);
                     }
 
-                    if start_tag_closes_paragraph(&name) {
+                    if start_tag_closes_paragraph(&name)
+                        && !(name == "table" && quirks_mode && fragment_context_node.is_none())
+                    {
                         close_paragraph_if_in_button_scope(&document, &mut open_elements);
                     }
 
@@ -2250,9 +2259,13 @@ fn parse_tokens_with_fragment_context(
                     }
 
                     if find_in_button_scope(&document, &open_elements, "p").is_none() {
-                        let parent = *open_elements.last().unwrap_or(&body);
                         let paragraph = document.create_element("p", Vec::new());
-                        append(&mut document, parent, paragraph);
+                        insert_node_at_appropriate_place(
+                            &mut document,
+                            &open_elements,
+                            paragraph,
+                            fragment_context_node,
+                        );
                         open_elements.push(paragraph);
                     }
 
@@ -5092,6 +5105,74 @@ fn close_paragraph_if_in_button_scope(document: &Document, open_elements: &mut V
         // stack. The DOM nodes themselves remain in their existing tree.
         open_elements.truncate(position);
     }
+}
+
+fn doctype_uses_quirks_mode(
+    name: &str,
+    public_identifier: Option<&str>,
+    system_identifier: Option<&str>,
+    force_quirks: bool,
+) -> bool {
+    if force_quirks || !name.eq_ignore_ascii_case("html") {
+        return true;
+    }
+
+    let public_id = public_identifier.unwrap_or_default().to_ascii_lowercase();
+
+    // Legacy public identifiers that select full quirks mode.
+    const QUIRKS_PUBLIC_IDS: &[&str] = &[
+        "+//silmaril//dtd html pro v0r11 19970101//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+        "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//ietf//dtd html 2.0 level 1//",
+        "-//ietf//dtd html 2.0 level 2//",
+        "-//ietf//dtd html 2.0 strict level 1//",
+        "-//ietf//dtd html 2.0 strict level 2//",
+        "-//ietf//dtd html 2.0 strict//",
+        "-//ietf//dtd html 2.0//",
+        "-//ietf//dtd html 2.1e//",
+        "-//ietf//dtd html 3.0//",
+        "-//ietf//dtd html 3.2 final//",
+        "-//w3c//dtd html 3 1995-03-24//",
+        "-//w3c//dtd html 3.2 draft//",
+        "-//w3c//dtd html 3.2 final//",
+        "-//w3c//dtd html 3.2//",
+        "-//w3c//dtd html 3.2s draft//",
+        "-//w3c//dtd html 4.0 frameset//",
+        "-//w3c//dtd html 4.0 transitional//",
+        "-//w3c//dtd html experimental 19960712//",
+        "-//w3c//dtd html experimental 970421//",
+        "-//w3c//dtd w3 html//",
+        "-//w3o//dtd w3 html 3.0//",
+        "-//w3o//dtd w3 html strict 3.0//",
+        "-//webtechs//dtd mozilla html 2.0//",
+        "-//webtechs//dtd mozilla html//",
+        "-/w3c/dtd html 4.0 transitional/en",
+        "html",
+    ];
+
+    if QUIRKS_PUBLIC_IDS.contains(&public_id.as_str())
+        || public_id.starts_with("-//w3c//dtd html 3.2")
+    {
+        return true;
+    }
+
+    // This historical system identifier independently selects quirks mode.
+    if system_identifier == Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+        return true;
+    }
+
+    // HTML 4.01 Transitional and Frameset without a system identifier.
+    if system_identifier.is_none()
+        && matches!(
+            public_id.as_str(),
+            "-//w3c//dtd html 4.01 frameset//en" | "-//w3c//dtd html 4.01 transitional//en"
+        )
+    {
+        return true;
+    }
+
+    false
 }
 
 fn start_tag_closes_paragraph(name: &str) -> bool {

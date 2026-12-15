@@ -306,3 +306,69 @@ fn whitespace_after_head_precedes_body_when_style_is_reopened() {
         &NodeKind::Text("ddd".into())
     );
 }
+
+#[test]
+fn missing_doctype_uses_quirks_mode_for_paragraph_table() {
+    let document = parse("<p><table></table>");
+    let body = body_element(&document);
+    let paragraph = child_element(&document, body, "p");
+
+    child_element(&document, paragraph, "table");
+    assert_eq!(document.get(body).unwrap().children().len(), 1);
+}
+
+#[test]
+fn legacy_doctypes_use_quirks_mode_for_paragraph_table() {
+    let inputs = [
+        "<!DOCTYPE html SYSTEM \"http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd\"><p><table>",
+        "<!DOCTYPE html PUBLIC \"html\"><p><table>",
+        "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2//EN\" \"http://www.w3.org/TR/html4/strict.dtd\"><p><table>",
+    ];
+
+    for input in inputs {
+        let document = parse(input);
+        let body = body_element(&document);
+        let paragraph = child_element(&document, body, "p");
+
+        child_element(&document, paragraph, "table");
+    }
+}
+
+#[test]
+fn html_doctype_closes_paragraph_before_table() {
+    let document = parse("<!DOCTYPE html><p><table></table>");
+    let body = body_element(&document);
+    let paragraph = child_element(&document, body, "p");
+
+    assert!(document.get(paragraph).unwrap().children().is_empty());
+    child_element(&document, body, "table");
+    assert_eq!(document.get(body).unwrap().children().len(), 2);
+}
+
+#[test]
+fn paragraph_end_tag_inside_table_foster_parents_implied_paragraph() {
+    let document = parse("<p><table></p>");
+    let body = body_element(&document);
+    let outer_paragraph = child_element(&document, body, "p");
+    let children = document.get(outer_paragraph).unwrap().children();
+
+    assert_eq!(children.len(), 2);
+    assert_eq!(
+        document
+            .get(children[0])
+            .unwrap()
+            .element()
+            .unwrap()
+            .tag_name,
+        "p"
+    );
+    assert_eq!(
+        document
+            .get(children[1])
+            .unwrap()
+            .element()
+            .unwrap()
+            .tag_name,
+        "table"
+    );
+}
