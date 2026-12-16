@@ -198,7 +198,6 @@ impl KatzDomRuntime {
             .parser_input
             .replace(Some(parser_input.clone()));
 
-        parser_input.begin_script();
         let evaluation = self.runtime.evaluate(&script_source);
 
         self.environment.parser_input.replace(previous_parser_input);
@@ -2782,6 +2781,157 @@ mod tests {
                 .evaluate(r#"document.body.getAttribute("replacement-script")"#)
                 .unwrap(),
             JsValue::String("ran".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("old-tail")"#)
+                .unwrap(),
+            JsValue::Null
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn nested_document_write_calls_preserve_parser_insertion_order() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.write(
+                        "<scr" + "ipt>" +
+                        "document.write('<span id=first>first</span>');" +
+                        "document.write('<scr' + 'ipt>document.write(\"<b id=deep>deep</b>\")</scr' + 'ipt>');" +
+                        "document.write('<span id=last>last</span>');" +
+                        "</scr" + "ipt>"
+                    );
+                    document.write("<p id=outer-tail>tail</p>");
+                </script><p id="original">original</p></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("first").nextSibling.tagName"#)
+                .unwrap(),
+            JsValue::String("SCRIPT".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("first").nextSibling.nextSibling.id"#)
+                .unwrap(),
+            JsValue::String("deep".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("deep").nextSibling.id"#)
+                .unwrap(),
+            JsValue::String("last".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("last").nextSibling.id"#)
+                .unwrap(),
+            JsValue::String("outer-tail".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("outer-tail").nextSibling.id"#)
+                .unwrap(),
+            JsValue::String("original".into())
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 3);
+        assert_eq!(report.executed, 3);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn document_close_remains_effective_in_nested_parser_scripts() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.open();
+                    document.write(
+                        "<html><body><scr" + "ipt>" +
+                        "document.write(\"<p id='late-after-close'>Late</p>\");" +
+                        "</scr" + "ipt>" +
+                        "<p id='already-written'>Visible</p></body></html>"
+                    );
+                    document.close();
+                </script><p id="old-tail">Discard this</p></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("already-written").textContent"#)
+                .unwrap(),
+            JsValue::String("Visible".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("late-after-close")"#)
+                .unwrap(),
+            JsValue::Null
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("old-tail")"#)
+                .unwrap(),
+            JsValue::Null
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn document_open_reopens_a_closed_stream_from_a_nested_script() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.open();
+                    document.write(
+                        "<html><body><scr" + "ipt>" +
+                        "document.open();" +
+                        "document.write('<p id=second-generation>Fresh</p>');" +
+                        "document.close();" +
+                        "</scr" + "ipt>" +
+                        "<p id=discarded-generation>Discard</p></body></html>"
+                    );
+                    document.close();
+                </script><p id="old-tail">Discard this</p></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("second-generation").textContent"#)
+                .unwrap(),
+            JsValue::String("Fresh".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("discarded-generation")"#)
+                .unwrap(),
+            JsValue::Null
         );
 
         assert_eq!(

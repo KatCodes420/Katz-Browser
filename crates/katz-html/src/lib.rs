@@ -6183,11 +6183,6 @@ impl ParserInput {
         self.write_closed.set(true);
     }
 
-    /// Enable writes while a new parser script is executing.
-    pub fn begin_script(&self) {
-        self.write_closed.set(false);
-    }
-
     /// Return the current parser-input generation.
     pub fn generation(&self) -> usize {
         self.generation.get()
