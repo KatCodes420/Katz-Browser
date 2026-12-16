@@ -9,10 +9,41 @@
 //!
 //! This is an initial HTTP(S) script loader, not a complete implementation of
 //! the Fetch standard. It does not yet implement HTTP authentication entries,
-//! client certificates, proxy configuration, HTTP caching, or a bounded
-//! asynchronous executor.
+//! client certificates, explicit proxy configuration, HTTP caching, or full
+//! SameSite and partitioned-cookie behavior.
+//!
+//! Hosts can connect it directly to Katz's runtime API:
+//!
+//! ```no_run
+//! use katz_core::KatzEngine;
+//! use katz_net::KatzNetworkLoader;
+//!
+//! let engine = KatzEngine::new();
+//! let loader = KatzNetworkLoader::new_shared().unwrap();
+//! let runtime = engine.parse_html_runtime_with_resource_loader(
+//!     "<script async src='/app.js'></script>",
+//!     Some("https://example.test/index.html".to_owned()),
+//!     loader,
+//! ).unwrap();
+//! ```
+//!
+//! The default pool has four workers and a queue for 64 pending requests.
+//! Create one loader per browser profile or storage context. Submission is
+//! nonblocking; a saturated queue rejects new requests instead of blocking
+//! the caller.
 
-use std::{collections::HashSet, fmt, io::Read, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    io::Read,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use katz_core::{
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
@@ -29,17 +60,139 @@ use reqwest::{
 use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_WORKER_COUNT: usize = 4;
+const DEFAULT_QUEUE_CAPACITY: usize = 64;
 const MAX_REDIRECTS: usize = 20;
 
 /// Blocking HTTP loader with a private in-memory cookie jar.
 ///
 /// Construct one instance per browser storage context. Cookies received by
 /// this instance are not shared with other loader instances.
+type NetworkJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Fixed worker set with a bounded queue of pending network requests.
+struct WorkerPool {
+    sender: Option<SyncSender<NetworkJob>>,
+    workers: Vec<JoinHandle<()>>,
+    worker_count: usize,
+    queue_capacity: usize,
+}
+
+impl WorkerPool {
+    fn new(worker_count: usize, queue_capacity: usize) -> Result<Self, ScriptResourceError> {
+        if worker_count == 0 || queue_capacity == 0 {
+            return Err(ScriptResourceError::Blocked(
+                "Network worker count and queue capacity must both be greater than zero".to_owned(),
+            ));
+        }
+
+        let (sender, receiver) = mpsc::sync_channel::<NetworkJob>(queue_capacity);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut workers = Vec::with_capacity(worker_count);
+
+        for index in 0..worker_count {
+            let worker_receiver = Arc::clone(&receiver);
+            let result = thread::Builder::new()
+                .name(format!("katz-net-{index}"))
+                .spawn(move || network_worker_loop(worker_receiver));
+
+            match result {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    drop(sender);
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    return Err(ScriptResourceError::Failed(format!(
+                        "Could not start network worker {index}: {error}"
+                    )));
+                }
+            }
+        }
+
+        Ok(Self {
+            sender: Some(sender),
+            workers,
+            worker_count,
+            queue_capacity,
+        })
+    }
+
+    fn submit(&self, job: NetworkJob) -> Result<(), ScriptResourceError> {
+        let Some(sender) = self.sender.as_ref() else {
+            return Err(ScriptResourceError::Failed(
+                "The network worker pool is shutting down".to_owned(),
+            ));
+        };
+
+        match sender.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(ScriptResourceError::Failed(format!(
+                "The network request queue is full (capacity {})",
+                self.queue_capacity
+            ))),
+            Err(TrySendError::Disconnected(_)) => Err(ScriptResourceError::Failed(
+                "The network worker pool is unavailable".to_owned(),
+            )),
+        }
+    }
+}
+
+fn run_worker_request<T>(
+    operation: impl FnOnce() -> Result<T, ScriptResourceError>,
+) -> Result<T, ScriptResourceError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).unwrap_or_else(|_| {
+        Err(ScriptResourceError::Failed(
+            "A network worker panicked while processing a request".to_owned(),
+        ))
+    })
+}
+
+fn network_worker_loop(receiver: Arc<Mutex<Receiver<NetworkJob>>>) {
+    loop {
+        let next_job = {
+            let receiver = match receiver.lock() {
+                Ok(receiver) => receiver,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            receiver.recv()
+        };
+
+        match next_job {
+            Ok(job) => {
+                // A completion callback must not permanently kill a worker
+                // if host callback code panics.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        // Closing the sender lets workers drain accepted jobs and then exit.
+        drop(self.sender.take());
+
+        let current_thread = thread::current().id();
+        for worker in self.workers.drain(..) {
+            if worker.thread().id() == current_thread {
+                // A completion callback may release the last loader handle
+                // from inside a worker. Never attempt to join ourselves.
+                drop(worker);
+            } else {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct KatzNetworkLoader {
     client: Client,
     cookies: Arc<Jar>,
     timeout: Duration,
+    workers: Arc<WorkerPool>,
 }
 
 impl fmt::Debug for KatzNetworkLoader {
@@ -47,26 +200,56 @@ impl fmt::Debug for KatzNetworkLoader {
         formatter
             .debug_struct("KatzNetworkLoader")
             .field("timeout", &self.timeout)
+            .field("worker_count", &self.workers.worker_count)
+            .field("queue_capacity", &self.workers.queue_capacity)
             .finish_non_exhaustive()
     }
 }
 
 impl KatzNetworkLoader {
-    /// Create a loader with a 20-second total request timeout.
+    /// Create a loader with default timeout, worker count, and queue capacity.
     pub fn new() -> Result<Self, ScriptResourceError> {
         Self::with_timeout(DEFAULT_TIMEOUT)
     }
 
-    /// Create a loader with a caller-selected total request timeout.
+    /// Construct a loader in the reference-counted form expected by KatzEngine.
+    ///
+    /// The returned trait object can be passed directly to
+    /// `parse_html_runtime_with_resource_loader` or
+    /// `new_dom_runtime_with_resource_loader`.
+    pub fn new_shared() -> Result<Rc<dyn ScriptResourceLoader>, ScriptResourceError> {
+        Ok(Rc::new(Self::new()?))
+    }
+
+    /// Create a loader with a caller-selected timeout and default worker limits.
     pub fn with_timeout(timeout: Duration) -> Result<Self, ScriptResourceError> {
+        Self::with_timeout_and_worker_limits(timeout, DEFAULT_WORKER_COUNT, DEFAULT_QUEUE_CAPACITY)
+    }
+
+    /// Create a loader with a caller-selected worker count and pending queue size.
+    pub fn with_worker_limits(
+        worker_count: usize,
+        queue_capacity: usize,
+    ) -> Result<Self, ScriptResourceError> {
+        Self::with_timeout_and_worker_limits(DEFAULT_TIMEOUT, worker_count, queue_capacity)
+    }
+
+    /// Create a loader with explicit timeout and worker-pool limits.
+    ///
+    /// `worker_count` is the maximum number of concurrent requests.
+    /// `queue_capacity` is the maximum number of additional pending requests.
+    /// Submission is nonblocking; a full queue returns an error.
+    pub fn with_timeout_and_worker_limits(
+        timeout: Duration,
+        worker_count: usize,
+        queue_capacity: usize,
+    ) -> Result<Self, ScriptResourceError> {
         if timeout.is_zero() {
             return Err(ScriptResourceError::Blocked(
                 "The network request timeout must be greater than zero".to_owned(),
             ));
         }
 
-        // Automatic redirects and ambient proxy discovery are disabled.
-        // A host-configured proxy can be added when proxy policy is explicit.
         let client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
@@ -78,10 +261,13 @@ impl KatzNetworkLoader {
                 ))
             })?;
 
+        let workers = Arc::new(WorkerPool::new(worker_count, queue_capacity)?);
+
         Ok(Self {
             client,
             cookies: Arc::new(Jar::default()),
             timeout,
+            workers,
         })
     }
 
@@ -297,16 +483,34 @@ impl ScriptResourceLoader for KatzNetworkLoader {
         self.fetch(request, options)
     }
 
-    // This first version completes immediately on the calling thread. It
-    // honors the options-aware API but is not yet a nonblocking executor.
+    fn start_load(
+        &self,
+        request: &ScriptResourceRequest,
+        completion: katz_core::ScriptResourceCompletion,
+    ) -> Result<(), ScriptResourceError> {
+        let loader = self.clone();
+        let request = request.clone();
+
+        self.workers.submit(Box::new(move || {
+            let result = run_worker_request(|| loader.load(&request));
+            completion(result);
+        }))
+    }
+
     fn start_load_with_options(
         &self,
         request: &ScriptResourceRequest,
         options: &ScriptResourceFetchOptions,
         completion: katz_core::ScriptResourceFetchCompletion,
     ) -> Result<(), ScriptResourceError> {
-        completion(self.fetch(request, options));
-        Ok(())
+        let loader = self.clone();
+        let request = request.clone();
+        let options = *options;
+
+        self.workers.submit(Box::new(move || {
+            let result = run_worker_request(|| loader.fetch(&request, &options));
+            completion(result);
+        }))
     }
 }
 
@@ -750,6 +954,303 @@ mod tests {
         let third = requests[2].to_ascii_lowercase();
         assert!(third.contains("\r\norigin: null\r\n"));
         assert!(!third.contains("\r\ncookie:"));
+    }
+
+    #[test]
+    fn start_load_with_options_completes_off_the_calling_thread() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/async.js")).unwrap();
+
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request_headers(&mut stream);
+            accepted_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let payload = response(
+                "200 OK",
+                "Content-Type: text/javascript\r\n",
+                "globalThis.asyncWorkerWorked = true;",
+            );
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let loader = KatzNetworkLoader::with_worker_limits(1, 1).unwrap();
+        let (completion_tx, completion_rx) = mpsc::channel();
+
+        loader
+            .start_load_with_options(
+                &test_request(&url, &url.origin().ascii_serialization(), 1024),
+                &ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::NoCors,
+                    credentials_mode: ScriptResourceCredentialsMode::Include,
+                },
+                Box::new(move |result| {
+                    let _ = completion_tx.send(result);
+                }),
+            )
+            .unwrap();
+
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        assert!(
+            matches!(completion_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "completion must not run while the worker is waiting for the response"
+        );
+
+        release_tx.send(()).unwrap();
+
+        let fetched = completion_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        server.join().unwrap();
+
+        assert_eq!(
+            fetched.response.body,
+            "globalThis.asyncWorkerWorked = true;"
+        );
+    }
+
+    #[test]
+    fn bounded_worker_queue_rejects_excess_requests_without_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/queued.js")).unwrap();
+
+        let (first_accepted_tx, first_accepted_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut first_stream, _) = listener.accept().unwrap();
+            let _ = read_request_headers(&mut first_stream);
+            first_accepted_tx.send(()).unwrap();
+            release_first_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+
+            let first_response = response("200 OK", "Content-Type: text/javascript\r\n", "first");
+            first_stream.write_all(first_response.as_bytes()).unwrap();
+            first_stream.flush().unwrap();
+            drop(first_stream);
+
+            let (mut second_stream, _) = listener.accept().unwrap();
+            let _ = read_request_headers(&mut second_stream);
+            let second_response = response("200 OK", "Content-Type: text/javascript\r\n", "second");
+            second_stream.write_all(second_response.as_bytes()).unwrap();
+            second_stream.flush().unwrap();
+        });
+
+        let loader = KatzNetworkLoader::with_worker_limits(1, 1).unwrap();
+        let request = test_request(&url, &url.origin().ascii_serialization(), 1024);
+        let options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+
+        let (first_tx, first_rx) = mpsc::channel();
+        loader
+            .start_load_with_options(
+                &request,
+                &options,
+                Box::new(move |result| {
+                    let _ = first_tx.send(result);
+                }),
+            )
+            .unwrap();
+
+        first_accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+
+        let (second_tx, second_rx) = mpsc::channel();
+        loader
+            .start_load_with_options(
+                &request,
+                &options,
+                Box::new(move |result| {
+                    let _ = second_tx.send(result);
+                }),
+            )
+            .unwrap();
+
+        let third_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let third_called_callback = Arc::clone(&third_called);
+
+        let rejected = loader.start_load_with_options(
+            &request,
+            &options,
+            Box::new(move |_| {
+                third_called_callback.store(true, Ordering::SeqCst);
+            }),
+        );
+
+        assert!(
+            matches!(
+                rejected,
+                Err(ScriptResourceError::Failed(message))
+                    if message.contains("queue is full")
+            ),
+            "the third request should be rejected when one worker and one queue slot are occupied"
+        );
+
+        release_first_tx.send(()).unwrap();
+
+        let first = first_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let second = second_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        server.join().unwrap();
+
+        assert_eq!(first.response.body, "first");
+        assert_eq!(second.response.body, "second");
+        assert!(!third_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_pool_runs_requests_concurrently() {
+        let first_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_address = first_listener.local_addr().unwrap();
+        let first_url = Url::parse(&format!("http://{first_address}/first.js")).unwrap();
+
+        let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_address = second_listener.local_addr().unwrap();
+        let second_url = Url::parse(&format!("http://{second_address}/second.js")).unwrap();
+
+        let (first_accepted_tx, first_accepted_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+
+        let first_server = thread::spawn(move || {
+            let (mut stream, _) = first_listener.accept().unwrap();
+            let _ = read_request_headers(&mut stream);
+            first_accepted_tx.send(()).unwrap();
+
+            release_first_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+
+            let payload = response(
+                "200 OK",
+                "Content-Type: text/javascript\r\n",
+                "first-worker",
+            );
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let (second_accepted_tx, second_accepted_rx) = mpsc::channel();
+
+        let second_server = thread::spawn(move || {
+            let (mut stream, _) = second_listener.accept().unwrap();
+            let _ = read_request_headers(&mut stream);
+            second_accepted_tx.send(()).unwrap();
+
+            let payload = response(
+                "200 OK",
+                "Content-Type: text/javascript\r\n",
+                "second-worker",
+            );
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let loader = KatzNetworkLoader::with_worker_limits(2, 1).unwrap();
+        let options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+
+        let (first_tx, first_rx) = mpsc::channel();
+        loader
+            .start_load_with_options(
+                &test_request(&first_url, &first_url.origin().ascii_serialization(), 1024),
+                &options,
+                Box::new(move |result| {
+                    let _ = first_tx.send(result);
+                }),
+            )
+            .unwrap();
+
+        first_accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+
+        let (second_tx, second_rx) = mpsc::channel();
+        loader
+            .start_load_with_options(
+                &test_request(
+                    &second_url,
+                    &second_url.origin().ascii_serialization(),
+                    1024,
+                ),
+                &options,
+                Box::new(move |result| {
+                    let _ = second_tx.send(result);
+                }),
+            )
+            .unwrap();
+
+        // The second server must receive its request while the first worker
+        // is deliberately blocked waiting for its response.
+        let second_started_concurrently = second_accepted_rx
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok();
+
+        release_first_tx.send(()).unwrap();
+
+        let first = first_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        let second = second_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+
+        assert!(
+            second_started_concurrently,
+            "the second request should start before the first response is released"
+        );
+        assert_eq!(first.response.body, "first-worker");
+        assert_eq!(second.response.body, "second-worker");
+    }
+
+    #[test]
+    fn worker_request_panics_become_completion_errors() {
+        let result: Result<(), ScriptResourceError> =
+            run_worker_request(|| panic!("simulated network worker panic"));
+
+        assert!(matches!(
+            result,
+            Err(ScriptResourceError::Failed(message))
+                if message.contains("worker panicked")
+        ));
+    }
+
+    #[test]
+    fn worker_pool_rejects_zero_limits() {
+        assert!(matches!(
+            KatzNetworkLoader::with_worker_limits(0, 1),
+            Err(ScriptResourceError::Blocked(_))
+        ));
+        assert!(matches!(
+            KatzNetworkLoader::with_worker_limits(1, 0),
+            Err(ScriptResourceError::Blocked(_))
+        ));
     }
 
     #[test]
