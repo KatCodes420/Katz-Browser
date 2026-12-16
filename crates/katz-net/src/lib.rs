@@ -784,6 +784,191 @@ mod tests {
     }
 
     #[test]
+    fn real_network_loader_executes_external_script_types_end_to_end() {
+        use katz_core::{JsValue, KatzEngine};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let base_url = format!("http://{address}/index.html");
+        let (async_started_tx, async_started_rx) = std::sync::mpsc::channel();
+        let (release_async_tx, release_async_rx) = std::sync::mpsc::channel();
+        let release_async_rx = Arc::new(Mutex::new(release_async_rx));
+
+        let captured_paths = Arc::new(Mutex::new(Vec::new()));
+        let server_paths = Arc::clone(&captured_paths);
+        let server_release = Arc::clone(&release_async_rx);
+
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            let accept_deadline = Instant::now() + Duration::from_secs(10);
+
+            while handlers.len() < 4 && Instant::now() < accept_deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("HTTP test server accept failed: {error}"),
+                };
+
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+
+                let request = read_request_headers(&mut stream);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_owned();
+
+                server_paths.lock().unwrap().push(path.clone());
+
+                let async_started_tx = async_started_tx.clone();
+                let release_async_rx = Arc::clone(&server_release);
+
+                handlers.push(thread::spawn(move || {
+                    if path == "/async.js" {
+                        let _ = async_started_tx.send(());
+                        let _ = release_async_rx.lock().unwrap().recv();
+                    }
+
+                    let script_body = match path.as_str() {
+                        "/blocking.js" => {
+                            r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "-blocking";"#
+                        }
+                        "/defer.js" => {
+                            r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "-defer";"#
+                        }
+                        "/module.js" => {
+                            r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "-module";"#
+                        }
+                        "/async.js" => {
+                            r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "-async";"#
+                        }
+                        _ => panic!("Unexpected script request path: {path}"),
+                    };
+
+                    let http_response =
+                        response("200 OK", "Content-Type: text/javascript\r\n", script_body);
+
+                    stream.write_all(http_response.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+
+            assert_eq!(
+                handlers.len(),
+                4,
+                "The browser did not request all four scripts"
+            );
+
+            for handler in handlers {
+                handler.join().expect("HTTP request handler panicked");
+            }
+        });
+
+        let loader = KatzNetworkLoader::new_shared().unwrap();
+        let html = r#"
+            <html>
+            <body>
+                <p id="output">start</p>
+                <script src="/blocking.js"></script>
+                <script defer src="/defer.js"></script>
+                <script type="module" src="/module.js"></script>
+                <script async src="/async.js"></script>
+            </body>
+            </html>
+        "#;
+
+        let mut browser = KatzEngine::new()
+            .parse_html_runtime_with_resource_loader(html, Some(base_url), loader)
+            .unwrap();
+
+        // Parsing must finish even though the async response is still held
+        // open by the test server.
+        async_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("async script request did not reach the HTTP server");
+
+        let parser_report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(parser_report.discovered, 4);
+        assert_eq!(
+            parser_report.executed,
+            3,
+            "Parser report: {parser_report:#?}; HTTP paths: {:?}",
+            captured_paths.lock().unwrap()
+        );
+        assert_eq!(parser_report.skipped, 0);
+        assert!(
+            parser_report.errors.is_empty(),
+            "Parser script errors: {:?}",
+            parser_report.errors
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("output").textContent"#)
+                .unwrap(),
+            JsValue::String("start-blocking-defer-module".into()),
+            "Blocking, defer, and module scripts should execute before the held async script"
+        );
+
+        // Let the real worker-thread HTTP request complete.
+        release_async_tx.send(()).unwrap();
+
+        // The network callback only queues the completion. JavaScript must
+        // execute when the runtime owner thread processes that queue.
+        let completion_deadline = Instant::now() + Duration::from_secs(5);
+        let async_report = loop {
+            let report = browser.process_async_script_completions();
+
+            if report.discovered != 0 || !report.errors.is_empty() {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < completion_deadline,
+                "Timed out waiting for async script completion"
+            );
+
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        assert_eq!(async_report.discovered, 1);
+        assert_eq!(async_report.executed, 1);
+        assert_eq!(async_report.skipped, 0);
+        assert!(
+            async_report.errors.is_empty(),
+            "Async script errors: {:?}",
+            async_report.errors
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("output").textContent"#)
+                .unwrap(),
+            JsValue::String("start-blocking-defer-module-async".into())
+        );
+
+        server.join().expect("HTTP test server panicked");
+
+        let mut paths = captured_paths.lock().unwrap().clone();
+        paths.sort_unstable();
+
+        assert_eq!(
+            paths,
+            vec!["/async.js", "/blocking.js", "/defer.js", "/module.js",]
+        );
+    }
+
+    #[test]
     fn cors_response_accepts_matching_origin() {
         let origin = "https://page.example.test";
         let (url, _, _, server) = spawn_server(vec![response(
