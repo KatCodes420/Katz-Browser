@@ -3,12 +3,26 @@
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
 use katz_html::ParserInput;
 use katz_js::{CallContext, HostObject};
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParserResourceKind {
+    Async,
+    Defer,
+}
+
+#[derive(Debug)]
+struct ParserResourceCompletionMessage {
+    script_index: usize,
+    kind: ParserResourceKind,
+    result: Result<ScriptResourceResponse, ScriptResourceError>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KatzEngine;
@@ -22,6 +36,9 @@ struct DomEnvironment {
     parser_input: RefCell<Option<ParserInput>>,
     attempted_scripts: RefCell<HashSet<NodeId>>,
     dynamic_script_report: RefCell<ScriptExecutionReport>,
+    deferred_scripts: RefCell<Vec<DeferredScript>>,
+    resource_completion_sender: Sender<ParserResourceCompletionMessage>,
+    resource_completion_receiver: RefCell<Receiver<ParserResourceCompletionMessage>>,
     scripting_enabled: bool,
     document_base_url: Option<String>,
     script_resource_loader: Option<Rc<dyn ScriptResourceLoader>>,
@@ -119,6 +136,13 @@ pub enum ScriptResourceError {
     TooLarge { limit: usize },
 }
 
+/// Completion callback for a host-managed external resource request.
+///
+/// The callback is `Send` so a host loader can transfer it to its own
+/// bounded worker pool or asynchronous runtime.
+pub type ScriptResourceCompletion =
+    Box<dyn FnOnce(Result<ScriptResourceResponse, ScriptResourceError>) + Send + 'static>;
+
 /// Trusted host-provided loader for external script resources.
 ///
 /// Implementations must enforce their own scheme, origin, redirect, timeout,
@@ -134,6 +158,25 @@ pub trait ScriptResourceLoader: std::fmt::Debug {
         &self,
         request: &ScriptResourceRequest,
     ) -> Result<ScriptResourceResponse, ScriptResourceError>;
+
+    /// Start loading a resource without requiring the caller to wait.
+    ///
+    /// Implementations may override this method to dispatch work to a bounded
+    /// host-managed executor. On `Ok(())`, the completion callback must be
+    /// invoked exactly once, either immediately or when the request finishes.
+    /// On `Err`, the callback must not be invoked.
+    ///
+    /// The default implementation is synchronous for compatibility with
+    /// existing loaders. It should be overridden by hosts that support
+    /// genuinely nonblocking async/defer resource loading.
+    fn start_load(
+        &self,
+        request: &ScriptResourceRequest,
+        completion: ScriptResourceCompletion,
+    ) -> Result<(), ScriptResourceError> {
+        completion(self.load(request));
+        Ok(())
+    }
 }
 
 /// A JavaScript runtime connected to one shared Katz DOM document.
@@ -160,7 +203,8 @@ impl KatzDomRuntime {
     /// trusted resource loader. Script failures are recorded without
     /// preventing later scripts from running.
     pub fn execute_inline_scripts(&mut self) -> Result<ScriptExecutionReport, JsError> {
-        if let Some(report) = self.parser_script_report.take() {
+        if let Some(mut report) = self.parser_script_report.take() {
+            self.drain_parser_resource_completions(None, &mut report, false);
             return Ok(report);
         }
 
@@ -229,6 +273,224 @@ impl KatzDomRuntime {
         Ok(report)
     }
 
+    fn start_parser_external_script_load(
+        &self,
+        src: &str,
+        script_index: usize,
+        kind: ParserResourceKind,
+    ) -> Result<(), JsError> {
+        let loader = self
+            .environment
+            .script_resource_loader
+            .as_ref()
+            .ok_or_else(|| {
+                JsError::Type("No external script resource loader is configured".into())
+            })?;
+
+        let request = ScriptResourceRequest {
+            src: src.to_owned(),
+            base_url: self.environment.document_base_url.clone(),
+            max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
+        };
+
+        let sender = self.environment.resource_completion_sender.clone();
+        let completion: ScriptResourceCompletion = Box::new(move |result| {
+            let _ = sender.send(ParserResourceCompletionMessage {
+                script_index,
+                kind,
+                result,
+            });
+        });
+
+        loader
+            .start_load(&request, completion)
+            .map_err(script_resource_error_to_js_error)
+    }
+
+    fn process_parser_resource_completion(
+        &mut self,
+        completion: ParserResourceCompletionMessage,
+        mut parser_document: Option<&mut Document>,
+        report: &mut ScriptExecutionReport,
+        count_async_discovered: bool,
+    ) {
+        let source_result = completion
+            .result
+            .map_err(script_resource_error_to_js_error)
+            .and_then(|response| {
+                validate_external_script_response(response, MAX_SCRIPT_RESOURCE_BYTES)
+            });
+
+        match completion.kind {
+            ParserResourceKind::Defer => {
+                let mut deferred_scripts = self.environment.deferred_scripts.borrow_mut();
+
+                if let Some(deferred) = deferred_scripts
+                    .iter_mut()
+                    .find(|script| script.script_index == completion.script_index)
+                {
+                    deferred.result = Some(source_result);
+                } else {
+                    report.errors.push(ScriptExecutionError {
+                        script_index: completion.script_index,
+                        error: JsError::Type(
+                            "Deferred script completed without a pending queue entry".into(),
+                        ),
+                    });
+                }
+            }
+            ParserResourceKind::Async => {
+                if count_async_discovered {
+                    report.discovered += 1;
+                }
+
+                let source = match source_result {
+                    Ok(source) => source,
+                    Err(error) => {
+                        report.errors.push(ScriptExecutionError {
+                            script_index: completion.script_index,
+                            error,
+                        });
+                        return;
+                    }
+                };
+
+                // Execute JavaScript only on the runtime/parser thread.
+                // During parsing, temporarily expose the parser's in-progress
+                // document; after parsing, the shared document is already final.
+                if let Some(document) = parser_document.as_mut() {
+                    let mut shared_document = self.environment.document.borrow_mut();
+                    std::mem::swap(&mut *shared_document, &mut **document);
+                }
+
+                // Async scripts never receive parser document.write access.
+                let previous_parser_input = self.environment.parser_input.replace(None);
+                let evaluation = self.runtime.evaluate(&source);
+                self.environment.parser_input.replace(previous_parser_input);
+
+                if let Some(document) = parser_document.as_mut() {
+                    let mut shared_document = self.environment.document.borrow_mut();
+                    std::mem::swap(&mut *shared_document, &mut **document);
+                }
+
+                match evaluation {
+                    Ok(_) => report.executed += 1,
+                    Err(error) => report.errors.push(ScriptExecutionError {
+                        script_index: completion.script_index,
+                        error,
+                    }),
+                }
+            }
+        }
+    }
+
+    fn drain_parser_resource_completions(
+        &mut self,
+        mut parser_document: Option<&mut Document>,
+        report: &mut ScriptExecutionReport,
+        count_async_discovered: bool,
+    ) {
+        loop {
+            let completion = self
+                .environment
+                .resource_completion_receiver
+                .borrow_mut()
+                .try_recv();
+
+            match completion {
+                Ok(completion) => self.process_parser_resource_completion(
+                    completion,
+                    parser_document.as_deref_mut(),
+                    report,
+                    count_async_discovered,
+                ),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn finish_deferred_scripts(&mut self, report: &mut ScriptExecutionReport) {
+        // Process any resources that completed at the final parser checkpoint.
+        self.drain_parser_resource_completions(None, report, false);
+
+        // A document with defer scripts waits for their resources, but async
+        // completions received during that wait still execute immediately.
+        loop {
+            let has_pending = self
+                .environment
+                .deferred_scripts
+                .borrow()
+                .iter()
+                .any(|script| script.result.is_none());
+
+            if !has_pending {
+                break;
+            }
+
+            let completion = self
+                .environment
+                .resource_completion_receiver
+                .borrow_mut()
+                .recv();
+
+            match completion {
+                Ok(completion) => {
+                    self.process_parser_resource_completion(completion, None, report, false)
+                }
+                Err(_) => {
+                    let mut deferred_scripts = self.environment.deferred_scripts.borrow_mut();
+
+                    for deferred in deferred_scripts.iter_mut() {
+                        if deferred.result.is_none() {
+                            deferred.result = Some(Err(JsError::Type(
+                                "Resource completion channel closed before deferred script finished"
+                                    .into(),
+                            )));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Drain async work that may have completed alongside the final defer.
+        self.drain_parser_resource_completions(None, report, false);
+
+        let deferred_scripts = std::mem::take(&mut *self.environment.deferred_scripts.borrow_mut());
+
+        // Deferred classic scripts execute in parser encounter order, not
+        // in resource completion order.
+        for deferred in deferred_scripts {
+            let source = match deferred.result {
+                Some(Ok(source)) => source,
+                Some(Err(error)) => {
+                    report.errors.push(ScriptExecutionError {
+                        script_index: deferred.script_index,
+                        error,
+                    });
+                    continue;
+                }
+                None => {
+                    report.errors.push(ScriptExecutionError {
+                        script_index: deferred.script_index,
+                        error: JsError::Type(
+                            "Deferred script finished without a resource result".into(),
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            match self.runtime.evaluate(&source) {
+                Ok(_) => report.executed += 1,
+                Err(error) => report.errors.push(ScriptExecutionError {
+                    script_index: deferred.script_index,
+                    error,
+                }),
+            }
+        }
+    }
+
     fn execute_parser_inline_script(
         &mut self,
         parser_document: &mut Document,
@@ -262,8 +524,51 @@ impl KatzDomRuntime {
             return;
         }
 
-        // Fetch external resources before exposing the parser's in-progress
-        // document to JavaScript. The loader never receives DOM capabilities.
+        let is_external = data.src.is_some();
+        let is_async = is_external && data.async_attribute;
+        let is_deferred = is_external && !is_async && data.defer_attribute;
+
+        if is_async {
+            let src = data.src.as_deref().expect("external script has src");
+            if let Err(error) =
+                self.start_parser_external_script_load(src, script_index, ParserResourceKind::Async)
+            {
+                report.errors.push(ScriptExecutionError {
+                    script_index,
+                    error,
+                });
+            }
+            return;
+        }
+
+        if is_deferred {
+            let src = data.src.as_deref().expect("external script has src");
+
+            self.environment
+                .deferred_scripts
+                .borrow_mut()
+                .push(DeferredScript {
+                    script_index,
+                    result: None,
+                });
+
+            if let Err(error) =
+                self.start_parser_external_script_load(src, script_index, ParserResourceKind::Defer)
+            {
+                if let Some(deferred) = self
+                    .environment
+                    .deferred_scripts
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|script| script.script_index == script_index)
+                {
+                    deferred.result = Some(Err(error));
+                }
+            }
+            return;
+        }
+
+        // Ordinary external classic scripts remain parser-blocking.
         let script_source = match data.src.as_deref() {
             Some(src) => match load_external_script_source(&self.environment, src) {
                 Ok(source) => source,
@@ -278,24 +583,24 @@ impl KatzDomRuntime {
             None => data.inline_source,
         };
 
-        // Temporarily expose the parser's in-progress document through the
-        // existing DOM host objects. Release the RefCell borrow before JS runs.
+        // Expose the parser's in-progress document to the script.
         {
             let mut shared_document = self.environment.document.borrow_mut();
             std::mem::swap(&mut *shared_document, parser_document);
         }
 
-        // Make parser input available only while this parser script runs.
-        let previous_parser_input = self
-            .environment
-            .parser_input
-            .replace(Some(parser_input.clone()));
+        // Async scripts must not receive the parser's document.write capability.
+        let previous_parser_input = self.environment.parser_input.replace(if is_async {
+            None
+        } else {
+            Some(parser_input.clone())
+        });
 
         let evaluation = self.runtime.evaluate(&script_source);
 
         self.environment.parser_input.replace(previous_parser_input);
 
-        // Restore the parser's document, including all mutations made by JS.
+        // Restore the parser's document, including mutations made by JS.
         {
             let mut shared_document = self.environment.document.borrow_mut();
             std::mem::swap(&mut *shared_document, parser_document);
@@ -319,6 +624,16 @@ impl KatzDomRuntime {
     /// Take the report for dynamically inserted scripts since the previous call.
     pub fn take_dynamic_script_report(&self) -> ScriptExecutionReport {
         std::mem::take(&mut *self.environment.dynamic_script_report.borrow_mut())
+    }
+
+    /// Process completed parser-inserted async resources after parsing.
+    ///
+    /// The embedding application should call this from its event loop whenever
+    /// the host loader signals that resources may have completed.
+    pub fn process_async_script_completions(&mut self) -> ScriptExecutionReport {
+        let mut report = ScriptExecutionReport::default();
+        self.drain_parser_resource_completions(None, &mut report, true);
+        report
     }
 
     pub fn js_runtime(&self) -> &JsRuntime {
@@ -416,22 +731,37 @@ impl KatzEngine {
         base_url: Option<String>,
         loader: Option<Rc<dyn ScriptResourceLoader>>,
     ) -> Result<KatzDomRuntime, JsError> {
-        let mut browser = self.dom_runtime(Document::new(), scripting_enabled, base_url, loader)?;
-        let mut script_report = ScriptExecutionReport::default();
+        let browser =
+            RefCell::new(self.dom_runtime(Document::new(), scripting_enabled, base_url, loader)?);
+        let script_report = RefCell::new(ScriptExecutionReport::default());
 
         let (parsed_document, parser_input) =
-            katz_html::parse_with_scripting_and_parser_handler_with_input(
+            katz_html::parse_with_scripting_and_parser_handler_with_input_and_checkpoint(
                 source,
                 scripting_enabled,
                 |parser_document, script_id, parser_input| {
+                    let mut browser = browser.borrow_mut();
+                    let mut report = script_report.borrow_mut();
                     browser.execute_parser_inline_script(
                         parser_document,
                         script_id,
                         parser_input,
-                        &mut script_report,
+                        &mut report,
+                    );
+                },
+                |parser_document, _| {
+                    let mut browser = browser.borrow_mut();
+                    let mut report = script_report.borrow_mut();
+                    browser.drain_parser_resource_completions(
+                        Some(parser_document),
+                        &mut report,
+                        false,
                     );
                 },
             );
+
+        let mut browser = browser.into_inner();
+        let mut script_report = script_report.into_inner();
 
         // An EOF-terminated parser script is already started even though it
         // never received an end tag and therefore never ran.
@@ -444,6 +774,11 @@ impl KatzEngine {
         }
 
         *browser.environment.document.borrow_mut() = parsed_document;
+
+        // Deferred scripts wait for their resources, then execute in
+        // encounter order. Async completions continue to run while waiting.
+        browser.finish_deferred_scripts(&mut script_report);
+
         browser.parser_script_report = Some(script_report);
 
         Ok(browser)
@@ -457,6 +792,7 @@ impl KatzEngine {
         script_resource_loader: Option<Rc<dyn ScriptResourceLoader>>,
     ) -> Result<KatzDomRuntime, JsError> {
         let root = document.root();
+        let (resource_completion_sender, resource_completion_receiver) = mpsc::channel();
         let events = Rc::new(EventRegistry {
             listeners: RefCell::new(HashMap::new()),
             next_listener_id: Cell::new(1),
@@ -469,6 +805,9 @@ impl KatzEngine {
             parser_input: RefCell::new(None),
             attempted_scripts: RefCell::new(HashSet::new()),
             dynamic_script_report: RefCell::new(ScriptExecutionReport::default()),
+            deferred_scripts: RefCell::new(Vec::new()),
+            resource_completion_sender,
+            resource_completion_receiver: RefCell::new(resource_completion_receiver),
             scripting_enabled,
             document_base_url,
             script_resource_loader,
@@ -521,10 +860,18 @@ fn collect_html_script_nodes(document: &Document) -> Vec<NodeId> {
     scripts
 }
 
+#[derive(Debug)]
+struct DeferredScript {
+    script_index: usize,
+    result: Option<Result<String, JsError>>,
+}
+
 struct ScriptElementData {
     connected: bool,
     src: Option<String>,
     classic_type: bool,
+    async_attribute: bool,
+    defer_attribute: bool,
     inline_source: String,
 }
 
@@ -552,12 +899,22 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         .find(|attribute| attribute.name == "type")
         .map(|attribute| attribute.value.as_str());
     let classic_type = is_classic_javascript_type(script_type);
+    let async_attribute = element
+        .attributes
+        .iter()
+        .any(|attribute| attribute.name == "async");
+    let defer_attribute = element
+        .attributes
+        .iter()
+        .any(|attribute| attribute.name == "defer");
     let inline_source = script_text_content(document, id)?;
 
     Ok(ScriptElementData {
         connected,
         src,
         classic_type,
+        async_attribute,
+        defer_attribute,
         inline_source,
     })
 }
@@ -578,10 +935,16 @@ fn load_external_script_source(environment: &DomEnvironment, src: &str) -> Resul
         .load(&request)
         .map_err(script_resource_error_to_js_error)?;
 
-    if response.body.len() > request.max_bytes {
+    validate_external_script_response(response, request.max_bytes)
+}
+
+fn validate_external_script_response(
+    response: ScriptResourceResponse,
+    max_bytes: usize,
+) -> Result<String, JsError> {
+    if response.body.len() > max_bytes {
         return Err(JsError::Type(format!(
-            "External script response exceeds the {}-byte limit",
-            request.max_bytes
+            "External script response exceeds the {max_bytes}-byte limit"
         )));
     }
 
@@ -2466,6 +2829,10 @@ fn dom_error(error: DomError) -> JsError {
 mod tests {
     use super::*;
 
+    type DelayedScriptCompletion =
+        std::sync::Arc<std::sync::Mutex<Option<ScriptResourceCompletion>>>;
+    type DelayedScriptRequests = Rc<RefCell<Vec<ScriptResourceRequest>>>;
+
     #[derive(Debug)]
     struct FakeScriptResourceLoader {
         resources: HashMap<String, ScriptResourceResponse>,
@@ -2507,6 +2874,59 @@ mod tests {
             content_type: content_type.to_owned(),
             final_url: None,
         }
+    }
+
+    struct DelayedScriptResourceLoader {
+        requests: Rc<RefCell<Vec<ScriptResourceRequest>>>,
+        completion: std::sync::Arc<std::sync::Mutex<Option<ScriptResourceCompletion>>>,
+    }
+
+    impl std::fmt::Debug for DelayedScriptResourceLoader {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("DelayedScriptResourceLoader")
+                .field("requests", &self.requests)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl ScriptResourceLoader for DelayedScriptResourceLoader {
+        fn load(
+            &self,
+            request: &ScriptResourceRequest,
+        ) -> Result<ScriptResourceResponse, ScriptResourceError> {
+            Err(ScriptResourceError::NotFound(request.src.clone()))
+        }
+
+        fn start_load(
+            &self,
+            request: &ScriptResourceRequest,
+            completion: ScriptResourceCompletion,
+        ) -> Result<(), ScriptResourceError> {
+            self.requests.borrow_mut().push(request.clone());
+
+            let mut pending = self.completion.lock().expect("completion lock poisoned");
+            assert!(pending.is_none(), "delayed test loader accepts one request");
+            *pending = Some(completion);
+
+            Ok(())
+        }
+    }
+
+    fn delayed_resource_loader() -> (
+        Rc<DelayedScriptResourceLoader>,
+        DelayedScriptCompletion,
+        DelayedScriptRequests,
+    ) {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let completion = std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        let loader = Rc::new(DelayedScriptResourceLoader {
+            requests: Rc::clone(&requests),
+            completion: std::sync::Arc::clone(&completion),
+        });
+
+        (loader, completion, requests)
     }
 
     #[test]
@@ -3210,6 +3630,218 @@ mod tests {
                 .evaluate("document.getElementById('output').textContent")
                 .unwrap(),
             JsValue::String("classic".into())
+        );
+    }
+
+    #[test]
+    fn parser_defer_scripts_execute_after_parsing_in_document_order() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/first.js".to_owned(),
+                fake_script_response(
+                    r#"document.getElementById("output").textContent = document.getElementById("later").textContent;"#,
+                    "text/javascript",
+                ),
+            ),
+            (
+                "/second.js".to_owned(),
+                fake_script_response(
+                    r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "second";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output"></p>
+                    <script src="/first.js" defer></script>
+                    <script src="/second.js" defer></script>
+                    <p id="later">parsed</p>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("parsedsecond".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].src, "/first.js");
+        assert_eq!(requests[1].src, "/second.js");
+    }
+
+    #[test]
+    fn parser_async_takes_precedence_over_defer_with_synchronous_loader() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([(
+            "/async.js".to_owned(),
+            fake_script_response(
+                r#"document.getElementById("output").textContent = "async";"#,
+                "text/javascript",
+            ),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output"></p>
+                    <script src="/async.js" async defer></script>
+                    <script>
+                        document.getElementById("output").textContent =
+                            document.getElementById("output").textContent + "inline";
+                    </script>
+                    <p id="later">parsed</p>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("asyncinline".into())
+        );
+
+        assert_eq!(requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn parser_async_script_executes_when_delayed_resource_completes_after_parsing() {
+        let engine = KatzEngine::new();
+        let (loader, completion, requests) = delayed_resource_loader();
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output">before</p>
+                    <script async src="/delayed.js"></script>
+                    <p id="later">parsed</p>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        assert_eq!(requests.borrow().len(), 1);
+        assert_eq!(requests.borrow()[0].src, "/delayed.js");
+
+        // Parsing has returned, but the host has not completed the request.
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("before".into())
+        );
+
+        let early_report = browser.process_async_script_completions();
+        assert_eq!(early_report.discovered, 0);
+        assert_eq!(early_report.executed, 0);
+        assert!(early_report.errors.is_empty());
+
+        // Simulate the host network layer completing the request later.
+        let callback = completion
+            .lock()
+            .expect("completion lock poisoned")
+            .take()
+            .expect("async completion callback should be pending");
+
+        callback(Ok(fake_script_response(
+            r#"document.getElementById("output").textContent = "async-complete";"#,
+            "text/javascript",
+        )));
+
+        let report = browser.process_async_script_completions();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("async-complete".into())
+        );
+    }
+
+    #[test]
+    fn parser_async_script_cannot_use_document_write_after_parsing() {
+        let engine = KatzEngine::new();
+        let (loader, completion, _) = delayed_resource_loader();
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output">unchanged</p>
+                    <script async src="/write.js"></script>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let callback = completion
+            .lock()
+            .expect("completion lock poisoned")
+            .take()
+            .expect("async completion callback should be pending");
+
+        callback(Ok(fake_script_response(
+            r#"document.write('<p id="injected">unexpected</p>');"#,
+            "text/javascript",
+        )));
+
+        let report = browser.process_async_script_completions();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('injected') === null")
+                .unwrap(),
+            JsValue::Boolean(true)
+        );
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("unchanged".into())
         );
     }
 

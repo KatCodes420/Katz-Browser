@@ -116,20 +116,44 @@ where
 pub fn parse_with_scripting_and_parser_handler_with_input<F>(
     input: &str,
     scripting_enabled: bool,
-    mut script_handler: F,
+    script_handler: F,
 ) -> (Document, ParserInput)
 where
     F: FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
 {
+    parse_with_scripting_and_parser_handler_with_input_and_checkpoint(
+        input,
+        scripting_enabled,
+        script_handler,
+        |_, _| {},
+    )
+}
+
+/// Parse a document with parser-script callbacks and token-boundary checkpoints.
+///
+/// The checkpoint runs before each token is processed and once more at EOF.
+/// It can be used by a host to process completed asynchronous resources on the
+/// parser thread while preserving the parser's in-progress document.
+pub fn parse_with_scripting_and_parser_handler_with_input_and_checkpoint<F, C>(
+    input: &str,
+    scripting_enabled: bool,
+    mut script_handler: F,
+    mut parser_checkpoint: C,
+) -> (Document, ParserInput)
+where
+    F: FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
+    C: FnMut(&mut Document, &ParserInput),
+{
     let tokens = Tokenizer::new(input, None, scripting_enabled);
     let parser_input = tokens.parser_input();
 
-    let document = parse_tokens_with_fragment_context_and_scripting(
+    let document = parse_tokens_with_fragment_context_and_scripting_with_checkpoint(
         tokens,
         None,
         scripting_enabled,
         &parser_input,
         &mut script_handler,
+        &mut parser_checkpoint,
     );
 
     (document, parser_input)
@@ -442,12 +466,32 @@ fn update_selectedcontent_after_parse(document: &mut Document) {
     }
 }
 
+#[cfg(any(test, feature = "native-fragment-test"))]
 fn parse_tokens_with_fragment_context_and_scripting(
     tokens: impl IntoIterator<Item = Token>,
     fragment_context: Option<TokenizerContext<'_>>,
     scripting_enabled: bool,
     parser_input: &ParserInput,
     script_handler: &mut dyn FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
+) -> Document {
+    let mut parser_checkpoint = |_: &mut Document, _: &ParserInput| {};
+    parse_tokens_with_fragment_context_and_scripting_with_checkpoint(
+        tokens,
+        fragment_context,
+        scripting_enabled,
+        parser_input,
+        script_handler,
+        &mut parser_checkpoint,
+    )
+}
+
+fn parse_tokens_with_fragment_context_and_scripting_with_checkpoint(
+    tokens: impl IntoIterator<Item = Token>,
+    fragment_context: Option<TokenizerContext<'_>>,
+    scripting_enabled: bool,
+    parser_input: &ParserInput,
+    script_handler: &mut dyn FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
+    parser_checkpoint: &mut dyn FnMut(&mut Document, &ParserInput),
 ) -> Document {
     let mut document = Document::new();
     let root = document.root();
@@ -656,6 +700,9 @@ fn parse_tokens_with_fragment_context_and_scripting(
     }
 
     for token in tokens {
+        // Process completed asynchronous work between parser tokens.
+        parser_checkpoint(&mut document, parser_input);
+
         let ignore_initial_line_feed_for_token =
             std::mem::replace(&mut ignore_initial_line_feed, false);
 
@@ -2536,6 +2583,10 @@ fn parse_tokens_with_fragment_context_and_scripting(
             }
         }
     }
+
+    // Give completed asynchronous scripts one final opportunity to run
+    // before parser EOF handling.
+    parser_checkpoint(&mut document, parser_input);
 
     // In the text insertion mode, EOF marks an open script as already
     // started and pops it; it does not execute the unfinished script.
