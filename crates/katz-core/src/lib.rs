@@ -29,6 +29,7 @@ struct ParserResourceCompletionMessage {
     script_index: usize,
     kind: ParserResourceKind,
     requested_url: Option<String>,
+    integrity: Option<String>,
     result: Result<ScriptResourceResponse, ScriptResourceError>,
 }
 
@@ -131,11 +132,13 @@ pub struct ScriptResourceResponse {
     /// Strictly UTF-8-decoded response body.
     ///
     /// Module loaders must reject invalid UTF-8 rather than replacing invalid
-    /// sequences. Import-map integrity is checked against these UTF-8 bytes.
+    /// sequences. Import-map and script-element integrity are checked against
+    /// these UTF-8 bytes.
     pub body: String,
     /// Response Content-Type, including any optional parameters.
     pub content_type: String,
-    /// Final URL after redirects, when applicable.
+    /// Final URL after redirects. Loaders must populate this when a redirect
+    /// occurred so integrity checks can validate the final response origin.
     pub final_url: Option<String>,
 }
 
@@ -164,6 +167,7 @@ pub type ScriptResourceCompletion =
 /// rather than buffering an oversized response.
 /// Successful response bodies must be decoded as strict UTF-8 without lossy
 /// replacement or text normalization. SRI verification hashes their UTF-8 bytes.
+/// For redirected responses, `final_url` must identify the final response URL.
 ///
 /// Katz checks the returned body size again as a defensive measure, but that
 /// post-load check cannot prevent allocations already performed by the loader.
@@ -263,7 +267,12 @@ impl KatzDomRuntime {
             self.environment.attempted_scripts.borrow_mut().insert(id);
 
             let script_source = match data.src.as_deref() {
-                Some(src) => match load_external_script_source(&self.environment, src) {
+                Some(src) => match load_external_script_source(
+                    &self.environment,
+                    src,
+                    data.integrity.as_deref(),
+                    None,
+                ) {
                     Ok(source) => source,
                     Err(error) => {
                         report.errors.push(ScriptExecutionError {
@@ -294,6 +303,7 @@ impl KatzDomRuntime {
         script_index: usize,
         kind: ParserResourceKind,
         base_url: Option<String>,
+        integrity: Option<String>,
     ) -> Result<(), JsError> {
         let loader = self
             .environment
@@ -308,7 +318,8 @@ impl KatzDomRuntime {
         let requested_url = if matches!(
             kind,
             ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
-        ) {
+        ) || has_sri_metadata(integrity.as_deref())
+        {
             Some(resolve_external_module_url(
                 src,
                 request_base_url.as_deref(),
@@ -329,6 +340,7 @@ impl KatzDomRuntime {
                 script_index,
                 kind,
                 requested_url,
+                integrity,
                 result,
             });
         });
@@ -369,6 +381,13 @@ impl KatzDomRuntime {
                         MAX_SCRIPT_RESOURCE_BYTES,
                     )?;
                 }
+
+                verify_script_element_integrity(
+                    &response,
+                    completion.integrity.as_deref(),
+                    completion.requested_url.as_deref(),
+                    self.environment.document_base_url.as_deref(),
+                )?;
 
                 Ok(response)
             });
@@ -653,6 +672,7 @@ impl KatzDomRuntime {
                         script_index,
                         ParserResourceKind::ModuleAsync,
                         Some(module_base_url.clone()),
+                        data.integrity.clone(),
                     ),
                     None => self
                         .environment
@@ -661,6 +681,7 @@ impl KatzDomRuntime {
                             script_index,
                             kind: ParserResourceKind::ModuleAsync,
                             requested_url: None,
+                            integrity: None,
                             result: Ok(ScriptResourceResponse {
                                 body: data.inline_source.clone(),
                                 content_type: "text/javascript".to_owned(),
@@ -707,6 +728,7 @@ impl KatzDomRuntime {
                         script_index,
                         ParserResourceKind::ModuleDefer,
                         Some(module_base_url.clone()),
+                        data.integrity.clone(),
                     ) {
                         if let Some(deferred) = self
                             .environment
@@ -730,6 +752,26 @@ impl KatzDomRuntime {
         }
 
         let is_external = data.src.is_some();
+        let classic_has_integrity = has_sri_metadata(data.integrity.as_deref());
+
+        let classic_base_url = if is_external && classic_has_integrity {
+            match effective_document_base_url(
+                parser_document,
+                self.environment.document_base_url.as_deref(),
+            ) {
+                Ok(base_url) => Some(base_url),
+                Err(error) => {
+                    report.errors.push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let is_async = is_external && data.async_attribute;
         let is_deferred = is_external && !is_async && data.defer_attribute;
 
@@ -739,7 +781,8 @@ impl KatzDomRuntime {
                 src,
                 script_index,
                 ParserResourceKind::Async,
-                None,
+                classic_base_url.clone(),
+                data.integrity.clone(),
             ) {
                 report.errors.push(ScriptExecutionError {
                     script_index,
@@ -765,7 +808,8 @@ impl KatzDomRuntime {
                 src,
                 script_index,
                 ParserResourceKind::Defer,
-                None,
+                classic_base_url.clone(),
+                data.integrity.clone(),
             ) {
                 if let Some(deferred) = self
                     .environment
@@ -782,7 +826,12 @@ impl KatzDomRuntime {
 
         // Ordinary external classic scripts remain parser-blocking.
         let script_source = match data.src.as_deref() {
-            Some(src) => match load_external_script_source(&self.environment, src) {
+            Some(src) => match load_external_script_source(
+                &self.environment,
+                src,
+                data.integrity.as_deref(),
+                classic_base_url.as_deref(),
+            ) {
                 Ok(source) => source,
                 Err(error) => {
                     report.errors.push(ScriptExecutionError {
@@ -1084,6 +1133,7 @@ struct DeferredScript {
 struct ScriptElementData {
     connected: bool,
     src: Option<String>,
+    integrity: Option<String>,
     classic_type: bool,
     module_type: bool,
     import_map_type: bool,
@@ -1110,6 +1160,11 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         .iter()
         .find(|attribute| attribute.name == "src")
         .map(|attribute| attribute.value.clone());
+    let integrity = element
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == "integrity")
+        .map(|attribute| attribute.value.clone());
     let script_type = element
         .attributes
         .iter()
@@ -1131,6 +1186,7 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
     Ok(ScriptElementData {
         connected,
         src,
+        integrity,
         classic_type,
         module_type,
         import_map_type,
@@ -1140,15 +1196,46 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
     })
 }
 
-fn load_external_script_source(environment: &DomEnvironment, src: &str) -> Result<String, JsError> {
+fn load_external_script_source(
+    environment: &Rc<DomEnvironment>,
+    src: &str,
+    integrity: Option<&str>,
+    effective_base_url: Option<&str>,
+) -> Result<String, JsError> {
     let loader = environment
         .script_resource_loader
         .as_ref()
         .ok_or_else(|| JsError::Type("No external script resource loader is configured".into()))?;
 
+    let has_integrity = has_sri_metadata(integrity);
+
+    let request_base_url = if has_integrity {
+        match effective_base_url {
+            Some(value) => Some(value.to_owned()),
+            None => {
+                let document = borrow_document(environment)?;
+                Some(effective_document_base_url(
+                    &document,
+                    environment.document_base_url.as_deref(),
+                )?)
+            }
+        }
+    } else {
+        environment.document_base_url.clone()
+    };
+
+    let requested_url = if has_integrity {
+        Some(resolve_external_module_url(
+            src,
+            request_base_url.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     let request = ScriptResourceRequest {
         src: src.to_owned(),
-        base_url: environment.document_base_url.clone(),
+        base_url: request_base_url,
         max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
     };
 
@@ -1156,15 +1243,24 @@ fn load_external_script_source(environment: &DomEnvironment, src: &str) -> Resul
         .load(&request)
         .map_err(script_resource_error_to_js_error)?;
 
-    validate_external_script_response(response, request.max_bytes)
+    let response = validate_external_script_response(response, request.max_bytes)?;
+
+    verify_script_element_integrity(
+        &response,
+        integrity,
+        requested_url.as_deref(),
+        environment.document_base_url.as_deref(),
+    )?;
+
+    Ok(response.body)
 }
 
 fn validate_external_script_response(
     response: ScriptResourceResponse,
     max_bytes: usize,
-) -> Result<String, JsError> {
+) -> Result<ScriptResourceResponse, JsError> {
     validate_external_script_response_metadata(&response, max_bytes)?;
-    Ok(response.body)
+    Ok(response)
 }
 
 fn validate_external_script_response_metadata(
@@ -1183,6 +1279,59 @@ fn validate_external_script_response_metadata(
         return Err(JsError::Type(format!(
             "Unsupported external script MIME type: {}",
             response.content_type
+        )));
+    }
+
+    Ok(())
+}
+
+fn has_sri_metadata(metadata: Option<&str>) -> bool {
+    metadata.is_some_and(|value| !parse_sri_metadata(value).is_empty())
+}
+
+fn same_origin_urls(left: &str, right: &str) -> bool {
+    match (Url::parse(left), Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.origin() == right.origin(),
+        _ => false,
+    }
+}
+
+fn verify_script_element_integrity(
+    response: &ScriptResourceResponse,
+    metadata: Option<&str>,
+    requested_url: Option<&str>,
+    document_url: Option<&str>,
+) -> Result<(), JsError> {
+    if !has_sri_metadata(metadata) {
+        return Ok(());
+    }
+
+    let metadata = metadata.expect("checked above");
+    let requested_url = requested_url.ok_or_else(|| {
+        JsError::Type("Unable to resolve the URL of an integrity-protected script".into())
+    })?;
+    let document_url = document_url.ok_or_else(|| {
+        JsError::Type(
+            "Subresource integrity requires a document URL to verify the response origin".into(),
+        )
+    })?;
+
+    let response_url = response.final_url.as_deref().unwrap_or(requested_url);
+
+    // Cross-origin SRI requires CORS validation. The current trusted loader
+    // API does not expose that result, so reject cross-origin requests and
+    // cross-origin redirect destinations rather than trusting the hash alone.
+    if !same_origin_urls(requested_url, document_url)
+        || !same_origin_urls(response_url, document_url)
+    {
+        return Err(JsError::Type(
+            "Subresource integrity requires a same-origin response; cross-origin CORS validation is unavailable".into(),
+        ));
+    }
+
+    if !verify_integrity_metadata(response.body.as_bytes(), metadata) {
+        return Err(JsError::Type(format!(
+            "Subresource integrity check failed for script '{requested_url}'"
         )));
     }
 
@@ -1917,18 +2066,21 @@ fn execute_dynamic_scripts(
         }
 
         let script_source = match data.src.as_deref() {
-            Some(src) => match load_external_script_source(environment, src) {
-                Ok(source) => source,
-                Err(error) => {
-                    environment.dynamic_script_report.borrow_mut().errors.push(
-                        ScriptExecutionError {
-                            script_index,
-                            error,
-                        },
-                    );
-                    continue;
+            Some(src) => {
+                match load_external_script_source(environment, src, data.integrity.as_deref(), None)
+                {
+                    Ok(source) => source,
+                    Err(error) => {
+                        environment.dynamic_script_report.borrow_mut().errors.push(
+                            ScriptExecutionError {
+                                script_index,
+                                error,
+                            },
+                        );
+                        continue;
+                    }
                 }
-            },
+            }
             None => data.inline_source,
         };
 
@@ -5814,6 +5966,207 @@ mod tests {
                 .evaluate("document.getElementById('output').textContent")
                 .unwrap(),
             JsValue::String("unchanged".into())
+        );
+    }
+
+    #[test]
+    fn parser_external_classic_script_integrity_blocks_tampered_response() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/pages/index.html".to_owned();
+
+        let good_body = r#"document.getElementById("output").textContent = "good";"#;
+        let bad_body = r#"document.getElementById("output").textContent = "bad";"#;
+        let metadata = test_sri_token("sha384", good_body.as_bytes());
+
+        let (loader, _) = fake_resource_loader([
+            (
+                "/good.js".to_owned(),
+                fake_script_response(good_body, "text/javascript"),
+            ),
+            (
+                "/bad.js".to_owned(),
+                fake_script_response(bad_body, "text/javascript"),
+            ),
+        ]);
+
+        let html = format!(
+            r#"
+            <html><body>
+                <p id="output"></p>
+                <script src="/good.js" integrity="{metadata}"></script>
+                <script src="/bad.js" integrity="{metadata}"></script>
+                <script>
+                    document.getElementById("output").textContent =
+                        document.getElementById("output").textContent + "later";
+                </script>
+            </body></html>
+            "#
+        );
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(&html, Some(base_url), loader)
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 3);
+        assert_eq!(report.executed, 2, "SRI errors: {:?}", report.errors);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            format!("{:?}", report.errors[0].error).contains("Subresource integrity check failed")
+        );
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("goodlater".into())
+        );
+    }
+
+    #[test]
+    fn parser_external_classic_script_integrity_rejects_cross_origin_response() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/index.html".to_owned();
+        let src = "https://cdn.example.test/external.js";
+        let body = r#"document.getElementById("output").textContent = "cross-origin-ran";"#;
+        let metadata = test_sri_token("sha256", body.as_bytes());
+
+        let (loader, _) = fake_resource_loader([(
+            src.to_owned(),
+            fake_script_response(body, "text/javascript"),
+        )]);
+
+        let html = format!(
+            r#"<html><body><p id="output"></p><script src="{src}" integrity="{metadata}"></script></body></html>"#
+        );
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(&html, Some(base_url), loader)
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(format!("{:?}", report.errors[0].error).contains("same-origin"));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String(String::new())
+        );
+    }
+
+    #[test]
+    fn parser_deferred_classic_script_integrity_blocks_tampered_response() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/index.html".to_owned();
+
+        let expected_body = r#"document.getElementById("output").textContent = "expected";"#;
+        let actual_body = r#"document.getElementById("output").textContent = "tampered";"#;
+        let metadata = test_sri_token("sha256", expected_body.as_bytes());
+
+        let (loader, _) = fake_resource_loader([(
+            "/deferred.js".to_owned(),
+            fake_script_response(actual_body, "text/javascript"),
+        )]);
+
+        let html = format!(
+            r#"<html><body><p id="output"></p><script defer src="/deferred.js" integrity="{metadata}"></script></body></html>"#
+        );
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(&html, Some(base_url), loader)
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            format!("{:?}", report.errors[0].error).contains("Subresource integrity check failed")
+        );
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String(String::new())
+        );
+    }
+
+    #[test]
+    fn dynamically_inserted_external_script_enforces_integrity() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/app/index.html".to_owned();
+        let body = r#"document.getElementById("output").textContent = "dynamic";"#;
+        let metadata = test_sri_token("sha512", body.as_bytes());
+
+        let (loader, _) = fake_resource_loader([(
+            "/dynamic-integrity.js".to_owned(),
+            fake_script_response(body, "application/javascript"),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                "<html><body><div id='host'></div><p id='output'></p></body></html>",
+                Some(base_url),
+                loader,
+            )
+            .unwrap();
+
+        let insertion = format!(
+            r#"
+            let script = document.createElement("script");
+            script.setAttribute("src", "/dynamic-integrity.js");
+            script.setAttribute("integrity", "{metadata}");
+            document.getElementById("host").appendChild(script);
+            "#
+        );
+
+        browser.evaluate(&insertion).unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("dynamic".into())
+        );
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn parser_module_entry_script_enforces_element_integrity() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/index.html".to_owned();
+
+        let expected_body = "export const entryValue = 1;";
+        let actual_body = "export const entryValue = 2;";
+        let metadata = test_sri_token("sha384", expected_body.as_bytes());
+
+        let (loader, _) = fake_resource_loader([(
+            "/entry.js".to_owned(),
+            fake_script_response(actual_body, "text/javascript"),
+        )]);
+
+        let html = format!(
+            r#"<html><body><script type="module" src="/entry.js" integrity="{metadata}"></script></body></html>"#
+        );
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(&html, Some(base_url), loader)
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            format!("{:?}", report.errors[0].error).contains("Subresource integrity check failed")
         );
     }
 
