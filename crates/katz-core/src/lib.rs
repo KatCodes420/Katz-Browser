@@ -198,6 +198,7 @@ impl KatzDomRuntime {
             .parser_input
             .replace(Some(parser_input.clone()));
 
+        parser_input.begin_script();
         let evaluation = self.runtime.evaluate(&script_source);
 
         self.environment.parser_input.replace(previous_parser_input);
@@ -606,6 +607,65 @@ impl HostObject for DomNode {
                 ))
             }
 
+            "open" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+
+                Ok(JsValue::native_function("open", move |_| {
+                    let parser_input = environment
+                        .parser_input
+                        .try_borrow()
+                        .map_err(|_| JsError::Type("Parser input is already borrowed".into()))?
+                        .clone()
+                        .ok_or_else(|| {
+                            JsError::Type(
+                                "document.open() is only available during parser script execution"
+                                    .into(),
+                            )
+                        })?;
+
+                    // Keep the Document root stable, but detach its old children.
+                    // Previously retained nodes remain valid detached DOM nodes.
+                    let root = {
+                        let mut document = borrow_document_mut(&environment)?;
+                        let root = document.root();
+                        let children = document
+                            .get(root)
+                            .map(|node| node.children().to_vec())
+                            .unwrap_or_default();
+
+                        for child in children {
+                            document.remove_child(root, child).map_err(|error| {
+                                JsError::Type(format!("document.open() failed: {error}"))
+                            })?;
+                        }
+
+                        root
+                    };
+
+                    parser_input.open();
+                    wrap_node(&environment, root)
+                }))
+            }
+            "close" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+
+                Ok(JsValue::native_function("close", move |_| {
+                    let parser_input = environment
+                        .parser_input
+                        .try_borrow()
+                        .map_err(|_| JsError::Type("Parser input is already borrowed".into()))?
+                        .clone()
+                        .ok_or_else(|| {
+                            JsError::Type(
+                                "document.close() is only available during parser script execution"
+                                    .into(),
+                            )
+                        })?;
+
+                    parser_input.close();
+                    Ok(JsValue::Undefined)
+                }))
+            }
             "write" if matches!(&kind, NodeKind::Document) => {
                 let environment = self.environment.clone();
 
@@ -2656,6 +2716,140 @@ mod tests {
         assert!(matches!(result, Err(JsError::Type(_))));
         assert_eq!(
             browser.evaluate(r#"document.body.textContent"#).unwrap(),
+            JsValue::String("Ready".into())
+        );
+    }
+
+    #[test]
+    fn document_open_replaces_the_document_and_discards_old_input() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><head><script>
+                    document.open();
+                    document.write("<!doctype html><html><head><title>Fresh</title></head><body><p id='replacement'>New document</p></body></html>");
+                    document.close();
+                </script></head><body><p id="old-tail">Old source</p></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("replacement").textContent"#)
+                .unwrap(),
+            JsValue::String("New document".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("old-tail")"#)
+                .unwrap(),
+            JsValue::Null
+        );
+
+        assert_eq!(
+            browser
+                .evaluate("document.documentElement.tagName")
+                .unwrap(),
+            JsValue::String("HTML".into())
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn scripts_in_a_document_open_replacement_execute_during_parsing() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.open();
+                    document.write(
+                        "<html><body><scr" + "ipt>" +
+                        "document.body.setAttribute('replacement-script', 'ran');" +
+                        "</scr" + "ipt></body></html>"
+                    );
+                    document.close();
+                </script><p id="old-tail">Discard this</p></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.body.getAttribute("replacement-script")"#)
+                .unwrap(),
+            JsValue::String("ran".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("old-tail")"#)
+                .unwrap(),
+            JsValue::Null
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn document_close_stops_additional_writes_from_the_current_script() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.open();
+                    document.write("<html><body><p id='before-close'>Visible</p></body></html>");
+                    document.close();
+                    document.write("<p id='after-close'>Ignored</p>");
+                </script><p id="old-tail">Discard this</p></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("before-close").textContent"#)
+                .unwrap(),
+            JsValue::String("Visible".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("after-close")"#)
+                .unwrap(),
+            JsValue::Null
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn document_open_and_close_are_rejected_outside_parser_execution() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime("<html><body><p>Ready</p></body></html>")
+            .unwrap();
+
+        assert!(matches!(
+            browser.evaluate("document.open()"),
+            Err(JsError::Type(_))
+        ));
+
+        assert!(matches!(
+            browser.evaluate("document.close()"),
+            Err(JsError::Type(_))
+        ));
+
+        assert_eq!(
+            browser.evaluate("document.body.textContent").unwrap(),
             JsValue::String("Ready".into())
         );
     }

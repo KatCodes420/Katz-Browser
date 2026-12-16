@@ -606,6 +606,41 @@ fn parse_tokens_with_fragment_context_and_scripting(
         });
     }
 
+    // A parser script can replace the active document. Reset every
+    // tree-builder mode before the tokenizer consumes the replacement input.
+    macro_rules! invoke_parser_script {
+        ($script_id:expr) => {{
+            let generation_before = parser_input.generation();
+            script_handler(&mut document, $script_id, parser_input);
+
+            let document_reopened = parser_input.generation() != generation_before;
+
+            if document_reopened {
+                structure = None;
+                open_elements = vec![root];
+                in_body = false;
+                before_head = true;
+
+                active_formatting_elements.clear();
+                form_element_pointer = None;
+                frameset_ok = true;
+
+                after_body = false;
+                after_after_body = false;
+                after_frameset = false;
+                after_after_frameset = false;
+                after_head = false;
+
+                quirks_mode = true;
+                ignore_initial_line_feed = false;
+                temporary_head_element = None;
+                template_stack.clear();
+            }
+
+            document_reopened
+        }};
+    }
+
     for token in tokens {
         let ignore_initial_line_feed_for_token =
             std::mem::replace(&mut ignore_initial_line_feed, false);
@@ -2139,7 +2174,10 @@ fn parse_tokens_with_fragment_context_and_scripting(
                     handle_generic_end_tag(&document, &mut open_elements, &name);
 
                     if let Some(script_id) = parser_script {
-                        script_handler(&mut document, script_id, parser_input);
+                        // Do not restore the old head stack after document.open().
+                        if invoke_parser_script!(script_id) {
+                            continue;
+                        }
                     }
 
                     temporary_head_element = None;
@@ -2479,7 +2517,7 @@ fn parse_tokens_with_fragment_context_and_scripting(
                 handle_generic_end_tag(&document, &mut open_elements, &name);
 
                 if let Some(script_id) = parser_script {
-                    script_handler(&mut document, script_id, parser_input);
+                    invoke_parser_script!(script_id);
                 }
             }
         }
@@ -6098,12 +6136,14 @@ pub struct ParserInput {
     chars: Rc<RefCell<Vec<char>>>,
     cursor: Rc<Cell<usize>>,
     insertion_offset: Rc<Cell<usize>>,
+    generation: Rc<Cell<usize>>,
+    write_closed: Rc<Cell<bool>>,
 }
 
 impl ParserInput {
     /// Insert markup at the tokenizer's current position.
     pub fn insert(&self, input: &str) {
-        if input.is_empty() {
+        if self.write_closed.get() || input.is_empty() {
             return;
         }
 
@@ -6124,10 +6164,39 @@ impl ParserInput {
         self.insertion_offset
             .set(offset.saturating_add(inserted_len));
     }
+
+    /// Start a replacement document stream and discard the old unread input.
+    pub fn open(&self) {
+        {
+            let mut chars = self.chars.borrow_mut();
+            let cursor = self.cursor.get().min(chars.len());
+            chars.truncate(cursor);
+        }
+
+        self.insertion_offset.set(0);
+        self.write_closed.set(false);
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    /// Close writes for the currently executing parser script.
+    pub fn close(&self) {
+        self.write_closed.set(true);
+    }
+
+    /// Enable writes while a new parser script is executing.
+    pub fn begin_script(&self) {
+        self.write_closed.set(false);
+    }
+
+    /// Return the current parser-input generation.
+    pub fn generation(&self) -> usize {
+        self.generation.get()
+    }
 }
 
 struct Tokenizer {
     input: ParserInput,
+    observed_generation: usize,
     text_mode: Option<(String, TextMode)>,
     foreign_stack: Vec<ForeignStackEntry>,
     scripting_enabled: bool,
@@ -6142,7 +6211,10 @@ impl Tokenizer {
                 chars: Rc::new(RefCell::new(normalized_input.chars().collect())),
                 cursor: Rc::new(Cell::new(0)),
                 insertion_offset: Rc::new(Cell::new(0)),
+                generation: Rc::new(Cell::new(0)),
+                write_closed: Rc::new(Cell::new(false)),
             },
+            observed_generation: 0,
             text_mode: context
                 .and_then(|context| initial_tokenizer_text_mode(context, scripting_enabled)),
             foreign_stack: context.map(initial_foreign_stack).unwrap_or_default(),
@@ -6156,6 +6228,15 @@ impl Tokenizer {
 
     fn next_token(&mut self) -> Option<Token> {
         use katz_dom::ElementNamespace;
+
+        // document.open() starts a new input generation. Old tokenizer
+        // text/foreign-content state must not leak into the replacement source.
+        let generation = self.input.generation();
+        if generation != self.observed_generation {
+            self.observed_generation = generation;
+            self.text_mode = None;
+            self.foreign_stack.clear();
+        }
 
         // A new token advances parsing beyond the previous insertion point.
         // Writes during the next script callback begin at the new cursor.
