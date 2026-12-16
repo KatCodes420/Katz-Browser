@@ -498,7 +498,7 @@ enum Expr {
     Variable(String),
     Object(Vec<(String, Expr)>),
     Array(Vec<Expr>),
-    Function(Vec<String>, Vec<Stmt>),
+    Function(Option<String>, Vec<String>, Vec<Stmt>),
     Member(Box<Expr>, String),
     ComputedMember(Box<Expr>, Box<Expr>),
     Unary(Token, Box<Expr>),
@@ -516,6 +516,81 @@ enum Stmt {
     While(Expr, Box<Stmt>),
     FunctionDeclaration(String, Vec<String>, Vec<Stmt>),
     Return(Option<Expr>),
+}
+
+/// A binding introduced by a static ES module import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleImportBinding {
+    /// The default export, bound to this local name.
+    Default { local: String },
+    /// The complete module namespace, bound to this local name.
+    Namespace { local: String },
+    /// A named export, optionally aliased to a local name.
+    Named { imported: String, local: String },
+}
+
+impl ModuleImportBinding {
+    fn local_name(&self) -> &str {
+        match self {
+            Self::Default { local } | Self::Namespace { local } | Self::Named { local, .. } => {
+                local
+            }
+        }
+    }
+}
+
+/// A static import declaration and its source module specifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleImport {
+    /// The string literal identifying the dependency.
+    pub specifier: String,
+    /// Imported bindings. An empty list represents a side-effect import.
+    pub bindings: Vec<ModuleImportBinding>,
+}
+
+/// An exported name discovered while parsing a module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleExport {
+    /// The name visible to importing modules.
+    pub exported_name: String,
+    /// The local binding name, or `None` for a default expression.
+    pub local_name: Option<String>,
+    /// The source module for a re-export, or `None` for a local export.
+    pub from: Option<String>,
+}
+
+/// Parsed module source and its static dependency/export metadata.
+///
+/// This represents syntax only. It does not resolve dependencies, create
+/// bindings, or execute the module.
+#[derive(Clone, Debug)]
+pub struct ParsedModule {
+    source: String,
+    imports: Vec<ModuleImport>,
+    exports: Vec<ModuleExport>,
+    local_bindings: Vec<String>,
+}
+
+impl ParsedModule {
+    /// Returns the original source supplied to the module parser.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Returns static imports in source order.
+    pub fn imports(&self) -> &[ModuleImport] {
+        &self.imports
+    }
+
+    /// Returns exported names in source order.
+    pub fn exports(&self) -> &[ModuleExport] {
+        &self.exports
+    }
+
+    /// Returns module-level lexical and function declarations in source order.
+    pub fn local_bindings(&self) -> &[String] {
+        &self.local_bindings
+    }
 }
 
 type BindingRef = Rc<RefCell<Binding>>;
@@ -576,6 +651,420 @@ impl Parser {
         }
 
         Ok(statements)
+    }
+
+    fn is_contextual_keyword(&self, keyword: &str) -> bool {
+        matches!(self.current(), Token::Identifier(name) if name == keyword)
+    }
+
+    fn consume_contextual_keyword(&mut self, keyword: &str) -> Result<(), JsError> {
+        if self.is_contextual_keyword(keyword) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(JsError::Syntax(format!(
+                "Expected '{keyword}', found {:?}",
+                self.current()
+            )))
+        }
+    }
+
+    fn expect_module_identifier(&mut self, role: &str) -> Result<String, JsError> {
+        match self.advance() {
+            Token::Identifier(name) if !is_reserved_module_binding_identifier(&name) => Ok(name),
+            Token::Identifier(name) => Err(JsError::Syntax(format!(
+                "Reserved word cannot be used as {role}: {name}"
+            ))),
+            other => Err(JsError::Syntax(format!("Expected {role}, found {other:?}"))),
+        }
+    }
+
+    fn expect_module_string(&mut self, role: &str) -> Result<String, JsError> {
+        match self.advance() {
+            Token::String(value) => Ok(value),
+            other => Err(JsError::Syntax(format!(
+                "Expected {role} string, found {other:?}"
+            ))),
+        }
+    }
+
+    // Module export names use IdentifierName (or, in modern modules,
+    // a string-literal export name), which is broader than a local binding.
+    fn expect_module_export_name(&mut self, role: &str) -> Result<(String, bool), JsError> {
+        match self.advance() {
+            Token::Identifier(name) => {
+                let is_binding_identifier = !is_reserved_module_binding_identifier(&name);
+                Ok((name, is_binding_identifier))
+            }
+            Token::String(name) => Ok((name, false)),
+            Token::Let => Ok(("let".into(), false)),
+            Token::Const => Ok(("const".into(), false)),
+            Token::True => Ok(("true".into(), false)),
+            Token::False => Ok(("false".into(), false)),
+            Token::Null => Ok(("null".into(), false)),
+            Token::Undefined => Ok(("undefined".into(), false)),
+            Token::If => Ok(("if".into(), false)),
+            Token::Else => Ok(("else".into(), false)),
+            Token::While => Ok(("while".into(), false)),
+            Token::Function => Ok(("function".into(), false)),
+            Token::Return => Ok(("return".into(), false)),
+            other => Err(JsError::Syntax(format!("Expected {role}, found {other:?}"))),
+        }
+    }
+
+    fn optional_semicolon(&mut self) {
+        if *self.current() == Token::Semicolon {
+            self.advance();
+        }
+    }
+
+    fn parse_module_program(&mut self, source: &str) -> Result<ParsedModule, JsError> {
+        let mut imports = Vec::new();
+        let mut exports: Vec<ModuleExport> = Vec::new();
+        let mut local_bindings = Vec::new();
+
+        while *self.current() != Token::Eof {
+            if self.is_contextual_keyword("import") {
+                let declaration = self.parse_import_declaration()?;
+
+                for binding in &declaration.bindings {
+                    let local = binding.local_name();
+
+                    if imports.iter().any(|previous: &ModuleImport| {
+                        previous
+                            .bindings
+                            .iter()
+                            .any(|existing| existing.local_name() == local)
+                    }) {
+                        return Err(JsError::Syntax(format!(
+                            "Duplicate imported binding: {local}"
+                        )));
+                    }
+                }
+
+                imports.push(declaration);
+            } else if self.is_contextual_keyword("export") {
+                for export in self.parse_export_declaration(&mut local_bindings)? {
+                    if exports
+                        .iter()
+                        .any(|existing| existing.exported_name == export.exported_name)
+                    {
+                        return Err(JsError::Syntax(format!(
+                            "Duplicate exported name: {}",
+                            export.exported_name
+                        )));
+                    }
+
+                    exports.push(export);
+                }
+            } else {
+                // Return statements are only valid inside function bodies,
+                // never at module top level (including nested blocks).
+                let statement = self.statement()?;
+
+                if contains_module_level_return(&statement) {
+                    return Err(JsError::Syntax(
+                        "Return statement is not allowed at module top level".into(),
+                    ));
+                }
+
+                match &statement {
+                    Stmt::Declaration(name, _, _) | Stmt::FunctionDeclaration(name, _, _) => {
+                        register_module_local_binding(&mut local_bindings, name)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Imported names and local declarations share one module namespace.
+        for import in &imports {
+            for binding in &import.bindings {
+                let local = binding.local_name();
+
+                if local_bindings.iter().any(|declared| declared == local) {
+                    return Err(JsError::Syntax(format!(
+                        "Imported binding conflicts with module declaration: {local}"
+                    )));
+                }
+            }
+        }
+
+        // Local exports must refer to an actual declaration or import.
+        // Re-exports are validated later by the module linker.
+        for export in &exports {
+            if export.from.is_some() {
+                continue;
+            }
+
+            if let Some(local) = &export.local_name {
+                let declared_locally = local_bindings.iter().any(|name| name == local);
+
+                let imported_locally = imports.iter().any(|import| {
+                    import
+                        .bindings
+                        .iter()
+                        .any(|binding| binding.local_name() == local)
+                });
+
+                if !declared_locally && !imported_locally {
+                    return Err(JsError::Syntax(format!(
+                        "Exported binding is not declared: {local}"
+                    )));
+                }
+            }
+        }
+
+        Ok(ParsedModule {
+            source: source.to_owned(),
+            imports,
+            exports,
+            local_bindings,
+        })
+    }
+
+    fn parse_import_declaration(&mut self) -> Result<ModuleImport, JsError> {
+        self.consume_contextual_keyword("import")?;
+
+        // Side-effect-only import: import "./setup.js";
+        if matches!(self.current(), Token::String(_)) {
+            let specifier = self.expect_module_string("module specifier")?;
+            self.optional_semicolon();
+
+            return Ok(ModuleImport {
+                specifier,
+                bindings: Vec::new(),
+            });
+        }
+
+        let mut bindings = Vec::new();
+
+        match self.current() {
+            Token::Identifier(_) => {
+                let local = self.expect_module_identifier("default import binding")?;
+                bindings.push(ModuleImportBinding::Default { local });
+
+                if *self.current() == Token::Comma {
+                    self.advance();
+                    self.parse_import_clause_tail(&mut bindings)?;
+                }
+            }
+            Token::Star | Token::LeftBrace => {
+                self.parse_import_clause_tail(&mut bindings)?;
+            }
+            other => {
+                return Err(JsError::Syntax(format!("Invalid import clause: {other:?}")));
+            }
+        }
+
+        // Every binding form other than a side-effect import requires `from`.
+        self.consume_contextual_keyword("from")?;
+        let specifier = self.expect_module_string("module specifier")?;
+        self.optional_semicolon();
+
+        let mut local_names: Vec<String> = Vec::new();
+
+        for binding in &bindings {
+            let local = binding.local_name();
+
+            if local_names.iter().any(|existing| existing == local) {
+                return Err(JsError::Syntax(format!(
+                    "Duplicate imported binding: {local}"
+                )));
+            }
+
+            local_names.push(local.to_owned());
+        }
+
+        Ok(ModuleImport {
+            specifier,
+            bindings,
+        })
+    }
+
+    fn parse_import_clause_tail(
+        &mut self,
+        bindings: &mut Vec<ModuleImportBinding>,
+    ) -> Result<(), JsError> {
+        match self.current() {
+            Token::Star => {
+                self.advance();
+                self.consume_contextual_keyword("as")?;
+
+                let local = self.expect_module_identifier("namespace import binding")?;
+                bindings.push(ModuleImportBinding::Namespace { local });
+            }
+            Token::LeftBrace => {
+                self.advance();
+
+                while *self.current() != Token::RightBrace {
+                    if *self.current() == Token::Eof {
+                        return Err(JsError::Syntax("Unterminated named import list".into()));
+                    }
+
+                    let (imported, is_binding_identifier) =
+                        self.expect_module_export_name("imported name")?;
+
+                    let local = if self.is_contextual_keyword("as") {
+                        self.advance();
+                        self.expect_module_identifier("local import binding")?
+                    } else {
+                        if !is_binding_identifier {
+                            return Err(JsError::Syntax(format!(
+                                "Imported name '{imported}' requires a local alias"
+                            )));
+                        }
+                        imported.clone()
+                    };
+
+                    bindings.push(ModuleImportBinding::Named { imported, local });
+
+                    if *self.current() != Token::Comma {
+                        break;
+                    }
+
+                    self.advance();
+
+                    if *self.current() == Token::RightBrace {
+                        break;
+                    }
+                }
+
+                self.consume(Token::RightBrace)?;
+            }
+            other => {
+                return Err(JsError::Syntax(format!(
+                    "Expected namespace or named import, found {other:?}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn parse_export_declaration(
+        &mut self,
+        local_bindings: &mut Vec<String>,
+    ) -> Result<Vec<ModuleExport>, JsError> {
+        self.consume_contextual_keyword("export")?;
+
+        // Default expression or function export.
+        if self.is_contextual_keyword("default") {
+            self.advance();
+
+            // A named default function declaration also creates a local
+            // module binding. Anonymous default functions do not.
+            if *self.current() == Token::Function {
+                self.advance();
+
+                let local_name = match self.current() {
+                    Token::Identifier(name) => Some(name.clone()),
+                    _ => None,
+                };
+
+                self.function_expression()?;
+
+                if let Some(name) = &local_name {
+                    register_module_local_binding(local_bindings, name)?;
+                }
+
+                self.optional_semicolon();
+
+                return Ok(vec![ModuleExport {
+                    exported_name: "default".into(),
+                    local_name,
+                    from: None,
+                }]);
+            }
+
+            self.expression()?;
+            self.optional_semicolon();
+
+            return Ok(vec![ModuleExport {
+                exported_name: "default".into(),
+                local_name: None,
+                from: None,
+            }]);
+        }
+
+        // Named exports and named re-exports.
+        if *self.current() == Token::LeftBrace {
+            self.advance();
+
+            let mut specifiers: Vec<(String, String)> = Vec::new();
+
+            while *self.current() != Token::RightBrace {
+                if *self.current() == Token::Eof {
+                    return Err(JsError::Syntax("Unterminated export list".into()));
+                }
+
+                let (local, _) = self.expect_module_export_name("local export name")?;
+
+                let exported = if self.is_contextual_keyword("as") {
+                    self.advance();
+                    self.expect_module_export_name("exported name")?.0
+                } else {
+                    local.clone()
+                };
+
+                specifiers.push((local, exported));
+
+                if *self.current() != Token::Comma {
+                    break;
+                }
+
+                self.advance();
+
+                if *self.current() == Token::RightBrace {
+                    break;
+                }
+            }
+
+            self.consume(Token::RightBrace)?;
+
+            let from = if self.is_contextual_keyword("from") {
+                self.advance();
+                Some(self.expect_module_string("re-export source")?)
+            } else {
+                None
+            };
+
+            self.optional_semicolon();
+
+            return Ok(specifiers
+                .into_iter()
+                .map(|(local_name, exported_name)| ModuleExport {
+                    exported_name,
+                    local_name: Some(local_name),
+                    from: from.clone(),
+                })
+                .collect());
+        }
+
+        // Exported lexical declarations and function declarations.
+        if matches!(self.current(), Token::Let | Token::Const | Token::Function) {
+            let statement = self.statement()?;
+
+            let local_name = match statement {
+                Stmt::Declaration(name, _, _) | Stmt::FunctionDeclaration(name, _, _) => name,
+                _ => {
+                    return Err(JsError::Syntax("Expected an exportable declaration".into()));
+                }
+            };
+
+            register_module_local_binding(local_bindings, &local_name)?;
+
+            return Ok(vec![ModuleExport {
+                exported_name: local_name.clone(),
+                local_name: Some(local_name),
+                from: None,
+            }]);
+        }
+
+        Err(JsError::Syntax(format!(
+            "Unsupported or invalid export declaration: {:?}",
+            self.current()
+        )))
     }
 
     fn block_contents(&mut self) -> Result<Vec<Stmt>, JsError> {
@@ -978,6 +1467,15 @@ impl Parser {
     }
 
     fn function_expression(&mut self) -> Result<Expr, JsError> {
+        let name = match self.current() {
+            Token::Identifier(name) => {
+                let name = name.clone();
+                self.advance();
+                Some(name)
+            }
+            _ => None,
+        };
+
         self.consume(Token::LeftParen)?;
 
         let mut parameters = Vec::new();
@@ -1016,7 +1514,7 @@ impl Parser {
         self.consume(Token::RightParen)?;
         let body = self.block_contents()?;
 
-        Ok(Expr::Function(parameters, body))
+        Ok(Expr::Function(name, parameters, body))
     }
 
     fn primary(&mut self) -> Result<Expr, JsError> {
@@ -1042,6 +1540,108 @@ impl Parser {
             other => Err(JsError::Syntax(format!("Unexpected token: {other:?}"))),
         }
     }
+}
+
+fn is_reserved_module_binding_identifier(name: &str) -> bool {
+    matches!(
+        name,
+        "arguments"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "implements"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "let"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "static"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "undefined"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "eval"
+    )
+}
+
+fn register_module_local_binding(bindings: &mut Vec<String>, name: &str) -> Result<(), JsError> {
+    if is_reserved_module_binding_identifier(name) {
+        return Err(JsError::Syntax(format!(
+            "Reserved word cannot be used as a module binding: {name}"
+        )));
+    }
+
+    if bindings.iter().any(|existing| existing == name) {
+        return Err(JsError::Syntax(format!("Duplicate module binding: {name}")));
+    }
+
+    bindings.push(name.to_owned());
+    Ok(())
+}
+
+fn contains_module_level_return(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Return(_) => true,
+        Stmt::Block(statements) => statements.iter().any(contains_module_level_return),
+        Stmt::If(_, then_branch, else_branch) => {
+            contains_module_level_return(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(contains_module_level_return)
+        }
+        Stmt::While(_, body) => contains_module_level_return(body),
+        // A function declaration establishes a new function boundary.
+        Stmt::FunctionDeclaration(_, _, _) => false,
+        // Return statements inside function expressions are also separate.
+        Stmt::Expression(_) | Stmt::Declaration(_, _, _) => false,
+    }
+}
+
+/// Parses static import/export declarations and validates module syntax.
+///
+/// This is a syntax-only operation. It does not fetch dependencies, link
+/// imported bindings, or execute module code.
+pub fn parse_module(source: &str) -> Result<ParsedModule, JsError> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser {
+        tokens,
+        position: 0,
+    };
+
+    parser.parse_module_program(source)
 }
 
 #[derive(Clone, Debug)]
@@ -1573,8 +2173,8 @@ impl Runtime {
                 })))
             }
 
-            Expr::Function(parameters, body) => Ok(Value::Function(Rc::new(FunctionValue {
-                name: String::new(),
+            Expr::Function(name, parameters, body) => Ok(Value::Function(Rc::new(FunctionValue {
+                name: name.clone().unwrap_or_default(),
                 parameters: parameters.clone(),
                 body: body.clone(),
                 closure: self.scopes.clone(),
@@ -1951,7 +2551,7 @@ fn call_native_function(
 
 #[cfg(test)]
 mod tests {
-    use super::{HostObject, JsError, Runtime, Value};
+    use super::{HostObject, JsError, ModuleImportBinding, Runtime, Value, parse_module};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1995,6 +2595,230 @@ mod tests {
                 ))),
             }
         }
+    }
+
+    #[test]
+    fn module_parser_recognizes_static_import_forms() {
+        let parsed = parse_module(
+            r#"
+                import "./setup.js";
+                import defaultValue from "./default.js";
+                import * as namespace from "./namespace.js";
+                import { value, other as renamed } from "./named.js";
+                import combined, { value as combinedValue } from "./combined.js";
+            "#,
+        )
+        .unwrap();
+
+        let imports = parsed.imports();
+
+        assert_eq!(imports.len(), 5);
+        assert!(imports[0].bindings.is_empty());
+
+        assert_eq!(
+            imports[1].bindings,
+            vec![ModuleImportBinding::Default {
+                local: "defaultValue".into(),
+            }]
+        );
+
+        assert_eq!(
+            imports[2].bindings,
+            vec![ModuleImportBinding::Namespace {
+                local: "namespace".into(),
+            }]
+        );
+
+        assert_eq!(
+            imports[3].bindings,
+            vec![
+                ModuleImportBinding::Named {
+                    imported: "value".into(),
+                    local: "value".into(),
+                },
+                ModuleImportBinding::Named {
+                    imported: "other".into(),
+                    local: "renamed".into(),
+                },
+            ]
+        );
+
+        assert_eq!(
+            imports[4].bindings,
+            vec![
+                ModuleImportBinding::Default {
+                    local: "combined".into(),
+                },
+                ModuleImportBinding::Named {
+                    imported: "value".into(),
+                    local: "combinedValue".into(),
+                },
+            ]
+        );
+
+        assert_eq!(imports[3].specifier, "./named.js");
+        assert!(parsed.exports().is_empty());
+    }
+
+    #[test]
+    fn module_parser_recognizes_named_default_and_re_exports() {
+        let parsed = parse_module(
+            r#"
+                const localValue = 40;
+                function readValue() {
+                    return localValue;
+                }
+
+                export { localValue as publicValue, readValue };
+                export const count = 2;
+                export function increment() {
+                    return count + 1;
+                }
+                export default function () {
+                    return localValue;
+                }
+                export { remoteValue as reexportedValue } from "./other.js";
+            "#,
+        )
+        .unwrap();
+
+        let exports = parsed.exports();
+
+        assert_eq!(exports.len(), 6);
+
+        assert_eq!(exports[0].exported_name, "publicValue");
+        assert_eq!(exports[0].local_name.as_deref(), Some("localValue"));
+        assert_eq!(exports[0].from, None);
+
+        assert_eq!(exports[1].exported_name, "readValue");
+        assert_eq!(exports[1].local_name.as_deref(), Some("readValue"));
+
+        assert_eq!(exports[2].exported_name, "count");
+        assert_eq!(exports[2].local_name.as_deref(), Some("count"));
+
+        assert_eq!(exports[3].exported_name, "increment");
+        assert_eq!(exports[3].local_name.as_deref(), Some("increment"));
+
+        assert_eq!(exports[4].exported_name, "default");
+        assert_eq!(exports[4].local_name, None);
+        assert_eq!(exports[4].from, None);
+
+        assert_eq!(exports[5].exported_name, "reexportedValue");
+        assert_eq!(exports[5].local_name.as_deref(), Some("remoteValue"));
+        assert_eq!(exports[5].from.as_deref(), Some("./other.js"));
+    }
+
+    #[test]
+    fn module_parser_rejects_malformed_and_duplicate_declarations() {
+        let invalid_modules = [
+            r#"import value from ;"#,
+            r#"import { value as } from "./dep.js";"#,
+            r#"import * value from "./dep.js";"#,
+            r#"import value from "./one.js"; import value from "./two.js";"#,
+            r#"export { value as };"#,
+            r#"export default ;"#,
+            r#"export 42;"#,
+            r#"export const value = 1; export { value };"#,
+            r#"export { value }; export { other as value };"#,
+            r#"return 1;"#,
+            r#"{ return 1; }"#,
+            r#"if (true) return 1;"#,
+            r#"while (true) { return; }"#,
+            r#"import value from "./dep.js"; const value = 1;"#,
+            r#"const value = 1; import value from "./dep.js";"#,
+            r#"export { missing };"#,
+            r#"const duplicate = 1; function duplicate() {}"#,
+        ];
+
+        for source in invalid_modules {
+            assert!(
+                parse_module(source).is_err(),
+                "Expected module syntax to be rejected: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_parser_allows_exporting_an_imported_binding() {
+        let parsed = parse_module(
+            r#"
+                import { value as localValue } from "./dependency.js";
+                export { localValue as publicValue };
+                const ownValue = 7;
+                export { ownValue };
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.local_bindings(), &["ownValue".to_owned()]);
+        assert_eq!(parsed.imports().len(), 1);
+        assert_eq!(parsed.exports().len(), 2);
+    }
+
+    #[test]
+    fn module_parser_accepts_reserved_and_string_export_names() {
+        let parsed = parse_module(
+            r#"
+                import { if as conditional, "dash-name" as dashed } from "./names.js";
+                const localValue = 1;
+                export { localValue as if, localValue as "public-name" };
+                export { default as remoteDefault, return as remoteReturn } from "./other.js";
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.imports().len(), 1);
+        assert_eq!(parsed.imports()[0].bindings.len(), 2);
+
+        assert_eq!(parsed.exports().len(), 4);
+        assert_eq!(parsed.exports()[0].exported_name, "if");
+        assert_eq!(parsed.exports()[1].exported_name, "public-name");
+        assert_eq!(parsed.exports()[2].exported_name, "remoteDefault");
+        assert_eq!(parsed.exports()[3].exported_name, "remoteReturn");
+    }
+
+    #[test]
+    fn module_parser_rejects_reserved_import_name_without_local_alias() {
+        assert!(parse_module(r#"import { if } from "./names.js";"#).is_err());
+    }
+
+    #[test]
+    fn module_parser_rejects_reserved_words_as_binding_identifiers() {
+        assert!(parse_module(r#"import class from "dep";"#).is_err());
+        assert!(parse_module(r#"import * as await from "dep";"#).is_err());
+        assert!(parse_module(r#"import { class } from "dep";"#).is_err());
+
+        assert!(parse_module(r#"import { class as local_class } from "dep";"#).is_ok());
+
+        assert!(parse_module("const class = 1;").is_err());
+        assert!(parse_module("const valid_name = 1;").is_ok());
+    }
+
+    #[test]
+    fn module_parser_tracks_named_default_function_binding() {
+        let named = parse_module("export default function namedDefault() { return 1; }").unwrap();
+
+        assert_eq!(named.local_bindings(), &["namedDefault".to_owned()]);
+        assert_eq!(named.exports().len(), 1);
+        assert_eq!(
+            named.exports()[0].local_name.as_deref(),
+            Some("namedDefault")
+        );
+
+        let anonymous = parse_module("export default function() { return 2; }").unwrap();
+
+        assert!(anonymous.local_bindings().is_empty());
+        assert_eq!(anonymous.exports()[0].local_name, None);
+    }
+
+    #[test]
+    fn module_parser_preserves_source_and_accepts_regular_statements() {
+        let source = "const answer = 42; function getAnswer() { return answer; }";
+        let parsed = parse_module(source).unwrap();
+
+        assert_eq!(parsed.source(), source);
+        assert!(parsed.imports().is_empty());
+        assert!(parsed.exports().is_empty());
     }
 
     #[test]
@@ -2135,6 +2959,24 @@ mod tests {
             runtime.evaluate("missing + 1"),
             Err(JsError::Reference(_))
         ));
+    }
+
+    #[test]
+    fn named_function_expressions_support_recursion_without_global_leaks() {
+        let mut runtime = Runtime::new();
+
+        let result = runtime
+            .evaluate(
+                "let recurse = function innerName(n) { \
+                 if (n == 0) { return 1; } \
+                 return innerName(n - 1); \
+                 }; recurse(5)",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(1.0));
+        assert!(runtime.get_global("recurse").is_some());
+        assert!(runtime.get_global("innerName").is_none());
     }
 
     #[test]
