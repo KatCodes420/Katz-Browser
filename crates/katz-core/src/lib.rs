@@ -20,6 +20,9 @@ struct DomEnvironment {
     collections: RefCell<HashMap<(NodeId, CollectionQuery), Weak<DomCollection>>>,
     events: Weak<EventRegistry>,
     parser_input: RefCell<Option<ParserInput>>,
+    attempted_scripts: RefCell<HashSet<NodeId>>,
+    dynamic_script_report: RefCell<ScriptExecutionReport>,
+    scripting_enabled: bool,
 }
 
 #[derive(Debug)]
@@ -88,7 +91,6 @@ pub struct KatzDomRuntime {
     environment: Rc<DomEnvironment>,
     _events: Rc<EventRegistry>,
     scripting_enabled: bool,
-    attempted_scripts: HashSet<NodeId>,
     parser_script_report: Option<ScriptExecutionReport>,
 }
 
@@ -120,7 +122,7 @@ impl KatzDomRuntime {
         };
 
         for (index, id) in script_ids.into_iter().enumerate() {
-            if self.attempted_scripts.contains(&id) {
+            if self.environment.attempted_scripts.borrow().contains(&id) {
                 report.skipped += 1;
                 continue;
             }
@@ -136,7 +138,7 @@ impl KatzDomRuntime {
             }
 
             // Mark before evaluation so an error does not cause a retry.
-            self.attempted_scripts.insert(id);
+            self.environment.attempted_scripts.borrow_mut().insert(id);
             match self.runtime.evaluate(&script_source) {
                 Ok(_) => report.executed += 1,
                 Err(error) => report.errors.push(ScriptExecutionError {
@@ -159,10 +161,14 @@ impl KatzDomRuntime {
         let script_index = report.discovered + 1;
         report.discovered += 1;
 
-        if self.attempted_scripts.contains(&id) {
+        if self.environment.attempted_scripts.borrow().contains(&id) {
             report.skipped += 1;
             return;
         }
+
+        // Reaching a parser script marks it as started even when scripting
+        // is disabled or its script type is not currently supported.
+        self.environment.attempted_scripts.borrow_mut().insert(id);
 
         let (connected, has_src, classic_type, script_source) =
             match inline_script_data(parser_document, id) {
@@ -180,9 +186,6 @@ impl KatzDomRuntime {
             report.skipped += 1;
             return;
         }
-
-        // Mark before evaluation so an exception cannot cause a retry.
-        self.attempted_scripts.insert(id);
 
         // Temporarily expose the parser's in-progress document through the
         // existing DOM host objects. Release the RefCell borrow before JS runs.
@@ -221,6 +224,11 @@ impl KatzDomRuntime {
     /// `execute_inline_scripts`.
     pub fn parser_script_report(&self) -> Option<&ScriptExecutionReport> {
         self.parser_script_report.as_ref()
+    }
+
+    /// Take the report for dynamically inserted scripts since the previous call.
+    pub fn take_dynamic_script_report(&self) -> ScriptExecutionReport {
+        std::mem::take(&mut *self.environment.dynamic_script_report.borrow_mut())
     }
 
     pub fn js_runtime(&self) -> &JsRuntime {
@@ -296,7 +304,11 @@ impl KatzEngine {
         // An EOF-terminated parser script is already started even though it
         // never received an end tag and therefore never ran.
         for script_id in parser_input.unclosed_script_ids() {
-            browser.attempted_scripts.insert(script_id);
+            browser
+                .environment
+                .attempted_scripts
+                .borrow_mut()
+                .insert(script_id);
         }
 
         *browser.environment.document.borrow_mut() = parsed_document;
@@ -321,6 +333,9 @@ impl KatzEngine {
             collections: RefCell::new(HashMap::new()),
             events: Rc::downgrade(&events),
             parser_input: RefCell::new(None),
+            attempted_scripts: RefCell::new(HashSet::new()),
+            dynamic_script_report: RefCell::new(ScriptExecutionReport::default()),
+            scripting_enabled,
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -338,7 +353,6 @@ impl KatzEngine {
             environment,
             _events: events,
             scripting_enabled,
-            attempted_scripts: HashSet::new(),
             parser_script_report: None,
         })
     }
@@ -400,6 +414,107 @@ fn inline_script_data(
     let script_source = script_text_content(document, id)?;
 
     Ok((connected, has_src, classic_type, script_source))
+}
+
+fn collect_html_script_nodes_in_subtree(document: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut scripts = Vec::new();
+    let mut pending = vec![root];
+
+    while let Some(id) = pending.pop() {
+        let Some(node) = document.get(id) else {
+            continue;
+        };
+
+        if node.element().is_some_and(|element| {
+            element.namespace == ElementNamespace::Html && element.tag_name == "script"
+        }) {
+            scripts.push(id);
+            continue;
+        }
+
+        // Template contents are detached fragments, not ordinary descendants.
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    scripts
+}
+
+fn execute_dynamic_scripts(
+    environment: &Rc<DomEnvironment>,
+    script_ids: &[NodeId],
+    context: &mut CallContext<'_>,
+) -> Result<(), JsError> {
+    for &id in script_ids {
+        if environment.attempted_scripts.borrow().contains(&id) {
+            continue;
+        }
+
+        let data = {
+            let document = borrow_document(environment)?;
+            inline_script_data(&document, id)
+        };
+
+        let (connected, has_src, classic_type, script_source) =
+            match data {
+                Ok(data) => data,
+                Err(error) => {
+                    environment.attempted_scripts.borrow_mut().insert(id);
+                    let script_index = {
+                        let mut report = environment.dynamic_script_report.borrow_mut();
+                        report.discovered += 1;
+                        report.discovered
+                    };
+                    environment.dynamic_script_report.borrow_mut().errors.push(
+                        ScriptExecutionError {
+                            script_index,
+                            error,
+                        },
+                    );
+                    continue;
+                }
+            };
+
+        // Inserting into a detached parent does not start a script. It may
+        // become connected later when an ancestor is inserted.
+        if !connected {
+            continue;
+        }
+
+        // Mark before evaluation so nested insertions and reinsertion cannot
+        // start the same script twice.
+        environment.attempted_scripts.borrow_mut().insert(id);
+
+        let script_index = {
+            let mut report = environment.dynamic_script_report.borrow_mut();
+            report.discovered += 1;
+            report.discovered
+        };
+
+        if !environment.scripting_enabled || has_src || !classic_type {
+            environment.dynamic_script_report.borrow_mut().skipped += 1;
+            continue;
+        }
+
+        // Dynamic scripts run in global scope with the caller's active
+        // instruction budget.
+        match context.evaluate_script(&script_source) {
+            Ok(_) => {
+                environment.dynamic_script_report.borrow_mut().executed += 1;
+            }
+            Err(error) => {
+                environment
+                    .dynamic_script_report
+                    .borrow_mut()
+                    .errors
+                    .push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn node_is_connected(document: &Document, id: NodeId) -> bool {
@@ -955,14 +1070,28 @@ impl HostObject for DomNode {
             }
             "appendChild" => {
                 let parent = (*self).clone();
-                Ok(JsValue::native_function("appendChild", move |arguments| {
-                    let child_value = required_argument(arguments, 0, "appendChild")?.clone();
-                    let child_id = node_id_from_value(&child_value, &parent.environment)?;
-                    borrow_document_mut(&parent.environment)?
-                        .insert_node_before(parent.id, child_id, None)
-                        .map_err(dom_error)?;
-                    Ok(child_value)
-                }))
+                Ok(JsValue::native_function_with_context(
+                    "appendChild",
+                    move |arguments, context| {
+                        let child_value = required_argument(arguments, 0, "appendChild")?.clone();
+                        let child_id = node_id_from_value(&child_value, &parent.environment)?;
+
+                        let script_ids = {
+                            let document = borrow_document(&parent.environment)?;
+                            collect_html_script_nodes_in_subtree(&document, child_id)
+                        };
+
+                        {
+                            let mut document = borrow_document_mut(&parent.environment)?;
+                            document
+                                .insert_node_before(parent.id, child_id, None)
+                                .map_err(dom_error)?;
+                        }
+
+                        execute_dynamic_scripts(&parent.environment, &script_ids, context)?;
+                        Ok(child_value)
+                    },
+                ))
             }
             "removeChild" => {
                 let parent = (*self).clone();
@@ -977,46 +1106,69 @@ impl HostObject for DomNode {
             }
             "insertBefore" => {
                 let parent = (*self).clone();
-                Ok(JsValue::native_function("insertBefore", move |arguments| {
-                    let child_value = required_argument(arguments, 0, "insertBefore")?.clone();
-                    let child_id = node_id_from_value(&child_value, &parent.environment)?;
-                    let before_id = match arguments.get(1) {
-                        None | Some(JsValue::Null) | Some(JsValue::Undefined) => None,
-                        Some(value) => Some(node_id_from_value(value, &parent.environment)?),
-                    };
+                Ok(JsValue::native_function_with_context(
+                    "insertBefore",
+                    move |arguments, context| {
+                        let child_value = required_argument(arguments, 0, "insertBefore")?.clone();
+                        let child_id = node_id_from_value(&child_value, &parent.environment)?;
+                        let before_id = match arguments.get(1) {
+                            None | Some(JsValue::Null) | Some(JsValue::Undefined) => None,
+                            Some(value) => Some(node_id_from_value(value, &parent.environment)?),
+                        };
 
-                    borrow_document_mut(&parent.environment)?
-                        .insert_node_before(parent.id, child_id, before_id)
-                        .map_err(dom_error)?;
-                    Ok(child_value)
-                }))
+                        let script_ids = {
+                            let document = borrow_document(&parent.environment)?;
+                            collect_html_script_nodes_in_subtree(&document, child_id)
+                        };
+
+                        {
+                            let mut document = borrow_document_mut(&parent.environment)?;
+                            document
+                                .insert_node_before(parent.id, child_id, before_id)
+                                .map_err(dom_error)?;
+                        }
+
+                        execute_dynamic_scripts(&parent.environment, &script_ids, context)?;
+                        Ok(child_value)
+                    },
+                ))
             }
-
             "replaceChild" => {
                 let parent = (*self).clone();
-                Ok(JsValue::native_function("replaceChild", move |arguments| {
-                    let new_value = required_argument(arguments, 0, "replaceChild")?.clone();
-                    let old_value = required_argument(arguments, 1, "replaceChild")?.clone();
+                Ok(JsValue::native_function_with_context(
+                    "replaceChild",
+                    move |arguments, context| {
+                        let new_value = required_argument(arguments, 0, "replaceChild")?.clone();
+                        let old_value = required_argument(arguments, 1, "replaceChild")?.clone();
 
-                    let new_id = node_id_from_value(&new_value, &parent.environment)?;
-                    let old_id = node_id_from_value(&old_value, &parent.environment)?;
+                        let new_id = node_id_from_value(&new_value, &parent.environment)?;
+                        let old_id = node_id_from_value(&old_value, &parent.environment)?;
 
-                    let mut document = borrow_document_mut(&parent.environment)?;
+                        let script_ids = {
+                            let document = borrow_document(&parent.environment)?;
+                            collect_html_script_nodes_in_subtree(&document, new_id)
+                        };
 
-                    // This validates that oldChild belongs to this parent.
-                    // It is also a no-op when newChild and oldChild are identical.
-                    document
-                        .insert_node_before(parent.id, new_id, Some(old_id))
-                        .map_err(dom_error)?;
+                        {
+                            let mut document = borrow_document_mut(&parent.environment)?;
 
-                    if new_id != old_id {
-                        document
-                            .remove_child(parent.id, old_id)
-                            .map_err(dom_error)?;
-                    }
+                            // This validates that oldChild belongs to this parent.
+                            // It is also a no-op when newChild and oldChild are identical.
+                            document
+                                .insert_node_before(parent.id, new_id, Some(old_id))
+                                .map_err(dom_error)?;
 
-                    Ok(old_value)
-                }))
+                            if new_id != old_id {
+                                document
+                                    .remove_child(parent.id, old_id)
+                                    .map_err(dom_error)?;
+                            }
+                        }
+
+                        execute_dynamic_scripts(&parent.environment, &script_ids, context)?;
+                        Ok(old_value)
+                    },
+                ))
             }
 
             "getAttribute" if matches!(&kind, NodeKind::Element(_)) => {
@@ -2426,6 +2578,319 @@ mod tests {
                 .unwrap(),
             JsValue::String("executed".into())
         );
+    }
+
+    #[test]
+    fn detached_dynamic_script_waits_for_connection_and_runs_only_once() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'></div><p id='output'>before</p></body></html>",
+            )
+            .unwrap();
+
+        // Consume the parser report before testing dynamic execution.
+        let parser_report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(parser_report.discovered, 0);
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.getElementById("host");
+                let output = document.getElementById("output");
+                let script = document.createElement("script");
+
+                script.textContent = "document.getElementById('output').textContent = document.getElementById('output').textContent + 'x';";
+
+                let detached = output.textContent == "before";
+
+                host.appendChild(script);
+                let afterFirstInsert = output.textContent;
+
+                host.removeChild(script);
+                host.appendChild(script);
+
+                detached
+                    && afterFirstInsert == "beforex"
+                    && output.textContent == "beforex";
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        // The later document-wide scan must not retry the dynamic script.
+        let later_report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(later_report.discovered, 1);
+        assert_eq!(later_report.skipped, 1);
+        assert_eq!(later_report.executed, 0);
+    }
+
+    #[test]
+    fn insert_before_executes_a_newly_connected_script() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'><span id='anchor'></span></div><p id='output'>before</p></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.getElementById("host");
+                let anchor = document.getElementById("anchor");
+                let output = document.getElementById("output");
+                let script = document.createElement("script");
+
+                script.textContent = "document.getElementById('output').textContent = document.getElementById('output').textContent + 'I';";
+                host.insertBefore(script, anchor);
+
+                output.textContent == "beforeI"
+                    && script.parentNode == host
+                    && script.nextSibling == anchor;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn replace_child_executes_a_newly_connected_script() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'><span id='old'></span></div><p id='output'>before</p></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.getElementById("host");
+                let oldChild = document.getElementById("old");
+                let script = document.createElement("script");
+
+                script.textContent = "document.getElementById('output').textContent = document.getElementById('output').textContent + 'R';";
+                host.replaceChild(script, oldChild);
+
+                document.getElementById("output").textContent == "beforeR"
+                    && oldChild.parentNode == null
+                    && script.parentNode == host;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn nested_dynamic_script_insertion_runs_in_insertion_order() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'></div><p id='output'></p></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let outer = document.createElement("script");
+                outer.textContent =
+                    "let inner = document.createElement('script'); \
+                     inner.textContent = \"document.getElementById('output').textContent = document.getElementById('output').textContent + 'child';\"; \
+                     document.getElementById('host').appendChild(inner); \
+                     document.getElementById('output').textContent = document.getElementById('output').textContent + 'parent';";
+
+                document.getElementById("host").appendChild(outer);
+
+                document.getElementById("output").textContent == "childparent";
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn dynamic_script_does_not_capture_callers_local_scope() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'></div><p id='output'>unchanged</p></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                function insertFromCaller() {
+                    let privateValue = "caller-local";
+                    let script = document.createElement("script");
+
+                    script.textContent =
+                        "document.getElementById('output').textContent = privateValue;";
+
+                    document.getElementById("host").appendChild(script);
+                    return "caller-restored";
+                }
+
+                insertFromCaller();
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("caller-restored".into()));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("unchanged".into())
+        );
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(matches!(&report.errors[0].error, JsError::Reference(_)));
+    }
+
+    #[test]
+    fn scripts_inside_inserted_document_fragments_execute_when_connected() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'></div><p id='output'>before</p></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.getElementById("host");
+                let output = document.getElementById("output");
+                let fragment = document.createDocumentFragment();
+                let script = document.createElement("script");
+
+                script.textContent =
+                    "document.getElementById('output').textContent = 'fragment-ran';";
+
+                fragment.appendChild(script);
+                let detached = output.textContent == "before";
+
+                host.appendChild(fragment);
+
+                detached
+                    && output.textContent == "fragment-ran"
+                    && script.parentNode == host;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn disabled_scripting_skips_dynamically_inserted_scripts() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime_with_scripting(
+                "<html><body><div id='host'></div><p id='output'>before</p></body></html>",
+                false,
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let script = document.createElement("script");
+                script.textContent =
+                    "document.getElementById('output').textContent = 'executed';";
+
+                document.getElementById("host").appendChild(script);
+                document.getElementById("output").textContent;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("before".into()));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn dynamic_script_errors_do_not_block_later_insertions() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='host'></div><p id='output'>before</p></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.getElementById("host");
+
+                let broken = document.createElement("script");
+                broken.textContent = "missingDynamicFunction();";
+                host.appendChild(broken);
+
+                let working = document.createElement("script");
+                working.textContent =
+                    "document.getElementById('output').textContent = 'later-script-ran';";
+                host.appendChild(working);
+
+                document.getElementById("output").textContent;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::String("later-script-ran".into()));
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(matches!(&report.errors[0].error, JsError::Reference(_)));
     }
 
     #[test]

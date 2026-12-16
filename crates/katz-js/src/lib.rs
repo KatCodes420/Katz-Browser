@@ -1292,6 +1292,11 @@ impl Runtime {
     }
 
     pub fn evaluate(&mut self, source: &str) -> Result<Value, JsError> {
+        let mut budget = self.instruction_limit;
+        self.evaluate_with_budget(source, &mut budget)
+    }
+
+    fn evaluate_with_budget(&mut self, source: &str, budget: &mut usize) -> Result<Value, JsError> {
         let tokens = tokenize(source)?;
         let mut parser = Parser {
             tokens,
@@ -1299,9 +1304,8 @@ impl Runtime {
         };
 
         let statements = parser.parse_program()?;
-        let mut budget = self.instruction_limit;
 
-        match self.execute_statements(&statements, &mut budget)? {
+        match self.execute_statements(&statements, budget)? {
             Completion::Normal(value) => Ok(value),
             Completion::Return(_) => Err(JsError::Syntax("return outside function".into())),
         }
@@ -1869,6 +1873,18 @@ impl<'a> CallContext<'a> {
             }
             _ => Err(JsError::Type("Value is not callable".into())),
         }
+    }
+
+    /// Evaluate a new script in global scope using the active execution budget.
+    ///
+    /// The caller's lexical scopes are restored even when parsing or evaluation
+    /// fails. The active call depth is retained for re-entrant execution limits.
+    pub fn evaluate_script(&mut self, source: &str) -> Result<Value, JsError> {
+        let runtime = &mut *self.runtime;
+        let previous_scopes = std::mem::take(&mut runtime.scopes);
+        let result = runtime.evaluate_with_budget(source, &mut *self.budget);
+        runtime.scopes = previous_scopes;
+        result
     }
 }
 
@@ -2538,6 +2554,66 @@ mod tests {
             .unwrap();
 
         assert_eq!(result, Value::Number(42.0));
+    }
+
+    #[test]
+    fn context_script_evaluation_uses_global_scope() {
+        let mut runtime = Runtime::new();
+        runtime.evaluate("let sharedValue = 40;").unwrap();
+
+        runtime
+            .register_native_function_with_context("runScript", |_arguments, context| {
+                context.evaluate_script("sharedValue + 2")
+            })
+            .unwrap();
+
+        let result = runtime
+            .evaluate(
+                "function caller() {                     let sharedValue = 100;                     return runScript();                  }                  caller()",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(42.0));
+    }
+
+    #[test]
+    fn context_script_evaluation_restores_caller_scope_after_error() {
+        let mut runtime = Runtime::new();
+
+        runtime
+            .register_native_function_with_context("runScript", |_arguments, context| {
+                assert!(matches!(
+                    context.evaluate_script("missingFromDynamicScript"),
+                    Err(JsError::Reference(_))
+                ));
+
+                context.evaluate_script("1 + 1")
+            })
+            .unwrap();
+
+        let result = runtime
+            .evaluate(
+                "function caller() {                     let localValue = 42;                     runScript();                     return localValue;                  }                  caller()",
+            )
+            .unwrap();
+
+        assert_eq!(result, Value::Number(42.0));
+    }
+
+    #[test]
+    fn context_script_evaluation_shares_the_active_instruction_budget() {
+        let mut runtime = Runtime::new().with_instruction_limit(50);
+
+        runtime
+            .register_native_function_with_context("runScript", |_arguments, context| {
+                context.evaluate_script("while (true) { 1; }")
+            })
+            .unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("runScript()"),
+            Err(JsError::LimitExceeded("instruction count"))
+        ));
     }
 
     #[test]
