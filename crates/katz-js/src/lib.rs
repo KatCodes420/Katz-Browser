@@ -519,6 +519,13 @@ enum Stmt {
     Return(Option<Expr>),
 }
 
+#[derive(Clone, Debug)]
+enum ModuleBodyItem {
+    Statement(Stmt),
+    DefaultExport(Expr),
+    DefaultFunction(Expr),
+}
+
 /// A binding introduced by a static ES module import.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModuleImportBinding {
@@ -587,6 +594,7 @@ pub struct ParsedModule {
     exports: Vec<ModuleExport>,
     local_bindings: Vec<String>,
     local_binding_metadata: Vec<ModuleLocalBinding>,
+    body: Vec<ModuleBodyItem>,
 }
 
 impl ParsedModule {
@@ -617,12 +625,20 @@ impl ParsedModule {
 
 type BindingRef = Rc<RefCell<Binding>>;
 
+#[derive(Clone, Debug)]
+struct BindingView {
+    cell: BindingRef,
+    read_only: bool,
+}
+
+type Scope = HashMap<String, BindingView>;
+
 pub struct FunctionValue {
     name: String,
     parameters: Vec<String>,
     body: Vec<Stmt>,
     // Captured scopes share binding cells so closures see later assignments.
-    closure: Vec<HashMap<String, BindingRef>>,
+    closure: Vec<Scope>,
 }
 
 impl std::fmt::Debug for FunctionValue {
@@ -745,6 +761,7 @@ impl Parser {
         let mut exports: Vec<ModuleExport> = Vec::new();
         let mut local_bindings = Vec::new();
         let mut local_binding_metadata = Vec::new();
+        let mut body = Vec::new();
 
         while *self.current() != Token::Eof {
             if self.is_contextual_keyword("import") {
@@ -767,9 +784,11 @@ impl Parser {
 
                 imports.push(declaration);
             } else if self.is_contextual_keyword("export") {
-                for export in
-                    self.parse_export_declaration(&mut local_bindings, &mut local_binding_metadata)?
-                {
+                for export in self.parse_export_declaration(
+                    &mut local_bindings,
+                    &mut local_binding_metadata,
+                    &mut body,
+                )? {
                     if exports
                         .iter()
                         .any(|existing| existing.exported_name == export.exported_name)
@@ -812,6 +831,8 @@ impl Parser {
                     }
                     _ => {}
                 }
+
+                body.push(ModuleBodyItem::Statement(statement));
             }
         }
 
@@ -859,6 +880,7 @@ impl Parser {
             exports,
             local_bindings,
             local_binding_metadata,
+            body,
         })
     }
 
@@ -985,6 +1007,7 @@ impl Parser {
         &mut self,
         local_bindings: &mut Vec<String>,
         local_binding_metadata: &mut Vec<ModuleLocalBinding>,
+        body: &mut Vec<ModuleBodyItem>,
     ) -> Result<Vec<ModuleExport>, JsError> {
         self.consume_contextual_keyword("export")?;
 
@@ -997,12 +1020,12 @@ impl Parser {
             if *self.current() == Token::Function {
                 self.advance();
 
-                let local_name = match self.current() {
-                    Token::Identifier(name) => Some(name.clone()),
+                let expression = self.function_expression()?;
+
+                let local_name = match &expression {
+                    Expr::Function(Some(name), _, _) => Some(name.clone()),
                     _ => None,
                 };
-
-                self.function_expression()?;
 
                 if let Some(name) = &local_name {
                     register_module_local_binding(
@@ -1011,6 +1034,19 @@ impl Parser {
                         name,
                         false,
                     )?;
+
+                    match expression {
+                        Expr::Function(_, parameters, statements) => {
+                            body.push(ModuleBodyItem::Statement(Stmt::FunctionDeclaration(
+                                name.clone(),
+                                parameters,
+                                statements,
+                            )));
+                        }
+                        _ => unreachable!("function_expression returns a function"),
+                    }
+                } else {
+                    body.push(ModuleBodyItem::DefaultFunction(expression));
                 }
 
                 self.optional_semicolon();
@@ -1022,7 +1058,8 @@ impl Parser {
                 }]);
             }
 
-            self.expression()?;
+            let expression = self.expression()?;
+            body.push(ModuleBodyItem::DefaultExport(expression));
             self.optional_semicolon();
 
             return Ok(vec![ModuleExport {
@@ -1104,6 +1141,8 @@ impl Parser {
                 &local_name,
                 constant,
             )?;
+
+            body.push(ModuleBodyItem::Statement(statement));
 
             return Ok(vec![ModuleExport {
                 exported_name: local_name.clone(),
@@ -1704,6 +1743,17 @@ pub fn parse_module(source: &str) -> Result<ParsedModule, JsError> {
     parser.parse_module_program(source)
 }
 
+/// Source text returned by a host-controlled module loader.
+///
+/// `canonical_url` is the final URL after redirects, when applicable. The
+/// module graph uses it as the module identity and as the base for imports
+/// declared by this module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleSource {
+    pub canonical_url: String,
+    pub source: String,
+}
+
 /// Host-controlled resolution and loading of JavaScript modules.
 ///
 /// Implementations own URL policy, filesystem access, network access,
@@ -1720,6 +1770,19 @@ pub trait ModuleResolver {
     /// The host must enforce `max_bytes` before buffering or returning the
     /// response. The graph independently checks the returned string length.
     fn load(&self, canonical_url: &str, max_bytes: usize) -> Result<String, JsError>;
+
+    /// Load a module and report its final canonical URL after redirects.
+    ///
+    /// Existing resolvers remain compatible: by default, the requested
+    /// canonical URL is retained. Browser hosts should override this method
+    /// so relative imports use the final response URL.
+    fn load_module(&self, canonical_url: &str, max_bytes: usize) -> Result<ModuleSource, JsError> {
+        let source = self.load(canonical_url, max_bytes)?;
+        Ok(ModuleSource {
+            canonical_url: canonical_url.to_owned(),
+            source,
+        })
+    }
 }
 
 /// Resource limits applied while constructing a module graph.
@@ -1795,6 +1858,28 @@ pub struct ModuleGraph {
     load_order: Vec<String>,
 }
 
+fn canonicalize_module_redirect(
+    url: &str,
+    redirects: &HashMap<String, String>,
+) -> Result<String, JsError> {
+    let mut current = url.to_owned();
+    let mut visited = HashSet::new();
+
+    loop {
+        if !visited.insert(current.clone()) {
+            return Err(JsError::Reference(format!(
+                "Circular module URL redirect involving '{current}'"
+            )));
+        }
+
+        let Some(next) = redirects.get(&current) else {
+            return Ok(current);
+        };
+
+        current = next.clone();
+    }
+}
+
 impl ModuleGraph {
     /// Build a graph using the default resource limits.
     ///
@@ -1812,9 +1897,9 @@ impl ModuleGraph {
         resolver: &dyn ModuleResolver,
         limits: ModuleGraphLimits,
     ) -> Result<Self, JsError> {
-        let entry_url = entry_url.into();
+        let requested_entry_url = entry_url.into();
 
-        if entry_url.trim().is_empty() {
+        if requested_entry_url.trim().is_empty() {
             return Err(JsError::Syntax("Module entry URL cannot be empty".into()));
         }
 
@@ -1824,19 +1909,22 @@ impl ModuleGraph {
 
         let mut modules = HashMap::new();
         let mut load_order = Vec::new();
+        let mut redirects: HashMap<String, String> = HashMap::new();
 
         // Iterative traversal avoids unbounded recursive graph walks.
-        let mut pending = vec![entry_url.clone()];
+        let mut pending = vec![requested_entry_url.clone()];
         let mut scheduled = HashSet::new();
-        scheduled.insert(entry_url.clone());
+        scheduled.insert(requested_entry_url.clone());
 
         let mut next_pending = 0;
         let mut total_source_bytes = 0usize;
         let mut resolution_cache: HashMap<(String, String), String> = HashMap::new();
 
         while next_pending < pending.len() {
-            let canonical_url = pending[next_pending].clone();
+            let requested_url = pending[next_pending].clone();
             next_pending += 1;
+
+            let canonical_url = canonicalize_module_redirect(&requested_url, &redirects)?;
 
             if modules.contains_key(&canonical_url) {
                 continue;
@@ -1851,8 +1939,8 @@ impl ModuleGraph {
                 .saturating_sub(total_source_bytes);
             let max_source_bytes = remaining_source_bytes.min(MAX_SOURCE_SIZE);
 
-            let source = resolver
-                .load(&canonical_url, max_source_bytes)
+            let loaded = resolver
+                .load_module(&canonical_url, max_source_bytes)
                 .map_err(|error| match error {
                     JsError::LimitExceeded(limit) => JsError::LimitExceeded(limit),
                     other => JsError::Reference(format!(
@@ -1860,10 +1948,31 @@ impl ModuleGraph {
                     )),
                 })?;
 
+            let loaded_canonical_url = loaded.canonical_url;
+            let source = loaded.source;
+
+            if loaded_canonical_url.trim().is_empty() {
+                return Err(JsError::Reference(format!(
+                    "Module resolver returned an empty canonical URL for '{canonical_url}'"
+                )));
+            }
+
             // Verify the host honored the supplied byte budget.
             if source.len() > max_source_bytes {
                 return Err(JsError::LimitExceeded("module graph source size"));
             }
+
+            if loaded_canonical_url != canonical_url {
+                redirects.insert(canonical_url.clone(), loaded_canonical_url.clone());
+            }
+
+            // Different requested URLs may redirect to the same module.
+            // Keep only one record and execute that canonical module once.
+            if modules.contains_key(&loaded_canonical_url) {
+                continue;
+            }
+
+            let canonical_url = loaded_canonical_url;
 
             total_source_bytes = total_source_bytes
                 .checked_add(source.len())
@@ -1936,6 +2045,17 @@ impl ModuleGraph {
                 },
             );
         }
+
+        // A dependency may have been discovered before its target's
+        // redirect was known. Normalize every edge after graph construction.
+        for record in modules.values_mut() {
+            for dependency in &mut record.dependencies {
+                dependency.resolved_url =
+                    canonicalize_module_redirect(&dependency.resolved_url, &redirects)?;
+            }
+        }
+
+        let entry_url = canonicalize_module_redirect(&requested_entry_url, &redirects)?;
 
         Ok(Self {
             entry_url,
@@ -2076,6 +2196,7 @@ pub struct LinkedModuleEnvironment {
     imports: HashMap<String, LinkedBinding>,
     exports: HashMap<String, LinkedBinding>,
     default_export_local_binding: Option<LinkedBinding>,
+    body: Vec<ModuleBodyItem>,
 }
 
 impl LinkedModuleEnvironment {
@@ -2120,6 +2241,39 @@ impl LinkedModuleEnvironment {
     pub fn default_export_local_binding(&self) -> Option<&LinkedBinding> {
         self.default_export_local_binding.as_ref()
     }
+
+    fn runtime_scope(&self) -> Result<Scope, JsError> {
+        let mut scope = HashMap::new();
+
+        for (name, binding) in &self.locals {
+            scope.insert(
+                name.clone(),
+                BindingView {
+                    cell: binding.binding.clone(),
+                    read_only: false,
+                },
+            );
+        }
+
+        for (name, binding) in &self.imports {
+            if scope
+                .insert(
+                    name.clone(),
+                    BindingView {
+                        cell: binding.binding.clone(),
+                        read_only: true,
+                    },
+                )
+                .is_some()
+            {
+                return Err(JsError::Syntax(format!(
+                    "Duplicate module scope binding: {name}"
+                )));
+            }
+        }
+
+        Ok(scope)
+    }
 }
 
 /// A module graph with import and export binding relationships linked.
@@ -2127,6 +2281,7 @@ impl LinkedModuleEnvironment {
 pub struct LinkedModuleGraph {
     entry_url: String,
     modules: HashMap<String, LinkedModuleEnvironment>,
+    evaluation_order: Vec<String>,
 }
 
 impl LinkedModuleGraph {
@@ -2148,6 +2303,11 @@ impl LinkedModuleGraph {
     /// Looks up a linked module by canonical URL.
     pub fn module(&self, canonical_url: &str) -> Option<&LinkedModuleEnvironment> {
         self.modules.get(canonical_url)
+    }
+
+    /// Returns dependency-first module evaluation order.
+    pub fn evaluation_order(&self) -> &[String] {
+        &self.evaluation_order
     }
 }
 
@@ -2237,6 +2397,7 @@ impl ModuleLinker {
                     imports: HashMap::new(),
                     exports: HashMap::new(),
                     default_export_local_binding,
+                    body: record.parsed.body.clone(),
                 },
             );
         }
@@ -2350,11 +2511,59 @@ impl ModuleLinker {
             }
         }
 
+        let evaluation_order = module_evaluation_order(graph)?;
+
         Ok(LinkedModuleGraph {
             entry_url: graph.entry_url().to_owned(),
             modules,
+            evaluation_order,
         })
     }
+}
+
+fn module_evaluation_order(graph: &ModuleGraph) -> Result<Vec<String>, JsError> {
+    let entry = graph.entry_url().to_owned();
+    let mut states: HashMap<String, u8> = HashMap::new();
+    let mut stack = vec![(entry, false)];
+    let mut order = Vec::with_capacity(graph.len());
+
+    while let Some((url, expanded)) = stack.pop() {
+        if expanded {
+            if states.get(&url) == Some(&1) {
+                states.insert(url.clone(), 2);
+                order.push(url);
+            }
+            continue;
+        }
+
+        match states.get(&url) {
+            Some(1) | Some(2) => continue,
+            _ => {}
+        }
+
+        let record = graph.get(&url).ok_or_else(|| {
+            JsError::Reference(format!(
+                "Module '{url}' is not present while computing evaluation order"
+            ))
+        })?;
+
+        states.insert(url.clone(), 1);
+        stack.push((url, true));
+
+        for dependency in record.dependencies().iter().rev() {
+            if !states.contains_key(&dependency.resolved_url) {
+                stack.push((dependency.resolved_url.clone(), false));
+            }
+        }
+    }
+
+    if order.len() != graph.len() {
+        return Err(JsError::Reference(
+            "Module graph contains modules unreachable from its entry".into(),
+        ));
+    }
+
+    Ok(order)
 }
 
 fn find_linker_dependency(
@@ -2522,14 +2731,14 @@ enum Completion {
 }
 
 enum AssignmentTarget {
-    Binding(BindingRef),
+    Binding(BindingView),
     Property(Value, String),
 }
 
 pub struct Runtime {
     globals: HashMap<String, BindingRef>,
     // Local scopes are shared by binding cells when closures capture them.
-    scopes: Vec<HashMap<String, BindingRef>>,
+    scopes: Vec<Scope>,
     instruction_limit: usize,
     call_depth_limit: usize,
     scope_depth_limit: usize,
@@ -2731,40 +2940,111 @@ impl Runtime {
 
     fn declare(&mut self, name: &str, value: Value, constant: bool) -> Result<(), JsError> {
         let binding_limit = self.binding_limit;
-        let target = if let Some(scope) = self.scopes.last_mut() {
-            scope
+        let cell = Rc::new(RefCell::new(Binding {
+            value,
+            constant,
+            initialized: true,
+        }));
+
+        if let Some(scope) = self.scopes.last_mut() {
+            if scope.contains_key(name) {
+                return Err(JsError::Syntax(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+
+            if scope.len() >= binding_limit {
+                return Err(JsError::LimitExceeded("bindings per scope"));
+            }
+
+            scope.insert(
+                name.to_owned(),
+                BindingView {
+                    cell,
+                    read_only: false,
+                },
+            );
         } else {
-            &mut self.globals
-        };
+            if self.globals.contains_key(name) {
+                return Err(JsError::Syntax(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
 
-        if target.contains_key(name) {
-            return Err(JsError::Syntax(format!(
-                "Identifier '{name}' has already been declared"
-            )));
+            if self.globals.len() >= binding_limit {
+                return Err(JsError::LimitExceeded("bindings per scope"));
+            }
+
+            self.globals.insert(name.to_owned(), cell);
         }
-
-        if target.len() >= binding_limit {
-            return Err(JsError::LimitExceeded("bindings per scope"));
-        }
-
-        target.insert(
-            name.to_owned(),
-            Rc::new(RefCell::new(Binding {
-                value,
-                constant,
-                initialized: true,
-            })),
-        );
 
         Ok(())
     }
 
-    fn find_binding(&self, name: &str) -> Option<BindingRef> {
+    fn initialize_or_declare(
+        &mut self,
+        name: &str,
+        value: Value,
+        constant: bool,
+    ) -> Result<(), JsError> {
+        let existing = self
+            .scopes
+            .last()
+            .and_then(|scope| scope.get(name))
+            .cloned();
+
+        let Some(view) = existing else {
+            return self.declare(name, value, constant);
+        };
+
+        if view.read_only {
+            return Err(JsError::Type(
+                "Cannot initialize an imported binding".into(),
+            ));
+        }
+
+        let mut binding = view.cell.borrow_mut();
+
+        if binding.initialized {
+            return Err(JsError::Syntax(format!(
+                "Identifier '{name}' has already been initialized"
+            )));
+        }
+
+        if binding.constant != constant {
+            return Err(JsError::Syntax(format!(
+                "Declaration mutability mismatch for '{name}'"
+            )));
+        }
+
+        binding.value = value;
+        binding.initialized = true;
+        Ok(())
+    }
+
+    fn find_binding(&self, name: &str) -> Option<BindingView> {
         self.scopes
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).cloned())
-            .or_else(|| self.globals.get(name).cloned())
+            .or_else(|| {
+                self.globals.get(name).map(|cell| BindingView {
+                    cell: cell.clone(),
+                    read_only: false,
+                })
+            })
+    }
+
+    fn read_binding(view: &BindingView) -> Result<Value, JsError> {
+        let binding = view.cell.borrow();
+
+        if !binding.initialized {
+            return Err(JsError::Reference(
+                "Cannot access an uninitialized binding".into(),
+            ));
+        }
+
+        Ok(binding.value.clone())
     }
 
     pub fn evaluate(&mut self, source: &str) -> Result<Value, JsError> {
@@ -2800,6 +3080,214 @@ impl Runtime {
             Completion::Normal(value) => Ok(value),
             Completion::Return(_) => Err(JsError::Syntax("return outside function".into())),
         }
+    }
+
+    /// Link and execute a complete module graph.
+    ///
+    /// The returned graph retains live exported bindings after evaluation.
+    /// Each module is evaluated once, in dependency-first order.
+    pub fn evaluate_module_graph(
+        &mut self,
+        graph: &ModuleGraph,
+    ) -> Result<LinkedModuleGraph, JsError> {
+        let linked = graph.link()?;
+        self.evaluate_linked_module_graph(&linked)?;
+        Ok(linked)
+    }
+
+    /// Execute an already linked module graph.
+    ///
+    /// Top-level functions are initialized across the graph before any module
+    /// body executes. Each module then runs in its own lexical scope.
+    pub fn evaluate_linked_module_graph(
+        &mut self,
+        linked: &LinkedModuleGraph,
+    ) -> Result<(), JsError> {
+        // Module execution must not inherit a caller's lexical locals. Restore
+        // the caller's scopes even when parsing, instantiation, or execution fails.
+        let previous_scopes = std::mem::take(&mut self.scopes);
+
+        let execution = (|| {
+            if self.scope_depth_limit == 0 {
+                return Err(JsError::LimitExceeded("scope depth"));
+            }
+
+            let mut module_scopes: HashMap<String, Scope> =
+                HashMap::with_capacity(linked.modules.len());
+
+            for (url, environment) in &linked.modules {
+                let scope = environment.runtime_scope()?;
+
+                if scope.len() > self.binding_limit {
+                    return Err(JsError::LimitExceeded("bindings per scope"));
+                }
+
+                module_scopes.insert(url.clone(), scope);
+            }
+
+            // ECMAScript module instantiation initializes top-level function
+            // declarations before evaluation starts anywhere in the graph.
+            for url in &linked.evaluation_order {
+                let environment = linked.module(url).ok_or_else(|| {
+                    JsError::Reference(format!("Missing linked module environment for '{url}'"))
+                })?;
+
+                let scope = module_scopes.get(url).ok_or_else(|| {
+                    JsError::Reference(format!("Missing runtime scope for linked module '{url}'"))
+                })?;
+
+                for item in &environment.body {
+                    let ModuleBodyItem::Statement(Stmt::FunctionDeclaration(
+                        name,
+                        parameters,
+                        body,
+                    )) = item
+                    else {
+                        continue;
+                    };
+
+                    let view = scope.get(name).ok_or_else(|| {
+                        JsError::Reference(format!(
+                            "Function declaration '{name}' has no module binding"
+                        ))
+                    })?;
+
+                    if view.read_only {
+                        return Err(JsError::Type(format!(
+                            "Function declaration '{name}' conflicts with an imported binding"
+                        )));
+                    }
+
+                    let mut cell = view.cell.borrow_mut();
+
+                    if cell.initialized {
+                        return Err(JsError::Syntax(format!(
+                            "Function binding '{name}' was already initialized"
+                        )));
+                    }
+
+                    cell.value = Value::Function(Rc::new(FunctionValue {
+                        name: name.clone(),
+                        parameters: parameters.clone(),
+                        body: body.clone(),
+                        closure: vec![scope.clone()],
+                    }));
+                    cell.initialized = true;
+                }
+            }
+
+            // Anonymous default function declarations are hoisted too.
+            // Their synthetic default cell must be ready before any module
+            // body runs, including bodies in the same cyclic dependency set.
+            for url in &linked.evaluation_order {
+                let environment = linked.module(url).ok_or_else(|| {
+                    JsError::Reference(format!("Missing linked module environment for '{url}'"))
+                })?;
+
+                let scope = module_scopes.get(url).ok_or_else(|| {
+                    JsError::Reference(format!("Missing runtime scope for linked module '{url}'"))
+                })?;
+
+                for item in &environment.body {
+                    let ModuleBodyItem::DefaultFunction(Expr::Function(name, parameters, body)) =
+                        item
+                    else {
+                        if matches!(item, ModuleBodyItem::DefaultFunction(_)) {
+                            return Err(JsError::Syntax(
+                                "Invalid anonymous default function representation".into(),
+                            ));
+                        }
+                        continue;
+                    };
+
+                    let default_binding =
+                        environment.default_export_local_binding().ok_or_else(|| {
+                            JsError::Reference(format!(
+                                "Module '{url}' has no synthetic default binding"
+                            ))
+                        })?;
+
+                    let mut cell = default_binding.binding.borrow_mut();
+
+                    if cell.initialized {
+                        return Err(JsError::Syntax(format!(
+                            "Default function binding in '{url}' was already initialized"
+                        )));
+                    }
+
+                    cell.value = Value::Function(Rc::new(FunctionValue {
+                        name: name.clone().unwrap_or_default(),
+                        parameters: parameters.clone(),
+                        body: body.clone(),
+                        closure: vec![scope.clone()],
+                    }));
+                    cell.initialized = true;
+                }
+            }
+
+            let mut budget = self.instruction_limit;
+            let mut entry_result = Value::Undefined;
+
+            for url in &linked.evaluation_order {
+                let environment = linked.module(url).ok_or_else(|| {
+                    JsError::Reference(format!("Missing linked module environment for '{url}'"))
+                })?;
+
+                let scope = module_scopes.get(url).ok_or_else(|| {
+                    JsError::Reference(format!("Missing runtime scope for linked module '{url}'"))
+                })?;
+
+                self.scopes = vec![scope.clone()];
+                let mut last_value = Value::Undefined;
+
+                for item in &environment.body {
+                    match item {
+                        // Already initialized during graph-wide instantiation.
+                        ModuleBodyItem::Statement(Stmt::FunctionDeclaration(_, _, _)) => {}
+
+                        ModuleBodyItem::Statement(statement) => {
+                            match self.execute(statement, &mut budget)? {
+                                Completion::Normal(value) => last_value = value,
+                                Completion::Return(_) => {
+                                    return Err(JsError::Syntax(
+                                        "Return statement is not allowed at module top level"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Already initialized during module instantiation.
+                        ModuleBodyItem::DefaultFunction(_) => {}
+
+                        ModuleBodyItem::DefaultExport(expression) => {
+                            let value = self.eval(expression, &mut budget)?;
+                            let default_binding =
+                                environment.default_export_local_binding().ok_or_else(|| {
+                                    JsError::Reference(format!(
+                                        "Module '{url}' has no synthetic default binding"
+                                    ))
+                                })?;
+
+                            default_binding.initialize(value.clone())?;
+                            last_value = value;
+                        }
+                    }
+                }
+
+                if url == linked.entry_url() {
+                    entry_result = last_value;
+                }
+            }
+
+            // Keep the entry completion available to callers inspecting the
+            // execution result in a debugger; the graph API returns bindings.
+            let _ = entry_result;
+            Ok(())
+        })();
+
+        self.scopes = previous_scopes;
+        execution
     }
 
     fn evaluate_with_budget(&mut self, source: &str, budget: &mut usize) -> Result<Value, JsError> {
@@ -2851,7 +3339,7 @@ impl Runtime {
 
             Stmt::Declaration(name, expression, constant) => {
                 let value = self.eval(expression, budget)?;
-                self.declare(name, value.clone(), *constant)?;
+                self.initialize_or_declare(name, value.clone(), *constant)?;
                 Ok(Completion::Normal(value))
             }
 
@@ -2961,12 +3449,14 @@ impl Runtime {
 
                 scope.insert(
                     parameter.clone(),
-                    Rc::new(RefCell::new(Binding {
-                        value,
-                        constant: false,
-
-                        initialized: true,
-                    })),
+                    BindingView {
+                        cell: Rc::new(RefCell::new(Binding {
+                            value,
+                            constant: false,
+                            initialized: true,
+                        })),
+                        read_only: false,
+                    },
                 );
             }
 
@@ -3058,10 +3548,12 @@ impl Runtime {
                 closure: self.scopes.clone(),
             }))),
 
-            Expr::Variable(name) => self
-                .find_binding(name)
-                .map(|binding| binding.borrow().value.clone())
-                .ok_or_else(|| JsError::Reference(format!("{name} is not defined"))),
+            Expr::Variable(name) => {
+                let binding = self
+                    .find_binding(name)
+                    .ok_or_else(|| JsError::Reference(format!("{name} is not defined")))?;
+                Self::read_binding(&binding)
+            }
 
             Expr::Member(object, property) => {
                 let object = self.eval(object, budget)?;
@@ -3080,13 +3572,23 @@ impl Runtime {
 
                 match target {
                     AssignmentTarget::Binding(binding) => {
-                        let mut binding = binding.borrow_mut();
+                        if binding.read_only {
+                            return Err(JsError::Type("Assignment to an imported binding".into()));
+                        }
 
-                        if binding.constant {
+                        let mut cell = binding.cell.borrow_mut();
+
+                        if !cell.initialized {
+                            return Err(JsError::Reference(
+                                "Cannot assign to an uninitialized binding".into(),
+                            ));
+                        }
+
+                        if cell.constant {
                             return Err(JsError::Type("Assignment to constant variable".into()));
                         }
 
-                        binding.value = value.clone();
+                        cell.value = value.clone();
                     }
 
                     AssignmentTarget::Property(object, property) => {
@@ -3549,6 +4051,458 @@ mod tests {
                 ))),
             }
         }
+    }
+
+    #[test]
+    fn module_execution_runs_dependencies_and_preserves_live_imports() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/counter.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import { count, increment } from "./counter.js";
+                        export const first = count;
+                        export const second = increment();
+                        export const third = count;
+                    "#,
+                ),
+                (
+                    dependency,
+                    r#"
+                        export let count = 1;
+                        export function increment() {
+                            count = count + 1;
+                            return count;
+                        }
+                    "#,
+                ),
+            ],
+            &[(entry, "./counter.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        let entry_env = linked.module(entry).unwrap();
+        let dependency_env = linked.module(dependency).unwrap();
+
+        assert_eq!(
+            entry_env.exported_binding("first").unwrap().read().unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            entry_env
+                .exported_binding("second")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            entry_env.exported_binding("third").unwrap().read().unwrap(),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            dependency_env
+                .exported_binding("count")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            entry_env.imported_binding("count").unwrap().read().unwrap(),
+            Value::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn module_execution_evaluates_default_export_expressions() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/value.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import answer from "./value.js";
+                        export const result = answer + 1;
+                    "#,
+                ),
+                (dependency, "export default 40 + 2;"),
+            ],
+            &[(entry, "./value.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        assert_eq!(
+            linked
+                .module(dependency)
+                .unwrap()
+                .default_export_local_binding()
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(42.0)
+        );
+
+        assert_eq!(
+            linked
+                .module(entry)
+                .unwrap()
+                .exported_binding("result")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(43.0)
+        );
+    }
+
+    #[test]
+    fn module_execution_hoists_functions_across_circular_dependencies() {
+        let first = "https://example.test/first.js";
+        let second = "https://example.test/second.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    first,
+                    r#"
+                        import { readSecond } from "./second.js";
+                        export function readFirst() {
+                            return 10;
+                        }
+                        export const observed = readSecond();
+                    "#,
+                ),
+                (
+                    second,
+                    r#"
+                        import { readFirst } from "./first.js";
+                        export function readSecond() {
+                            return readFirst();
+                        }
+                    "#,
+                ),
+            ],
+            &[
+                (first, "./second.js", second),
+                (second, "./first.js", first),
+            ],
+        );
+
+        let graph = ModuleGraph::build(first, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        assert_eq!(
+            linked
+                .module(first)
+                .unwrap()
+                .exported_binding("observed")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(10.0)
+        );
+    }
+
+    #[test]
+    fn module_execution_hoists_anonymous_default_functions_across_cycles() {
+        let first = "https://example.test/first.js";
+        let second = "https://example.test/second.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    first,
+                    r#"
+                        import defaultValue from "./second.js";
+                        export function callDefault() {
+                            return defaultValue();
+                        }
+                        export const observed = defaultValue();
+                    "#,
+                ),
+                (
+                    second,
+                    r#"
+                        import { callDefault } from "./first.js";
+                        export const beforeDefaultDeclaration = callDefault();
+                        export default function() {
+                            return 42;
+                        }
+                    "#,
+                ),
+            ],
+            &[
+                (first, "./second.js", second),
+                (second, "./first.js", first),
+            ],
+        );
+
+        let graph = ModuleGraph::build(first, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        assert_eq!(
+            linked
+                .module(second)
+                .unwrap()
+                .exported_binding("beforeDefaultDeclaration")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(42.0)
+        );
+
+        assert_eq!(
+            linked
+                .module(first)
+                .unwrap()
+                .exported_binding("observed")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(42.0)
+        );
+    }
+
+    #[test]
+    fn module_execution_rejects_temporal_dead_zone_reads_in_cycles() {
+        let first = "https://example.test/first.js";
+        let second = "https://example.test/second.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    first,
+                    r#"
+                        import { early } from "./second.js";
+                        export let later = 5;
+                    "#,
+                ),
+                (
+                    second,
+                    r#"
+                        import { later } from "./first.js";
+                        export const early = later;
+                    "#,
+                ),
+            ],
+            &[
+                (first, "./second.js", second),
+                (second, "./first.js", first),
+            ],
+        );
+
+        let graph = ModuleGraph::build(first, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate_module_graph(&graph),
+            Err(JsError::Reference(_))
+        ));
+
+        // The runtime must restore its caller scope after a module failure.
+        assert_eq!(runtime.evaluate("20 + 22").unwrap(), Value::Number(42.0));
+    }
+
+    #[test]
+    fn module_execution_rejects_assignment_to_imported_bindings() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import { value } from "./dep.js";
+                        value = 99;
+                    "#,
+                ),
+                (dependency, "export let value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate_module_graph(&graph),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn module_execution_runs_reexported_imports_in_dependency_order() {
+        let entry = "https://example.test/main.js";
+        let barrel = "https://example.test/barrel.js";
+        let source_module = "https://example.test/source.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import { value, bump } from "./barrel.js";
+                        record("entry");
+                        export const before = value;
+                        bump();
+                        export const after = value;
+                    "#,
+                ),
+                (
+                    barrel,
+                    r#"
+                        import { value, bump } from "./source.js";
+                        record("barrel");
+                        export { value, bump };
+                    "#,
+                ),
+                (
+                    source_module,
+                    r#"
+                        record("source");
+                        export let value = 5;
+                        export function bump() {
+                            value = value + 1;
+                        }
+                    "#,
+                ),
+            ],
+            &[
+                (entry, "./barrel.js", barrel),
+                (barrel, "./source.js", source_module),
+            ],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+
+        let execution_order = Rc::new(RefCell::new(Vec::<String>::new()));
+        let captured_order = execution_order.clone();
+
+        runtime
+            .register_native_function("record", move |arguments| {
+                let Some(Value::String(label)) = arguments.first() else {
+                    return Err(JsError::Type("record expects one string argument".into()));
+                };
+
+                captured_order.borrow_mut().push(label.clone());
+                Ok(Value::Undefined)
+            })
+            .unwrap();
+
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        assert_eq!(*execution_order.borrow(), vec!["source", "barrel", "entry"]);
+
+        let entry_env = linked.module(entry).unwrap();
+        let barrel_env = linked.module(barrel).unwrap();
+        let source_env = linked.module(source_module).unwrap();
+
+        assert_eq!(
+            entry_env
+                .exported_binding("before")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(5.0)
+        );
+        assert_eq!(
+            entry_env.exported_binding("after").unwrap().read().unwrap(),
+            Value::Number(6.0)
+        );
+        assert_eq!(
+            source_env
+                .exported_binding("value")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(6.0)
+        );
+
+        assert!(
+            barrel_env
+                .exported_binding("value")
+                .unwrap()
+                .same_cell_as(source_env.exported_binding("value").unwrap())
+        );
+
+        assert!(
+            entry_env
+                .imported_binding("value")
+                .unwrap()
+                .same_cell_as(source_env.exported_binding("value").unwrap())
+        );
+
+        assert_eq!(
+            linked.evaluation_order(),
+            &[
+                source_module.to_owned(),
+                barrel.to_owned(),
+                entry.to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn module_execution_runs_a_shared_dependency_only_once() {
+        use std::cell::Cell;
+
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/side-effect.js";
+        let executions = Rc::new(Cell::new(0));
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import "./side-effect.js";
+                        import "./side-effect.js";
+                        export const completed = true;
+                    "#,
+                ),
+                (dependency, "recordExecution(); export const value = 1;"),
+            ],
+            &[(entry, "./side-effect.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+        let execution_counter = executions.clone();
+
+        runtime
+            .register_native_function("recordExecution", move |_| {
+                execution_counter.set(execution_counter.get() + 1);
+                Ok(Value::Undefined)
+            })
+            .unwrap();
+
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        assert_eq!(executions.get(), 1);
+        assert_eq!(
+            linked
+                .module(entry)
+                .unwrap()
+                .exported_binding("completed")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Boolean(true)
+        );
     }
 
     #[test]

@@ -7,7 +7,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
 use katz_html::ParserInput;
-use katz_js::{CallContext, HostObject};
+use katz_js::{CallContext, HostObject, ModuleGraph, ModuleResolver, ModuleSource};
+use url::Url;
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
 
@@ -23,6 +24,7 @@ enum ParserResourceKind {
 struct ParserResourceCompletionMessage {
     script_index: usize,
     kind: ParserResourceKind,
+    requested_url: Option<String>,
     result: Result<ScriptResourceResponse, ScriptResourceError>,
 }
 
@@ -289,6 +291,18 @@ impl KatzDomRuntime {
                 JsError::Type("No external script resource loader is configured".into())
             })?;
 
+        let requested_url = if matches!(
+            kind,
+            ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
+        ) {
+            Some(resolve_external_module_url(
+                src,
+                self.environment.document_base_url.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
         let request = ScriptResourceRequest {
             src: src.to_owned(),
             base_url: self.environment.document_base_url.clone(),
@@ -300,6 +314,7 @@ impl KatzDomRuntime {
             let _ = sender.send(ParserResourceCompletionMessage {
                 script_index,
                 kind,
+                requested_url,
                 result,
             });
         });
@@ -324,12 +339,24 @@ impl KatzDomRuntime {
         let source_result = completion
             .result
             .map_err(script_resource_error_to_js_error)
-            .and_then(|response| {
+            .and_then(|mut response| {
                 if is_module {
-                    validate_external_module_response(response, MAX_SCRIPT_RESOURCE_BYTES)
+                    validate_external_module_response_metadata(
+                        &response,
+                        MAX_SCRIPT_RESOURCE_BYTES,
+                    )?;
+
+                    if response.final_url.is_none() {
+                        response.final_url = completion.requested_url.clone();
+                    }
                 } else {
-                    validate_external_script_response(response, MAX_SCRIPT_RESOURCE_BYTES)
+                    validate_external_script_response_metadata(
+                        &response,
+                        MAX_SCRIPT_RESOURCE_BYTES,
+                    )?;
                 }
+
+                Ok(response)
             });
 
         match completion.kind {
@@ -376,10 +403,10 @@ impl KatzDomRuntime {
 
                 // Async scripts never receive parser document.write access.
                 let previous_parser_input = self.environment.parser_input.replace(None);
-                let evaluation = if completion.kind == ParserResourceKind::ModuleAsync {
-                    self.runtime.evaluate_module(&source)
+                let evaluation = if is_module {
+                    evaluate_module_response(&mut self.runtime, &self.environment, source)
                 } else {
-                    self.runtime.evaluate(&source)
+                    self.runtime.evaluate(&source.body).map(|_| ())
                 };
                 self.environment.parser_input.replace(previous_parser_input);
 
@@ -497,9 +524,9 @@ impl KatzDomRuntime {
             };
 
             let evaluation = if deferred.module {
-                self.runtime.evaluate_module(&source)
+                evaluate_module_response(&mut self.runtime, &self.environment, source)
             } else {
-                self.runtime.evaluate(&source)
+                self.runtime.evaluate(&source.body).map(|_| ())
             };
 
             match evaluation {
@@ -559,10 +586,11 @@ impl KatzDomRuntime {
                         .send(ParserResourceCompletionMessage {
                             script_index,
                             kind: ParserResourceKind::ModuleAsync,
+                            requested_url: None,
                             result: Ok(ScriptResourceResponse {
                                 body: data.inline_source.clone(),
                                 content_type: "text/javascript".to_owned(),
-                                final_url: None,
+                                final_url: Some(inline_module_entry_url(&self.environment)),
                             }),
                         })
                         .map_err(|_| {
@@ -581,7 +609,11 @@ impl KatzDomRuntime {
                 // have their source; external modules complete through the
                 // resource channel and join this same ordered queue.
                 let initial_result = if data.src.is_none() {
-                    Some(Ok(data.inline_source.clone()))
+                    Some(Ok(ScriptResourceResponse {
+                        body: data.inline_source.clone(),
+                        content_type: "text/javascript".to_owned(),
+                        final_url: Some(inline_module_entry_url(&self.environment)),
+                    }))
                 } else {
                     None
                 };
@@ -963,7 +995,7 @@ fn collect_html_script_nodes(document: &Document) -> Vec<NodeId> {
 struct DeferredScript {
     script_index: usize,
     module: bool,
-    result: Option<Result<String, JsError>>,
+    result: Option<Result<ScriptResourceResponse, JsError>>,
 }
 
 struct ScriptElementData {
@@ -1045,6 +1077,14 @@ fn validate_external_script_response(
     response: ScriptResourceResponse,
     max_bytes: usize,
 ) -> Result<String, JsError> {
+    validate_external_script_response_metadata(&response, max_bytes)?;
+    Ok(response.body)
+}
+
+fn validate_external_script_response_metadata(
+    response: &ScriptResourceResponse,
+    max_bytes: usize,
+) -> Result<(), JsError> {
     if response.body.len() > max_bytes {
         return Err(JsError::Type(format!(
             "External script response exceeds the {max_bytes}-byte limit"
@@ -1060,13 +1100,13 @@ fn validate_external_script_response(
         )));
     }
 
-    Ok(response.body)
+    Ok(())
 }
 
-fn validate_external_module_response(
-    response: ScriptResourceResponse,
+fn validate_external_module_response_metadata(
+    response: &ScriptResourceResponse,
     max_bytes: usize,
-) -> Result<String, JsError> {
+) -> Result<(), JsError> {
     if response.body.len() > max_bytes {
         return Err(JsError::Type(format!(
             "External module response exceeds the {max_bytes}-byte limit"
@@ -1082,7 +1122,144 @@ fn validate_external_module_response(
         )));
     }
 
-    Ok(response.body)
+    Ok(())
+}
+
+const INLINE_MODULE_FALLBACK_URL: &str = "katz-inline://document/inline-module.js";
+
+fn inline_module_entry_url(environment: &DomEnvironment) -> String {
+    environment
+        .document_base_url
+        .clone()
+        .unwrap_or_else(|| INLINE_MODULE_FALLBACK_URL.to_owned())
+}
+
+/// Resolve an external script URL for use as its module graph identity.
+/// The resource loader still receives the original `src` and base URL.
+fn resolve_external_module_url(src: &str, base_url: Option<&str>) -> Result<String, JsError> {
+    if let Ok(absolute) = Url::parse(src) {
+        return Ok(absolute.to_string());
+    }
+
+    let base = match base_url {
+        Some(value) => Url::parse(value)
+            .map_err(|error| JsError::Type(format!("Invalid document base URL: {error}")))?,
+        None => Url::parse("katz-inline://document/").expect("static fallback URL is valid"),
+    };
+
+    base.join(src)
+        .map(|url| url.to_string())
+        .map_err(|error| JsError::Type(format!("Invalid module script URL: {error}")))
+}
+
+fn canonicalize_absolute_module_url(value: &str) -> Result<String, JsError> {
+    Url::parse(value)
+        .map(|url| url.to_string())
+        .map_err(|error| JsError::Type(format!("Invalid canonical module URL: {error}")))
+}
+
+/// Resolve URL-like module specifiers. Bare specifiers require import maps,
+/// which are not implemented yet.
+fn resolve_module_specifier(referrer: &str, specifier: &str) -> Result<String, JsError> {
+    if let Ok(absolute) = Url::parse(specifier) {
+        return Ok(absolute.to_string());
+    }
+
+    if !(specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../"))
+    {
+        return Err(JsError::Type(format!(
+            "Bare module specifier '{specifier}' requires import maps, which are not supported"
+        )));
+    }
+
+    let base = Url::parse(referrer)
+        .map_err(|error| JsError::Reference(format!("Invalid module referrer URL: {error}")))?;
+
+    base.join(specifier)
+        .map(|url| url.to_string())
+        .map_err(|error| {
+            JsError::Reference(format!("Could not resolve module '{specifier}': {error}"))
+        })
+}
+
+#[derive(Debug)]
+struct ScriptModuleResolver {
+    loader: Option<Rc<dyn ScriptResourceLoader>>,
+    preloaded: RefCell<Option<ModuleSource>>,
+}
+
+impl ModuleResolver for ScriptModuleResolver {
+    fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, JsError> {
+        resolve_module_specifier(referrer, specifier)
+    }
+
+    fn load(&self, canonical_url: &str, max_bytes: usize) -> Result<String, JsError> {
+        self.load_module(canonical_url, max_bytes)
+            .map(|module| module.source)
+    }
+
+    fn load_module(&self, canonical_url: &str, max_bytes: usize) -> Result<ModuleSource, JsError> {
+        let cached = self.preloaded.borrow_mut().take();
+
+        if let Some(source) = cached {
+            if source.canonical_url == canonical_url {
+                return Ok(source);
+            }
+
+            *self.preloaded.borrow_mut() = Some(source);
+        }
+
+        let loader = self.loader.as_ref().ok_or_else(|| {
+            JsError::Type(format!(
+                "No external script resource loader is configured for module '{canonical_url}'"
+            ))
+        })?;
+
+        let request = ScriptResourceRequest {
+            src: canonical_url.to_owned(),
+            base_url: None,
+            max_bytes: max_bytes.min(MAX_SCRIPT_RESOURCE_BYTES),
+        };
+
+        let response = loader
+            .load(&request)
+            .map_err(script_resource_error_to_js_error)?;
+
+        validate_external_module_response_metadata(&response, request.max_bytes)?;
+
+        let final_url = response.final_url.as_deref().unwrap_or(canonical_url);
+
+        Ok(ModuleSource {
+            canonical_url: canonicalize_absolute_module_url(final_url)?,
+            source: response.body,
+        })
+    }
+}
+
+/// Evaluate a module script and all its static dependencies.
+fn evaluate_module_response(
+    runtime: &mut JsRuntime,
+    environment: &DomEnvironment,
+    response: ScriptResourceResponse,
+) -> Result<(), JsError> {
+    let entry_url = response
+        .final_url
+        .as_deref()
+        .unwrap_or(INLINE_MODULE_FALLBACK_URL);
+
+    let canonical_url = canonicalize_absolute_module_url(entry_url)?;
+
+    let resolver = ScriptModuleResolver {
+        loader: environment.script_resource_loader.clone(),
+        preloaded: RefCell::new(Some(ModuleSource {
+            canonical_url: canonical_url.clone(),
+            source: response.body,
+        })),
+    };
+
+    let graph = ModuleGraph::build(canonical_url, &resolver)?;
+    runtime.evaluate_module_graph(&graph)?;
+    Ok(())
 }
 
 fn script_resource_error_to_js_error(error: ScriptResourceError) -> JsError {
@@ -3895,6 +4072,146 @@ mod tests {
                 .unwrap(),
             JsValue::String("unchanged".into())
         );
+    }
+
+    #[test]
+    fn external_module_loads_relative_dependency_from_entry_url() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/modules/main.js".to_owned(),
+                fake_script_response(
+                    r#"import { message } from "./dep.js"; document.getElementById("output").textContent = message;"#,
+                    "text/javascript",
+                ),
+            ),
+            (
+                "https://example.test/modules/dep.js".to_owned(),
+                fake_script_response(
+                    r#"export const message = "relative-dependency";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"<html><body>
+                    <p id="output"></p>
+                    <script type="module" src="/modules/main.js"></script>
+                </body></html>"#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("relative-dependency".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].src, "/modules/main.js");
+        assert_eq!(requests[1].src, "https://example.test/modules/dep.js");
+    }
+
+    #[test]
+    fn external_module_resolves_dependencies_against_redirected_final_url() {
+        let engine = KatzEngine::new();
+
+        let mut redirected_entry = fake_script_response(
+            r#"import { message } from "./dep.js"; document.getElementById("output").textContent = message;"#,
+            "text/javascript",
+        );
+        redirected_entry.final_url = Some("https://cdn.example.test/assets/main.js".to_owned());
+
+        let (loader, requests) = fake_resource_loader([
+            ("/redirect/main.js".to_owned(), redirected_entry),
+            (
+                "https://cdn.example.test/assets/dep.js".to_owned(),
+                fake_script_response(
+                    r#"export const message = "redirect-relative-dependency";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"<html><body>
+                    <p id="output"></p>
+                    <script type="module" src="/redirect/main.js"></script>
+                </body></html>"#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("redirect-relative-dependency".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].src, "/redirect/main.js");
+        assert_eq!(requests[1].src, "https://cdn.example.test/assets/dep.js");
+    }
+
+    #[test]
+    fn external_module_dependency_failure_prevents_entry_evaluation() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([(
+            "/modules/main.js".to_owned(),
+            fake_script_response(
+                r#"document.getElementById("output").textContent = "should-not-run"; import { value } from "./missing.js";"#,
+                "text/javascript",
+            ),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"<html><body>
+                    <p id="output">unchanged</p>
+                    <script type="module" src="/modules/main.js"></script>
+                </body></html>"#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(matches!(&report.errors[0].error, JsError::Reference(_)));
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("unchanged".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].src, "https://example.test/modules/missing.js");
     }
 
     #[test]

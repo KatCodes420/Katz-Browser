@@ -8,6 +8,7 @@ rust-version.workspace = true
 katz-js = { path = "../katz-js" }
 katz-dom = { path = "../katz-dom" }
 katz-html = { path = "../katz-html" }
+url = "2.5"
 
 [lints]
 workspace = true
