@@ -1,8 +1,9 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 const MAX_ARRAY_LENGTH: usize = 1_000_000;
+const MAX_SOURCE_SIZE: usize = 1024 * 1024;
 
 pub struct ObjectValue {
     properties: HashMap<String, Value>,
@@ -305,7 +306,7 @@ enum Token {
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token>, JsError> {
-    if source.len() > 1024 * 1024 {
+    if source.len() > MAX_SOURCE_SIZE {
         return Err(JsError::LimitExceeded("source size"));
     }
 
@@ -1644,6 +1645,307 @@ pub fn parse_module(source: &str) -> Result<ParsedModule, JsError> {
     parser.parse_module_program(source)
 }
 
+/// Host-controlled resolution and loading of JavaScript modules.
+///
+/// Implementations own URL policy, filesystem access, network access,
+/// redirects, security checks, and resource loading. The JavaScript
+/// interpreter itself receives no network capability.
+pub trait ModuleResolver {
+    /// Resolve a module specifier relative to its referring module.
+    ///
+    /// The returned string must be a canonical module URL or identifier.
+    fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, JsError>;
+
+    /// Load source text for a previously resolved canonical module URL.
+    ///
+    /// The host must enforce `max_bytes` before buffering or returning the
+    /// response. The graph independently checks the returned string length.
+    fn load(&self, canonical_url: &str, max_bytes: usize) -> Result<String, JsError>;
+}
+
+/// Resource limits applied while constructing a module graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleGraphLimits {
+    /// Maximum number of distinct modules in the graph.
+    pub max_modules: usize,
+    /// Maximum combined source size, measured in UTF-8 bytes.
+    pub max_total_source_bytes: usize,
+}
+
+impl Default for ModuleGraphLimits {
+    fn default() -> Self {
+        Self {
+            max_modules: 1024,
+            max_total_source_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// Identifies how a module depends on another module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleDependencyKind {
+    Import,
+    ReExport,
+}
+
+/// One resolved edge in the module dependency graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleDependency {
+    /// Original import or re-export specifier.
+    pub specifier: String,
+    /// Canonical URL returned by the host resolver.
+    pub resolved_url: String,
+    /// Whether this edge came from an import or a re-export.
+    pub kind: ModuleDependencyKind,
+}
+
+/// One parsed module and its resolved outgoing dependencies.
+#[derive(Clone, Debug)]
+pub struct ModuleRecord {
+    canonical_url: String,
+    parsed: ParsedModule,
+    dependencies: Vec<ModuleDependency>,
+}
+
+impl ModuleRecord {
+    /// Returns this module's canonical URL.
+    pub fn canonical_url(&self) -> &str {
+        &self.canonical_url
+    }
+
+    /// Returns the parsed module syntax and metadata.
+    pub fn parsed_module(&self) -> &ParsedModule {
+        &self.parsed
+    }
+
+    /// Returns dependencies in the order they were discovered.
+    pub fn dependencies(&self) -> &[ModuleDependency] {
+        &self.dependencies
+    }
+}
+
+/// A deduplicated graph of parsed JavaScript modules.
+///
+/// Graph construction loads and parses dependencies but does not link
+/// imported bindings or execute module bodies. Cycles are supported:
+/// each canonical module URL is loaded at most once.
+#[derive(Clone, Debug)]
+pub struct ModuleGraph {
+    entry_url: String,
+    modules: HashMap<String, ModuleRecord>,
+    load_order: Vec<String>,
+}
+
+impl ModuleGraph {
+    /// Build a graph using the default resource limits.
+    ///
+    /// `entry_url` must already be a canonical URL supplied by the host.
+    pub fn build(
+        entry_url: impl Into<String>,
+        resolver: &dyn ModuleResolver,
+    ) -> Result<Self, JsError> {
+        Self::build_with_limits(entry_url, resolver, ModuleGraphLimits::default())
+    }
+
+    /// Build a graph using explicit resource limits.
+    pub fn build_with_limits(
+        entry_url: impl Into<String>,
+        resolver: &dyn ModuleResolver,
+        limits: ModuleGraphLimits,
+    ) -> Result<Self, JsError> {
+        let entry_url = entry_url.into();
+
+        if entry_url.trim().is_empty() {
+            return Err(JsError::Syntax("Module entry URL cannot be empty".into()));
+        }
+
+        if limits.max_modules == 0 {
+            return Err(JsError::LimitExceeded("module graph modules"));
+        }
+
+        let mut modules = HashMap::new();
+        let mut load_order = Vec::new();
+
+        // Iterative traversal avoids unbounded recursive graph walks.
+        let mut pending = vec![entry_url.clone()];
+        let mut scheduled = HashSet::new();
+        scheduled.insert(entry_url.clone());
+
+        let mut next_pending = 0;
+        let mut total_source_bytes = 0usize;
+        let mut resolution_cache: HashMap<(String, String), String> = HashMap::new();
+
+        while next_pending < pending.len() {
+            let canonical_url = pending[next_pending].clone();
+            next_pending += 1;
+
+            if modules.contains_key(&canonical_url) {
+                continue;
+            }
+
+            if modules.len() >= limits.max_modules {
+                return Err(JsError::LimitExceeded("module graph modules"));
+            }
+
+            let remaining_source_bytes = limits
+                .max_total_source_bytes
+                .saturating_sub(total_source_bytes);
+            let max_source_bytes = remaining_source_bytes.min(MAX_SOURCE_SIZE);
+
+            let source = resolver
+                .load(&canonical_url, max_source_bytes)
+                .map_err(|error| match error {
+                    JsError::LimitExceeded(limit) => JsError::LimitExceeded(limit),
+                    other => JsError::Reference(format!(
+                        "Failed to load module '{canonical_url}': {other}"
+                    )),
+                })?;
+
+            // Verify the host honored the supplied byte budget.
+            if source.len() > max_source_bytes {
+                return Err(JsError::LimitExceeded("module graph source size"));
+            }
+
+            total_source_bytes = total_source_bytes
+                .checked_add(source.len())
+                .ok_or(JsError::LimitExceeded("module graph source size"))?;
+
+            let parsed = parse_module(&source).map_err(|error| {
+                JsError::Syntax(format!("Failed to parse module '{canonical_url}': {error}"))
+            })?;
+
+            let mut dependencies = Vec::new();
+
+            // Resolve imports while preserving individual import edges.
+            for import in parsed.imports() {
+                let resolved_url = resolve_module_dependency(
+                    resolver,
+                    &canonical_url,
+                    &import.specifier,
+                    &mut resolution_cache,
+                )?;
+
+                dependencies.push(ModuleDependency {
+                    specifier: import.specifier.clone(),
+                    resolved_url: resolved_url.clone(),
+                    kind: ModuleDependencyKind::Import,
+                });
+
+                if scheduled.insert(resolved_url.clone()) {
+                    if scheduled.len() > limits.max_modules {
+                        return Err(JsError::LimitExceeded("module graph modules"));
+                    }
+                    pending.push(resolved_url);
+                }
+            }
+
+            // Re-exports also introduce module graph dependencies.
+            for export in parsed.exports() {
+                let Some(specifier) = &export.from else {
+                    continue;
+                };
+
+                let resolved_url = resolve_module_dependency(
+                    resolver,
+                    &canonical_url,
+                    specifier,
+                    &mut resolution_cache,
+                )?;
+
+                dependencies.push(ModuleDependency {
+                    specifier: specifier.clone(),
+                    resolved_url: resolved_url.clone(),
+                    kind: ModuleDependencyKind::ReExport,
+                });
+
+                if scheduled.insert(resolved_url.clone()) {
+                    if scheduled.len() > limits.max_modules {
+                        return Err(JsError::LimitExceeded("module graph modules"));
+                    }
+                    pending.push(resolved_url);
+                }
+            }
+
+            load_order.push(canonical_url.clone());
+
+            modules.insert(
+                canonical_url.clone(),
+                ModuleRecord {
+                    canonical_url,
+                    parsed,
+                    dependencies,
+                },
+            );
+        }
+
+        Ok(Self {
+            entry_url,
+            modules,
+            load_order,
+        })
+    }
+
+    /// Returns the canonical URL of the entry module.
+    pub fn entry_url(&self) -> &str {
+        &self.entry_url
+    }
+
+    /// Returns the number of distinct modules in this graph.
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns whether this graph contains no modules.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// Finds a module by canonical URL.
+    pub fn get(&self, canonical_url: &str) -> Option<&ModuleRecord> {
+        self.modules.get(canonical_url)
+    }
+
+    /// Returns canonical URLs in graph discovery order.
+    pub fn load_order(&self) -> &[String] {
+        &self.load_order
+    }
+
+    /// Iterates over records in graph discovery order.
+    pub fn modules_in_load_order(&self) -> impl Iterator<Item = &ModuleRecord> {
+        self.load_order
+            .iter()
+            .filter_map(|url| self.modules.get(url))
+    }
+}
+
+fn resolve_module_dependency(
+    resolver: &dyn ModuleResolver,
+    referrer: &str,
+    specifier: &str,
+    cache: &mut HashMap<(String, String), String>,
+) -> Result<String, JsError> {
+    let key = (referrer.to_owned(), specifier.to_owned());
+
+    if let Some(cached) = cache.get(&key) {
+        return Ok(cached.clone());
+    }
+
+    let resolved = resolver.resolve(referrer, specifier).map_err(|error| {
+        JsError::Reference(format!(
+            "Failed to resolve module specifier '{specifier}' from '{referrer}': {error}"
+        ))
+    })?;
+
+    if resolved.trim().is_empty() {
+        return Err(JsError::Syntax(format!(
+            "Resolver returned an empty URL for module specifier '{specifier}'"
+        )));
+    }
+
+    cache.insert(key, resolved.clone());
+    Ok(resolved)
+}
+
 #[derive(Clone, Debug)]
 struct Binding {
     value: Value,
@@ -2551,9 +2853,85 @@ fn call_native_function(
 
 #[cfg(test)]
 mod tests {
-    use super::{HostObject, JsError, ModuleImportBinding, Runtime, Value, parse_module};
+    use super::{
+        HostObject, JsError, ModuleDependencyKind, ModuleGraph, ModuleGraphLimits,
+        ModuleImportBinding, ModuleResolver, Runtime, Value, parse_module,
+    };
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::rc::Rc;
+
+    #[derive(Default)]
+    struct MapModuleResolver {
+        sources: HashMap<String, String>,
+        resolutions: HashMap<(String, String), String>,
+        load_counts: RefCell<HashMap<String, usize>>,
+        load_limits: RefCell<HashMap<String, usize>>,
+        resolve_counts: RefCell<HashMap<(String, String), usize>>,
+    }
+
+    impl MapModuleResolver {
+        fn new(sources: &[(&str, &str)], resolutions: &[(&str, &str, &str)]) -> Self {
+            Self {
+                sources: sources
+                    .iter()
+                    .map(|(url, source)| ((*url).to_owned(), (*source).to_owned()))
+                    .collect(),
+                resolutions: resolutions
+                    .iter()
+                    .map(|(referrer, specifier, url)| {
+                        (
+                            ((*referrer).to_owned(), (*specifier).to_owned()),
+                            (*url).to_owned(),
+                        )
+                    })
+                    .collect(),
+                load_counts: RefCell::new(HashMap::new()),
+                load_limits: RefCell::new(HashMap::new()),
+                resolve_counts: RefCell::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl ModuleResolver for MapModuleResolver {
+        fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, JsError> {
+            let key = (referrer.to_owned(), specifier.to_owned());
+
+            *self
+                .resolve_counts
+                .borrow_mut()
+                .entry(key.clone())
+                .or_insert(0) += 1;
+
+            self.resolutions.get(&key).cloned().ok_or_else(|| {
+                JsError::Reference(format!(
+                    "No test resolution for '{specifier}' from '{referrer}'"
+                ))
+            })
+        }
+
+        fn load(&self, canonical_url: &str, max_bytes: usize) -> Result<String, JsError> {
+            *self
+                .load_counts
+                .borrow_mut()
+                .entry(canonical_url.to_owned())
+                .or_insert(0) += 1;
+
+            self.load_limits
+                .borrow_mut()
+                .insert(canonical_url.to_owned(), max_bytes);
+
+            let source = self.sources.get(canonical_url).ok_or_else(|| {
+                JsError::Reference(format!("No test source for '{canonical_url}'"))
+            })?;
+
+            if source.len() > max_bytes {
+                return Err(JsError::LimitExceeded("module source size"));
+            }
+
+            Ok(source.clone())
+        }
+    }
 
     #[derive(Debug)]
     struct TestHostObject {
@@ -2595,6 +2973,304 @@ mod tests {
                 ))),
             }
         }
+    }
+
+    #[test]
+    fn module_graph_loads_imports_and_re_exports() {
+        let entry = "https://example.test/app/main.js";
+        let dependency = "https://example.test/app/dep.js";
+        let barrel = "https://example.test/app/barrel.js";
+        let nested = "https://example.test/app/nested.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import { value } from "./dep.js";
+                        export { name as publicName } from "./barrel.js";
+                    "#,
+                ),
+                (dependency, "export const value = 7;"),
+                (barrel, r#"export { name } from "./nested.js";"#),
+                (nested, "export const name = 9;"),
+            ],
+            &[
+                (entry, "./dep.js", dependency),
+                (entry, "./barrel.js", barrel),
+                (barrel, "./nested.js", nested),
+            ],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+
+        assert_eq!(graph.entry_url(), entry);
+        assert_eq!(graph.len(), 4);
+        assert!(!graph.is_empty());
+
+        let entry_record = graph.get(entry).unwrap();
+        assert_eq!(entry_record.dependencies().len(), 2);
+        assert_eq!(
+            entry_record.dependencies()[0].kind,
+            ModuleDependencyKind::Import
+        );
+        assert_eq!(
+            entry_record.dependencies()[1].kind,
+            ModuleDependencyKind::ReExport
+        );
+        assert_eq!(entry_record.dependencies()[0].resolved_url, dependency);
+        assert_eq!(entry_record.dependencies()[1].resolved_url, barrel);
+
+        assert_eq!(
+            graph.get(barrel).unwrap().dependencies()[0].resolved_url,
+            nested
+        );
+
+        assert_eq!(
+            graph.load_order(),
+            &[
+                entry.to_owned(),
+                dependency.to_owned(),
+                barrel.to_owned(),
+                nested.to_owned()
+            ]
+        );
+
+        for url in [entry, dependency, barrel, nested] {
+            assert_eq!(
+                *resolver.load_counts.borrow().get(url).unwrap(),
+                1,
+                "module should only be loaded once: {url}"
+            );
+        }
+
+        assert_eq!(graph.modules_in_load_order().count(), 4);
+    }
+
+    #[test]
+    fn module_graph_handles_cycles_without_reloading_modules() {
+        let first = "https://example.test/first.js";
+        let second = "https://example.test/second.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (first, r#"import "./second.js"; export const first = 1;"#),
+                (second, r#"import "./first.js"; export const second = 2;"#),
+            ],
+            &[
+                (first, "./second.js", second),
+                (second, "./first.js", first),
+            ],
+        );
+
+        let graph = ModuleGraph::build(first, &resolver).unwrap();
+
+        assert_eq!(graph.len(), 2);
+        assert_eq!(
+            graph.get(first).unwrap().dependencies()[0].resolved_url,
+            second
+        );
+        assert_eq!(
+            graph.get(second).unwrap().dependencies()[0].resolved_url,
+            first
+        );
+
+        assert_eq!(*resolver.load_counts.borrow().get(first).unwrap(), 1);
+        assert_eq!(*resolver.load_counts.borrow().get(second).unwrap(), 1);
+    }
+
+    #[test]
+    fn module_graph_deduplicates_repeated_dependency_resolution_and_loading() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import "./dep.js";
+                        import { value } from "./dep.js";
+                    "#,
+                ),
+                (dependency, "export const value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+
+        assert_eq!(graph.len(), 2);
+        assert_eq!(graph.get(entry).unwrap().dependencies().len(), 2);
+        assert_eq!(*resolver.load_counts.borrow().get(dependency).unwrap(), 1);
+        assert_eq!(
+            *resolver
+                .resolve_counts
+                .borrow()
+                .get(&(entry.to_owned(), "./dep.js".to_owned()))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn module_graph_enforces_module_count_limit() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (entry, r#"import "./dep.js";"#),
+                (dependency, "const value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let result = ModuleGraph::build_with_limits(
+            entry,
+            &resolver,
+            ModuleGraphLimits {
+                max_modules: 1,
+                max_total_source_bytes: 1024,
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(JsError::LimitExceeded("module graph modules"))
+        ));
+    }
+
+    #[test]
+    fn module_graph_checks_module_limit_before_queueing_dependencies() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (entry, r#"import "./dep.js";"#),
+                (dependency, "const value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let result = ModuleGraph::build_with_limits(
+            entry,
+            &resolver,
+            ModuleGraphLimits {
+                max_modules: 1,
+                max_total_source_bytes: 1024,
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(JsError::LimitExceeded("module graph modules"))
+        ));
+        assert!(!resolver.load_counts.borrow().contains_key(dependency));
+    }
+
+    #[test]
+    fn module_graph_passes_remaining_source_budget_to_resolver() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+        let entry_source = r#"import "./dep.js";"#;
+        let dependency_source = "const value = 1;";
+        let total_limit = entry_source.len() + dependency_source.len();
+
+        let resolver = MapModuleResolver::new(
+            &[(entry, entry_source), (dependency, dependency_source)],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        ModuleGraph::build_with_limits(
+            entry,
+            &resolver,
+            ModuleGraphLimits {
+                max_modules: 2,
+                max_total_source_bytes: total_limit,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *resolver.load_limits.borrow().get(entry).unwrap(),
+            total_limit
+        );
+        assert_eq!(
+            *resolver.load_limits.borrow().get(dependency).unwrap(),
+            dependency_source.len()
+        );
+    }
+
+    #[test]
+    fn module_graph_rejects_resolver_that_ignores_source_budget() {
+        struct OversizedResolver;
+
+        impl ModuleResolver for OversizedResolver {
+            fn resolve(&self, _referrer: &str, _specifier: &str) -> Result<String, JsError> {
+                Err(JsError::Reference("Unexpected resolution".into()))
+            }
+
+            fn load(&self, _canonical_url: &str, _max_bytes: usize) -> Result<String, JsError> {
+                // Deliberately violate the resolver's byte-budget contract.
+                Ok("x".repeat(32))
+            }
+        }
+
+        let result = ModuleGraph::build_with_limits(
+            "https://example.test/main.js",
+            &OversizedResolver,
+            ModuleGraphLimits {
+                max_modules: 1,
+                max_total_source_bytes: 8,
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(JsError::LimitExceeded("module graph source size"))
+        ));
+    }
+
+    #[test]
+    fn module_graph_enforces_total_source_size_limit() {
+        let entry = "https://example.test/main.js";
+        let resolver = MapModuleResolver::new(&[(entry, "const value = 123;")], &[]);
+
+        let result = ModuleGraph::build_with_limits(
+            entry,
+            &resolver,
+            ModuleGraphLimits {
+                max_modules: 4,
+                max_total_source_bytes: 8,
+            },
+        );
+
+        assert!(matches!(result, Err(JsError::LimitExceeded(_))));
+    }
+
+    #[test]
+    fn module_graph_reports_resolution_and_load_failures() {
+        let entry = "https://example.test/main.js";
+
+        let missing_resolution =
+            MapModuleResolver::new(&[(entry, r#"import "./missing.js";"#)], &[]);
+
+        assert!(matches!(
+            ModuleGraph::build(entry, &missing_resolution),
+            Err(JsError::Reference(_))
+        ));
+
+        let missing_source = MapModuleResolver::new(
+            &[(entry, r#"import "./missing.js";"#)],
+            &[(entry, "./missing.js", "https://example.test/missing.js")],
+        );
+
+        assert!(matches!(
+            ModuleGraph::build(entry, &missing_source),
+            Err(JsError::Reference(_))
+        ));
     }
 
     #[test]
