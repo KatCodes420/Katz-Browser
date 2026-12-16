@@ -123,6 +123,9 @@ pub const MAX_SCRIPT_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScriptResourceRequest {
     pub src: String,
+    /// ASCII-serialized origin of the document initiating this request.
+    /// Opaque document origins are represented by "null".
+    pub origin: String,
     pub base_url: Option<String>,
     pub max_bytes: usize,
 }
@@ -422,6 +425,7 @@ impl KatzDomRuntime {
 
         let request = ScriptResourceRequest {
             src: src.to_owned(),
+            origin: serialized_document_origin(self.environment.document_base_url.as_deref()),
             base_url: request_base_url,
             max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
         };
@@ -1370,6 +1374,13 @@ fn script_resource_fetch_options(
     }
 }
 
+fn serialized_document_origin(document_url: Option<&str>) -> String {
+    document_url
+        .and_then(|value| Url::parse(value).ok())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "null".to_owned())
+}
+
 fn load_external_script_source(
     environment: &Rc<DomEnvironment>,
     src: &str,
@@ -1408,6 +1419,7 @@ fn load_external_script_source(
 
     let request = ScriptResourceRequest {
         src: src.to_owned(),
+        origin: serialized_document_origin(environment.document_base_url.as_deref()),
         base_url: request_base_url,
         max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
     };
@@ -2108,6 +2120,7 @@ impl ModuleResolver for ScriptModuleResolver {
 
         let request = ScriptResourceRequest {
             src: canonical_url.to_owned(),
+            origin: serialized_document_origin(self.document_url.as_deref()),
             base_url: None,
             max_bytes: max_bytes.min(MAX_SCRIPT_RESOURCE_BYTES),
         };
@@ -4164,6 +4177,23 @@ mod tests {
         };
 
         format!("{algorithm}-{digest}")
+    }
+
+    #[test]
+    fn resource_requests_use_document_origin_not_base_url() {
+        assert_eq!(
+            serialized_document_origin(Some("https://Example.test:443/page/index.html")),
+            "https://example.test",
+        );
+        assert_eq!(
+            serialized_document_origin(Some("http://example.test:8080/page")),
+            "http://example.test:8080",
+        );
+        assert_eq!(serialized_document_origin(None), "null");
+        assert_eq!(
+            serialized_document_origin(Some("katz-inline://document/page")),
+            "null",
+        );
     }
 
     #[test]
