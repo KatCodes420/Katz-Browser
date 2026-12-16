@@ -15,6 +15,8 @@ pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
 enum ParserResourceKind {
     Async,
     Defer,
+    ModuleAsync,
+    ModuleDefer,
 }
 
 #[derive(Debug)]
@@ -314,15 +316,24 @@ impl KatzDomRuntime {
         report: &mut ScriptExecutionReport,
         count_async_discovered: bool,
     ) {
+        let is_module = matches!(
+            completion.kind,
+            ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
+        );
+
         let source_result = completion
             .result
             .map_err(script_resource_error_to_js_error)
             .and_then(|response| {
-                validate_external_script_response(response, MAX_SCRIPT_RESOURCE_BYTES)
+                if is_module {
+                    validate_external_module_response(response, MAX_SCRIPT_RESOURCE_BYTES)
+                } else {
+                    validate_external_script_response(response, MAX_SCRIPT_RESOURCE_BYTES)
+                }
             });
 
         match completion.kind {
-            ParserResourceKind::Defer => {
+            ParserResourceKind::Defer | ParserResourceKind::ModuleDefer => {
                 let mut deferred_scripts = self.environment.deferred_scripts.borrow_mut();
 
                 if let Some(deferred) = deferred_scripts
@@ -339,7 +350,7 @@ impl KatzDomRuntime {
                     });
                 }
             }
-            ParserResourceKind::Async => {
+            ParserResourceKind::Async | ParserResourceKind::ModuleAsync => {
                 if count_async_discovered {
                     report.discovered += 1;
                 }
@@ -365,7 +376,11 @@ impl KatzDomRuntime {
 
                 // Async scripts never receive parser document.write access.
                 let previous_parser_input = self.environment.parser_input.replace(None);
-                let evaluation = self.runtime.evaluate(&source);
+                let evaluation = if completion.kind == ParserResourceKind::ModuleAsync {
+                    self.runtime.evaluate_module(&source)
+                } else {
+                    self.runtime.evaluate(&source)
+                };
                 self.environment.parser_input.replace(previous_parser_input);
 
                 if let Some(document) = parser_document.as_mut() {
@@ -481,7 +496,13 @@ impl KatzDomRuntime {
                 }
             };
 
-            match self.runtime.evaluate(&source) {
+            let evaluation = if deferred.module {
+                self.runtime.evaluate_module(&source)
+            } else {
+                self.runtime.evaluate(&source)
+            };
+
+            match evaluation {
                 Ok(_) => report.executed += 1,
                 Err(error) => report.errors.push(ScriptExecutionError {
                     script_index: deferred.script_index,
@@ -519,7 +540,84 @@ impl KatzDomRuntime {
             }
         };
 
-        if !self.scripting_enabled || !data.connected || !data.classic_type {
+        if !self.scripting_enabled || !data.connected {
+            report.skipped += 1;
+            return;
+        }
+
+        if data.module_type {
+            if data.async_attribute {
+                let start_result = match data.src.as_deref() {
+                    Some(src) => self.start_parser_external_script_load(
+                        src,
+                        script_index,
+                        ParserResourceKind::ModuleAsync,
+                    ),
+                    None => self
+                        .environment
+                        .resource_completion_sender
+                        .send(ParserResourceCompletionMessage {
+                            script_index,
+                            kind: ParserResourceKind::ModuleAsync,
+                            result: Ok(ScriptResourceResponse {
+                                body: data.inline_source.clone(),
+                                content_type: "text/javascript".to_owned(),
+                                final_url: None,
+                            }),
+                        })
+                        .map_err(|_| {
+                            JsError::Type("Module completion channel is unavailable".into())
+                        }),
+                };
+
+                if let Err(error) = start_result {
+                    report.errors.push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+                }
+            } else {
+                // Modules are deferred by default. Inline modules already
+                // have their source; external modules complete through the
+                // resource channel and join this same ordered queue.
+                let initial_result = if data.src.is_none() {
+                    Some(Ok(data.inline_source.clone()))
+                } else {
+                    None
+                };
+
+                self.environment
+                    .deferred_scripts
+                    .borrow_mut()
+                    .push(DeferredScript {
+                        script_index,
+                        module: true,
+                        result: initial_result,
+                    });
+
+                if let Some(src) = data.src.as_deref() {
+                    if let Err(error) = self.start_parser_external_script_load(
+                        src,
+                        script_index,
+                        ParserResourceKind::ModuleDefer,
+                    ) {
+                        if let Some(deferred) = self
+                            .environment
+                            .deferred_scripts
+                            .borrow_mut()
+                            .iter_mut()
+                            .find(|script| script.script_index == script_index)
+                        {
+                            deferred.result = Some(Err(error));
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
+        if !data.classic_type {
             report.skipped += 1;
             return;
         }
@@ -549,6 +647,7 @@ impl KatzDomRuntime {
                 .borrow_mut()
                 .push(DeferredScript {
                     script_index,
+                    module: false,
                     result: None,
                 });
 
@@ -863,6 +962,7 @@ fn collect_html_script_nodes(document: &Document) -> Vec<NodeId> {
 #[derive(Debug)]
 struct DeferredScript {
     script_index: usize,
+    module: bool,
     result: Option<Result<String, JsError>>,
 }
 
@@ -870,6 +970,7 @@ struct ScriptElementData {
     connected: bool,
     src: Option<String>,
     classic_type: bool,
+    module_type: bool,
     async_attribute: bool,
     defer_attribute: bool,
     inline_source: String,
@@ -899,6 +1000,7 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         .find(|attribute| attribute.name == "type")
         .map(|attribute| attribute.value.as_str());
     let classic_type = is_classic_javascript_type(script_type);
+    let module_type = is_module_script_type(script_type);
     let async_attribute = element
         .attributes
         .iter()
@@ -913,6 +1015,7 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         connected,
         src,
         classic_type,
+        module_type,
         async_attribute,
         defer_attribute,
         inline_source,
@@ -953,6 +1056,28 @@ fn validate_external_script_response(
     if mime_essence.is_empty() || !is_classic_javascript_type(Some(mime_essence)) {
         return Err(JsError::Type(format!(
             "Unsupported external script MIME type: {}",
+            response.content_type
+        )));
+    }
+
+    Ok(response.body)
+}
+
+fn validate_external_module_response(
+    response: ScriptResourceResponse,
+    max_bytes: usize,
+) -> Result<String, JsError> {
+    if response.body.len() > max_bytes {
+        return Err(JsError::Type(format!(
+            "External module response exceeds the {max_bytes}-byte limit"
+        )));
+    }
+
+    let mime_essence = response.content_type.split(';').next().unwrap_or("").trim();
+
+    if mime_essence.is_empty() || !is_classic_javascript_type(Some(mime_essence)) {
+        return Err(JsError::Type(format!(
+            "Unsupported external module MIME type: {}",
             response.content_type
         )));
     }
@@ -1131,6 +1256,10 @@ fn script_text_content(document: &Document, id: NodeId) -> Result<String, JsErro
     Ok(output)
 }
 
+fn is_module_script_type(script_type: Option<&str>) -> bool {
+    script_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("module"))
+}
+
 fn is_classic_javascript_type(script_type: Option<&str>) -> bool {
     let Some(script_type) = script_type else {
         return true;
@@ -1160,6 +1289,8 @@ fn is_classic_javascript_type(script_type: Option<&str>) -> bool {
                 | "text/javascript1.5"
                 | "text/jscript"
                 | "text/livescript"
+                | "text/x-ecmascript"
+                | "text/x-javascript"
         )
 }
 
@@ -3603,7 +3734,7 @@ mod tests {
     }
 
     #[test]
-    fn external_classic_without_loader_errors_while_module_and_data_are_skipped() {
+    fn external_classic_without_loader_errors_while_inline_modules_execute() {
         let engine = KatzEngine::new();
         let mut browser = engine
             .parse_html_runtime(
@@ -3611,7 +3742,7 @@ mod tests {
                 <html><body>
                     <p id="output"></p>
                     <script src="/external.js">externalRan = true;</script>
-                    <script type="module">moduleRan = true;</script>
+                    <script type="module">let moduleValue = "module-private";</script>
                     <script type="application/json">{"key":"value"}</script>
                     <script>document.getElementById("output").textContent = "classic";</script>
                 </body></html>
@@ -3622,15 +3753,282 @@ mod tests {
         let report = browser.execute_inline_scripts().unwrap();
 
         assert_eq!(report.discovered, 4);
-        assert_eq!(report.executed, 1);
-        assert_eq!(report.skipped, 2);
+        assert_eq!(report.executed, 2);
+        assert_eq!(report.skipped, 1);
         assert_eq!(report.errors.len(), 1);
+        assert!(matches!(
+            browser.evaluate("moduleValue"),
+            Err(JsError::Reference(_))
+        ));
         assert_eq!(
             browser
                 .evaluate("document.getElementById('output').textContent")
                 .unwrap(),
             JsValue::String("classic".into())
         );
+    }
+
+    #[test]
+    fn parser_inline_module_executes_after_parsing_in_isolated_scope() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"
+                <html><body>
+                    <p id="output">before</p>
+                    <script type="module">
+                        let moduleValue = document.getElementById("later").textContent;
+                        document.getElementById("output").textContent = moduleValue;
+                    </script>
+                    <p id="later">parsed</p>
+                </body></html>
+                "#,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+        assert!(matches!(
+            browser.evaluate("moduleValue"),
+            Err(JsError::Reference(_))
+        ));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("parsed".into())
+        );
+    }
+
+    #[test]
+    fn parser_deferred_classic_and_module_scripts_preserve_document_order() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/classic-defer.js".to_owned(),
+                fake_script_response(
+                    r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "-classic";"#,
+                    "text/javascript",
+                ),
+            ),
+            (
+                "/external-module.js".to_owned(),
+                fake_script_response(
+                    r#"document.getElementById("output").textContent = document.getElementById("output").textContent + "-external-module";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output">start</p>
+                    <script type="module">
+                        document.getElementById("output").textContent =
+                            document.getElementById("output").textContent + "-inline-module";
+                    </script>
+                    <script defer src="/classic-defer.js"></script>
+                    <script type="module" src="/external-module.js"></script>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 3);
+        assert_eq!(report.executed, 3);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("start-inline-module-classic-external-module".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].src, "/classic-defer.js");
+        assert_eq!(requests[1].src, "/external-module.js");
+    }
+
+    #[test]
+    fn parser_deferred_module_cannot_use_document_write() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"
+                <html><body>
+                    <p id="output">unchanged</p>
+                    <script type="module">
+                        document.write('<p id="injected">unexpected</p>');
+                    </script>
+                </body></html>
+                "#,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('injected') === null")
+                .unwrap(),
+            JsValue::Boolean(true)
+        );
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("unchanged".into())
+        );
+    }
+
+    #[test]
+    fn parser_external_module_defaults_to_deferred_execution() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([(
+            "/module.js".to_owned(),
+            fake_script_response(
+                r#"let moduleValue = document.getElementById("later").textContent; document.getElementById("output").textContent = moduleValue;"#,
+                "text/javascript; charset=utf-8",
+            ),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output">before</p>
+                    <script type="module" src="/module.js"></script>
+                    <p id="later">parsed-external</p>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+        assert!(matches!(
+            browser.evaluate("moduleValue"),
+            Err(JsError::Reference(_))
+        ));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("parsed-external".into())
+        );
+        assert_eq!(requests.borrow().len(), 1);
+        assert_eq!(requests.borrow()[0].src, "/module.js");
+    }
+
+    #[test]
+    fn parser_async_external_module_executes_after_delayed_completion() {
+        let engine = KatzEngine::new();
+        let (loader, completion, requests) = delayed_resource_loader();
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output">before</p>
+                    <script type="module" async defer src="/async-module.js"></script>
+                    <p id="later">parsed-async</p>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        assert_eq!(requests.borrow().len(), 1);
+        assert_eq!(requests.borrow()[0].src, "/async-module.js");
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("before".into())
+        );
+
+        let callback = completion
+            .lock()
+            .expect("completion lock poisoned")
+            .take()
+            .expect("module completion callback should be pending");
+
+        callback(Ok(fake_script_response(
+            r#"let moduleValue = document.getElementById("later").textContent; document.getElementById("output").textContent = moduleValue;"#,
+            "text/javascript",
+        )));
+
+        let report = browser.process_async_script_completions();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+        assert!(matches!(
+            browser.evaluate("moduleValue"),
+            Err(JsError::Reference(_))
+        ));
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("parsed-async".into())
+        );
+    }
+
+    #[test]
+    fn javascript_mime_type_essence_accepts_legacy_x_types() {
+        assert!(super::is_classic_javascript_type(Some("text/x-ecmascript")));
+        assert!(super::is_classic_javascript_type(Some(
+            "text/x-javascript; charset=utf-8"
+        )));
+    }
+
+    #[test]
+    fn parser_module_rejects_non_javascript_external_mime_type() {
+        let engine = KatzEngine::new();
+        let (loader, _) = fake_resource_loader([(
+            "/module.json".to_owned(),
+            fake_script_response("{}", "application/json"),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"<html><body><script type="module" src="/module.json"></script></body></html>"#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(matches!(
+            &report.errors[0].error,
+            JsError::Type(message) if message.contains("Unsupported external module MIME type")
+        ));
     }
 
     #[test]

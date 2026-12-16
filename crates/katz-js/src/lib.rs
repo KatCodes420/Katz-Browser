@@ -1296,6 +1296,36 @@ impl Runtime {
         self.evaluate_with_budget(source, &mut budget)
     }
 
+    /// Evaluate a module body in an isolated top-level lexical scope.
+    ///
+    /// Closures retain captured module bindings after evaluation completes.
+    /// This does not yet implement module linking, imports, exports, or
+    /// the complete ECMAScript module semantics.
+    pub fn evaluate_module(&mut self, source: &str) -> Result<Value, JsError> {
+        let mut budget = self.instruction_limit;
+
+        let tokens = tokenize(source)?;
+        let mut parser = Parser {
+            tokens,
+            position: 0,
+        };
+        let statements = parser.parse_program()?;
+
+        if self.scopes.len() >= self.scope_depth_limit {
+            return Err(JsError::LimitExceeded("scope depth"));
+        }
+
+        self.scopes.push(HashMap::new());
+
+        let execution = self.execute_statements(&statements, &mut budget);
+        self.scopes.pop();
+
+        match execution? {
+            Completion::Normal(value) => Ok(value),
+            Completion::Return(_) => Err(JsError::Syntax("return outside function".into())),
+        }
+    }
+
     fn evaluate_with_budget(&mut self, source: &str, budget: &mut usize) -> Result<Value, JsError> {
         let tokens = tokenize(source)?;
         let mut parser = Parser {
@@ -1965,6 +1995,71 @@ mod tests {
                 ))),
             }
         }
+    }
+
+    #[test]
+    fn module_evaluation_has_isolated_scope_and_preserves_captured_bindings() {
+        let mut runtime = Runtime::new();
+
+        runtime.evaluate("let module_callback = 0;").unwrap();
+
+        runtime
+            .evaluate_module(
+                r#"
+                let module_value = 40;
+                const module_constant = 2;
+                module_callback = function() {
+                    return module_value + module_constant;
+                };
+                "#,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            runtime.evaluate("module_value"),
+            Err(JsError::Reference(_))
+        ));
+        assert!(matches!(
+            runtime.evaluate("module_constant"),
+            Err(JsError::Reference(_))
+        ));
+
+        assert_eq!(
+            runtime.evaluate("module_callback()").unwrap(),
+            Value::Number(42.0)
+        );
+
+        // A later module gets a fresh scope and cannot change the
+        // bindings captured by the earlier module's closure.
+        runtime.evaluate_module("let module_value = 100;").unwrap();
+
+        assert_eq!(
+            runtime.evaluate("module_callback()").unwrap(),
+            Value::Number(42.0)
+        );
+    }
+
+    #[test]
+    fn module_scope_is_restored_after_execution_errors() {
+        let mut runtime = Runtime::new();
+
+        assert!(
+            runtime
+                .evaluate_module("let temporary_module_binding = 1; missing_module_function();")
+                .is_err()
+        );
+
+        // The previous module scope was removed even though execution failed.
+        assert!(
+            runtime
+                .evaluate_module("let temporary_module_binding = 2;")
+                .is_ok()
+        );
+
+        assert!(matches!(
+            runtime.evaluate("temporary_module_binding"),
+            Err(JsError::Reference(_))
+        ));
     }
 
     #[test]
