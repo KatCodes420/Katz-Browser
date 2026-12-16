@@ -5,10 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
 use katz_html::ParserInput;
 use katz_js::{CallContext, HostObject, ModuleGraph, ModuleResolver, ModuleSource};
 use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use url::Url;
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
@@ -125,7 +128,10 @@ pub struct ScriptResourceRequest {
 /// A successfully loaded external script resource.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScriptResourceResponse {
-    /// UTF-8 decoded response body.
+    /// Strictly UTF-8-decoded response body.
+    ///
+    /// Module loaders must reject invalid UTF-8 rather than replacing invalid
+    /// sequences. Import-map integrity is checked against these UTF-8 bytes.
     pub body: String,
     /// Response Content-Type, including any optional parameters.
     pub content_type: String,
@@ -156,6 +162,8 @@ pub type ScriptResourceCompletion =
 /// and network-access policies. They must also enforce `request.max_bytes`
 /// while reading the resource, returning `ScriptResourceError::TooLarge`
 /// rather than buffering an oversized response.
+/// Successful response bodies must be decoded as strict UTF-8 without lossy
+/// replacement or text normalization. SRI verification hashes their UTF-8 bytes.
 ///
 /// Katz checks the returned body size again as a defensive measure, but that
 /// post-load check cannot prevent allocations already performed by the loader.
@@ -1314,6 +1322,7 @@ fn scope_entry_matches_record(key: &str, record: &SpecifierResolutionRecord) -> 
 struct ImportMap {
     imports: HashMap<String, Option<String>>,
     scopes: HashMap<String, HashMap<String, Option<String>>>,
+    integrity: HashMap<String, String>,
 }
 
 impl ImportMap {
@@ -1346,6 +1355,11 @@ impl ImportMap {
             for (key, value) in entries {
                 existing.entry(key).or_insert(value);
             }
+        }
+
+        // Integrity entries are keyed by normalized URL. Earlier maps win.
+        for (url, metadata) in other.integrity {
+            self.integrity.entry(url).or_insert(metadata);
         }
     }
 }
@@ -1434,6 +1448,30 @@ fn parse_import_map_entries(
     Ok(entries)
 }
 
+fn parse_module_integrity_map(
+    value: &JsonValue,
+    base_url: &str,
+) -> Result<HashMap<String, String>, JsError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| JsError::Type("Import map integrity must be a JSON object".into()))?;
+    let mut entries = HashMap::new();
+
+    for (raw_url, raw_metadata) in object {
+        // Integrity keys are URLs, not bare module specifiers.
+        let Some(url) = resolve_url_like_import_map_value(raw_url, base_url) else {
+            continue;
+        };
+        let Some(metadata) = raw_metadata.as_str() else {
+            continue;
+        };
+
+        entries.insert(url, metadata.to_owned());
+    }
+
+    Ok(entries)
+}
+
 fn parse_import_map(source: &str, base_url: &str) -> Result<ImportMap, JsError> {
     let json: JsonValue = serde_json::from_str(source)
         .map_err(|error| JsError::Type(format!("Invalid import map JSON: {error}")))?;
@@ -1469,19 +1507,67 @@ fn parse_import_map(source: &str, base_url: &str) -> Result<ImportMap, JsError> 
         }
     }
 
-    if let Some(integrity) = object.get("integrity") {
-        let integrity = integrity
-            .as_object()
-            .ok_or_else(|| JsError::Type("Import map integrity must be a JSON object".into()))?;
+    let integrity = match object.get("integrity") {
+        Some(value) => parse_module_integrity_map(value, base_url)?,
+        None => HashMap::new(),
+    };
 
-        if !integrity.is_empty() {
-            return Err(JsError::Type(
-                "Non-empty import map integrity metadata is not supported yet".into(),
-            ));
+    Ok(ImportMap {
+        imports,
+        scopes,
+        integrity,
+    })
+}
+
+/// Parse SRI metadata, keeping only the strongest supported algorithm.
+/// Multiple hashes at that strongest level remain valid alternatives.
+fn parse_sri_metadata(metadata: &str) -> Vec<(u8, String)> {
+    let mut strongest = 0;
+    let mut parsed = Vec::new();
+
+    for item in metadata.split_ascii_whitespace() {
+        let expression = item.split('?').next().unwrap_or("");
+        let mut parts = expression.split('-');
+        let algorithm = parts.next().unwrap_or("");
+        let digest = parts.next().unwrap_or("");
+
+        let strength = match algorithm.to_ascii_lowercase().as_str() {
+            "sha256" => 1,
+            "sha384" => 2,
+            "sha512" => 3,
+            _ => continue,
+        };
+
+        if strength > strongest {
+            strongest = strength;
+            parsed.clear();
+        }
+
+        if strength == strongest {
+            parsed.push((strength, digest.to_owned()));
         }
     }
 
-    Ok(ImportMap { imports, scopes })
+    parsed
+}
+
+/// Verify SRI metadata against the UTF-8 bytes supplied by the resource loader.
+/// Metadata with no supported hash algorithm imposes no integrity requirement.
+fn verify_integrity_metadata(bytes: &[u8], metadata: &str) -> bool {
+    let parsed = parse_sri_metadata(metadata);
+
+    let Some((strength, _)) = parsed.first() else {
+        return true;
+    };
+
+    let actual = match strength {
+        1 => BASE64_STANDARD.encode(Sha256::digest(bytes)),
+        2 => BASE64_STANDARD.encode(Sha384::digest(bytes)),
+        3 => BASE64_STANDARD.encode(Sha512::digest(bytes)),
+        _ => return true,
+    };
+
+    parsed.iter().any(|(_, expected)| expected == &actual)
 }
 
 fn resolve_import_map_target(target: Option<&str>, key: &str) -> Result<String, JsError> {
@@ -1691,6 +1777,14 @@ impl ModuleResolver for ScriptModuleResolver {
             .map_err(script_resource_error_to_js_error)?;
 
         validate_external_module_response_metadata(&response, request.max_bytes)?;
+
+        if let Some(metadata) = self.import_map.integrity.get(canonical_url) {
+            if !verify_integrity_metadata(response.body.as_bytes(), metadata) {
+                return Err(JsError::Type(format!(
+                    "Subresource integrity check failed for module '{canonical_url}'"
+                )));
+            }
+        }
 
         let final_url = response.final_url.as_deref().unwrap_or(canonical_url);
 
@@ -3655,6 +3749,26 @@ mod tests {
         }
     }
 
+    fn test_sri_token(algorithm: &str, bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+
+        let digest = match algorithm {
+            "sha256" => {
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(bytes))
+            }
+            "sha384" => {
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha384::digest(bytes))
+            }
+            "sha512" => {
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+            }
+            _ => panic!("unsupported test algorithm: {algorithm}"),
+        };
+
+        format!("{algorithm}-{digest}")
+    }
+
     struct DelayedScriptResourceLoader {
         requests: Rc<RefCell<Vec<ScriptResourceRequest>>>,
         completion: std::sync::Arc<std::sync::Mutex<Option<ScriptResourceCompletion>>>,
@@ -4929,6 +5043,237 @@ mod tests {
         let requests = requests.borrow();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].src, "https://example.test/vendor/pkg.js");
+    }
+
+    #[test]
+    fn import_map_integrity_normalizes_urls_and_preserves_earlier_entries() {
+        let mut earlier = super::parse_import_map(
+            r#"{
+                "integrity": {
+                    "/vendor/pkg.js": "sha256-earlier",
+                    "./relative.js": "sha384-relative",
+                    "bare-package": "sha256-bare",
+                    "/not-a-string.js": 42
+                }
+            }"#,
+            "https://example.test/app/index.html",
+        )
+        .unwrap();
+
+        let later = super::parse_import_map(
+            r#"{
+                "integrity": {
+                    "/vendor/pkg.js": "sha512-later",
+                    "/vendor/other.js": "sha256-new"
+                }
+            }"#,
+            "https://example.test/app/index.html",
+        )
+        .unwrap();
+
+        earlier.merge(later, &std::collections::HashSet::new());
+
+        assert_eq!(
+            earlier.integrity.get("https://example.test/vendor/pkg.js"),
+            Some(&"sha256-earlier".to_owned())
+        );
+        assert_eq!(
+            earlier
+                .integrity
+                .get("https://example.test/app/relative.js"),
+            Some(&"sha384-relative".to_owned())
+        );
+        assert_eq!(
+            earlier
+                .integrity
+                .get("https://example.test/vendor/other.js"),
+            Some(&"sha256-new".to_owned())
+        );
+
+        assert!(!earlier.integrity.contains_key("bare-package"));
+        assert!(
+            !earlier
+                .integrity
+                .contains_key("https://example.test/not-a-string.js")
+        );
+    }
+
+    #[test]
+    fn sri_verification_supports_sha2_and_strongest_algorithm_priority() {
+        let bytes = b"Katz Browser integrity test";
+        let sha256 = test_sri_token("sha256", bytes);
+        let sha384 = test_sri_token("sha384", bytes);
+        let sha512 = test_sri_token("sha512", bytes);
+
+        assert!(super::verify_integrity_metadata(bytes, &sha256));
+        assert!(super::verify_integrity_metadata(bytes, &sha384));
+        assert!(super::verify_integrity_metadata(bytes, &sha512));
+
+        // SHA-512 takes precedence over a matching SHA-256 digest.
+        assert!(!super::verify_integrity_metadata(
+            bytes,
+            &format!("{sha256} sha512-wrong")
+        ));
+
+        // A correct SHA-512 digest succeeds even when the weaker digest differs.
+        assert!(super::verify_integrity_metadata(
+            bytes,
+            &format!("sha256-wrong {sha512}")
+        ));
+
+        // Multiple hashes at the strongest level are alternatives.
+        assert!(super::verify_integrity_metadata(
+            bytes,
+            &format!("sha512-wrong {sha512}")
+        ));
+
+        // Algorithm tokens are ASCII case-insensitive, and options are ignored.
+        let uppercase = sha512.replacen("sha512-", "SHA512-", 1) + "?test-option";
+        assert!(super::verify_integrity_metadata(bytes, &uppercase));
+
+        // The SRI parser uses the field after the first hyphen as the digest.
+        let extra_field = format!("{sha512}-ignored-extra-field");
+        assert!(super::verify_integrity_metadata(bytes, &extra_field));
+
+        // ASCII whitespace separates metadata tokens, including tabs.
+        // SHA-512 remains strongest when tokens are tab-separated.
+        let tab_separated = format!("{sha256}\t{sha512}");
+        assert!(super::verify_integrity_metadata(bytes, &tab_separated));
+
+        // Unknown algorithms produce no supported integrity requirement.
+        assert!(super::verify_integrity_metadata(bytes, "md5-deadbeef"));
+        assert!(super::verify_integrity_metadata(bytes, ""));
+    }
+
+    #[test]
+    fn parser_module_dependency_passes_matching_import_map_integrity() {
+        let engine = KatzEngine::new();
+        let dependency_body = r#"export const message = "integrity-ok";"#;
+        let metadata = test_sri_token("sha256", dependency_body.as_bytes());
+
+        let main_body = r#"
+            import { message } from "pkg";
+            document.getElementById("output").textContent = message;
+        "#;
+
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/modules/main.js".to_owned(),
+                fake_script_response(main_body, "text/javascript"),
+            ),
+            (
+                "https://example.test/vendor/pkg.js".to_owned(),
+                fake_script_response(dependency_body, "text/javascript"),
+            ),
+        ]);
+
+        let html = format!(
+            r#"
+            <html><body>
+                <p id="output">before</p>
+                <script type="importmap">
+                    {{
+                        "imports": {{"pkg": "/vendor/pkg.js"}},
+                        "integrity": {{"/vendor/pkg.js": "{metadata}"}}
+                    }}
+                </script>
+                <script type="module" src="/modules/main.js"></script>
+            </body></html>
+            "#
+        );
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                &html,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("integrity-ok".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].src, "https://example.test/vendor/pkg.js");
+    }
+
+    #[test]
+    fn parser_module_dependency_rejects_integrity_mismatch() {
+        let engine = KatzEngine::new();
+        let expected_body = r#"export const message = "expected";"#;
+        let tampered_body = r#"export const message = "tampered";"#;
+        let metadata = test_sri_token("sha256", expected_body.as_bytes());
+
+        let main_body = r#"
+            import { message } from "pkg";
+            document.getElementById("output").textContent = message;
+        "#;
+
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/modules/main.js".to_owned(),
+                fake_script_response(main_body, "text/javascript"),
+            ),
+            (
+                "https://example.test/vendor/pkg.js".to_owned(),
+                fake_script_response(tampered_body, "text/javascript"),
+            ),
+        ]);
+
+        let html = format!(
+            r#"
+            <html><body>
+                <p id="output">before</p>
+                <script type="importmap">
+                    {{
+                        "imports": {{"pkg": "/vendor/pkg.js"}},
+                        "integrity": {{"/vendor/pkg.js": "{metadata}"}}
+                    }}
+                </script>
+                <script type="module" src="/modules/main.js"></script>
+            </body></html>
+            "#
+        );
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                &html,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            format!("{:?}", report.errors[0].error).contains("Subresource integrity check failed"),
+            "unexpected error: {:?}",
+            report.errors[0].error
+        );
+
+        // The entry module must not execute after its dependency fails SRI.
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("before".into())
+        );
+
+        assert_eq!(requests.borrow().len(), 2);
     }
 
     #[test]
