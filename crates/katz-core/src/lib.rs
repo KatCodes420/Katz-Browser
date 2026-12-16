@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
 use katz_html::ParserInput;
 use katz_js::{CallContext, HostObject, ModuleGraph, ModuleResolver, ModuleSource};
+use serde_json::Value as JsonValue;
 use url::Url;
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
@@ -46,6 +47,8 @@ struct DomEnvironment {
     scripting_enabled: bool,
     document_base_url: Option<String>,
     script_resource_loader: Option<Rc<dyn ScriptResourceLoader>>,
+    import_map: RefCell<ImportMap>,
+    module_script_seen: Cell<bool>,
 }
 
 #[derive(Debug)]
@@ -572,7 +575,60 @@ impl KatzDomRuntime {
             return;
         }
 
+        if data.import_map_type {
+            if self.environment.module_script_seen.get() {
+                report.skipped += 1;
+                report.errors.push(ScriptExecutionError {
+                    script_index,
+                    error: JsError::Type(
+                        "Import maps must appear before the first module script".into(),
+                    ),
+                });
+                return;
+            }
+
+            if data.src.is_some() {
+                report.skipped += 1;
+                report.errors.push(ScriptExecutionError {
+                    script_index,
+                    error: JsError::Type(
+                        "External import map scripts are not supported; provide an inline import map".into(),
+                    ),
+                });
+                return;
+            }
+
+            let base_url = match import_map_base_url(&self.environment) {
+                Ok(base_url) => base_url,
+                Err(error) => {
+                    report.skipped += 1;
+                    report.errors.push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+                    return;
+                }
+            };
+
+            match parse_import_map(&data.inline_source, &base_url) {
+                Ok(import_map) => {
+                    self.environment.import_map.borrow_mut().merge(import_map);
+                    // Import maps are metadata, not executable JavaScript.
+                    report.skipped += 1;
+                }
+                Err(error) => {
+                    report.skipped += 1;
+                    report.errors.push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+                }
+            }
+            return;
+        }
+
         if data.module_type {
+            self.environment.module_script_seen.set(true);
             if data.async_attribute {
                 let start_result = match data.src.as_deref() {
                     Some(src) => self.start_parser_external_script_load(
@@ -942,6 +998,8 @@ impl KatzEngine {
             scripting_enabled,
             document_base_url,
             script_resource_loader,
+            import_map: RefCell::new(ImportMap::default()),
+            module_script_seen: Cell::new(false),
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -1003,6 +1061,7 @@ struct ScriptElementData {
     src: Option<String>,
     classic_type: bool,
     module_type: bool,
+    import_map_type: bool,
     async_attribute: bool,
     defer_attribute: bool,
     inline_source: String,
@@ -1033,6 +1092,7 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         .map(|attribute| attribute.value.as_str());
     let classic_type = is_classic_javascript_type(script_type);
     let module_type = is_module_script_type(script_type);
+    let import_map_type = is_import_map_script_type(script_type);
     let async_attribute = element
         .attributes
         .iter()
@@ -1048,6 +1108,7 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         src,
         classic_type,
         module_type,
+        import_map_type,
         async_attribute,
         defer_attribute,
         inline_source,
@@ -1158,39 +1219,235 @@ fn canonicalize_absolute_module_url(value: &str) -> Result<String, JsError> {
         .map_err(|error| JsError::Type(format!("Invalid canonical module URL: {error}")))
 }
 
-/// Resolve URL-like module specifiers. Bare specifiers require import maps,
-/// which are not implemented yet.
-fn resolve_module_specifier(referrer: &str, specifier: &str) -> Result<String, JsError> {
-    if let Ok(absolute) = Url::parse(specifier) {
+#[derive(Clone, Debug, Default)]
+struct ImportMap {
+    imports: HashMap<String, Option<String>>,
+    scopes: HashMap<String, HashMap<String, Option<String>>>,
+}
+
+impl ImportMap {
+    fn merge(&mut self, other: Self) {
+        // Earlier maps retain precedence when a later map repeats a key.
+        for (key, value) in other.imports {
+            self.imports.entry(key).or_insert(value);
+        }
+
+        for (scope, entries) in other.scopes {
+            let existing = self.scopes.entry(scope).or_default();
+            for (key, value) in entries {
+                existing.entry(key).or_insert(value);
+            }
+        }
+    }
+}
+
+fn import_map_base_url(environment: &DomEnvironment) -> Result<String, JsError> {
+    let base = environment
+        .document_base_url
+        .as_deref()
+        .unwrap_or(INLINE_MODULE_FALLBACK_URL);
+    canonicalize_absolute_module_url(base)
+}
+
+fn resolve_import_map_url(value: &str, base_url: &str) -> Result<String, JsError> {
+    let base = Url::parse(base_url)
+        .map_err(|error| JsError::Type(format!("Invalid import map base URL: {error}")))?;
+
+    if let Ok(absolute) = Url::parse(value) {
         return Ok(absolute.to_string());
     }
 
-    if !(specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../"))
-    {
-        return Err(JsError::Type(format!(
-            "Bare module specifier '{specifier}' requires import maps, which are not supported"
-        )));
+    base.join(value)
+        .map(|url| url.to_string())
+        .map_err(|error| JsError::Type(format!("Invalid import map URL '{value}': {error}")))
+}
+
+fn normalize_import_map_key(key: &str, base_url: &str) -> Result<String, JsError> {
+    if key.is_empty() {
+        return Err(JsError::Type("Import map keys must not be empty".into()));
     }
 
-    let base = Url::parse(referrer)
-        .map_err(|error| JsError::Reference(format!("Invalid module referrer URL: {error}")))?;
+    let is_url_like = Url::parse(key).is_ok()
+        || key.starts_with('/')
+        || key.starts_with("./")
+        || key.starts_with("../")
+        || key.starts_with('?')
+        || key.starts_with('#');
 
-    base.join(specifier)
+    if is_url_like {
+        resolve_import_map_url(key, base_url)
+    } else {
+        Ok(key.to_owned())
+    }
+}
+
+fn parse_import_map_entries(
+    value: &JsonValue,
+    base_url: &str,
+) -> Result<HashMap<String, Option<String>>, JsError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| JsError::Type("Import map entries must be a JSON object".into()))?;
+    let mut entries = HashMap::new();
+
+    for (raw_key, raw_target) in object {
+        let key = normalize_import_map_key(raw_key, base_url)?;
+        let target = match raw_target {
+            JsonValue::Null => None,
+            JsonValue::String(target) => Some(resolve_import_map_url(target, base_url)?),
+            _ => {
+                return Err(JsError::Type(format!(
+                    "Import map target for '{raw_key}' must be a string or null"
+                )));
+            }
+        };
+
+        if key.ends_with('/')
+            && target
+                .as_deref()
+                .is_some_and(|target| !target.ends_with('/'))
+        {
+            return Err(JsError::Type(format!(
+                "Import map prefix target for '{raw_key}' must end with '/'"
+            )));
+        }
+
+        entries.entry(key).or_insert(target);
+    }
+
+    Ok(entries)
+}
+
+fn parse_import_map(source: &str, base_url: &str) -> Result<ImportMap, JsError> {
+    let json: JsonValue = serde_json::from_str(source)
+        .map_err(|error| JsError::Type(format!("Invalid import map JSON: {error}")))?;
+    let object = json
+        .as_object()
+        .ok_or_else(|| JsError::Type("An import map must be a JSON object".into()))?;
+
+    let imports = match object.get("imports") {
+        Some(value) => parse_import_map_entries(value, base_url)?,
+        None => HashMap::new(),
+    };
+
+    let mut scopes = HashMap::new();
+    if let Some(raw_scopes) = object.get("scopes") {
+        let raw_scopes = raw_scopes
+            .as_object()
+            .ok_or_else(|| JsError::Type("Import map scopes must be a JSON object".into()))?;
+
+        for (raw_scope, raw_entries) in raw_scopes {
+            let scope = resolve_import_map_url(raw_scope, base_url)?;
+            let entries = parse_import_map_entries(raw_entries, base_url)?;
+            scopes.entry(scope).or_insert(entries);
+        }
+    }
+
+    Ok(ImportMap { imports, scopes })
+}
+
+fn resolve_import_map_target(
+    target: Option<&str>,
+    suffix: &str,
+    key: &str,
+) -> Result<String, JsError> {
+    let target = target.ok_or_else(|| {
+        JsError::Reference(format!(
+            "Module specifier '{key}' is blocked by the import map"
+        ))
+    })?;
+
+    let combined = format!("{target}{suffix}");
+    Url::parse(&combined)
         .map(|url| url.to_string())
         .map_err(|error| {
-            JsError::Reference(format!("Could not resolve module '{specifier}': {error}"))
+            JsError::Reference(format!(
+                "Import map target '{combined}' for '{key}' is not a valid URL: {error}"
+            ))
         })
+}
+
+fn resolve_import_map_match(
+    entries: &HashMap<String, Option<String>>,
+    specifier: &str,
+) -> Result<Option<String>, JsError> {
+    if let Some(target) = entries.get(specifier) {
+        return resolve_import_map_target(target.as_deref(), "", specifier).map(Some);
+    }
+
+    let prefix_match = entries
+        .iter()
+        .filter(|(key, _)| key.ends_with('/') && specifier.starts_with(key.as_str()))
+        .max_by_key(|(key, _)| key.len());
+
+    let Some((key, target)) = prefix_match else {
+        return Ok(None);
+    };
+
+    resolve_import_map_target(target.as_deref(), &specifier[key.len()..], key).map(Some)
+}
+
+fn resolve_module_specifier(
+    referrer: &str,
+    specifier: &str,
+    import_map: &ImportMap,
+) -> Result<String, JsError> {
+    let referrer_url = Url::parse(referrer)
+        .map_err(|error| JsError::Reference(format!("Invalid module referrer URL: {error}")))?;
+    let normalized_referrer = referrer_url.to_string();
+
+    let (normalized_specifier, is_url_like) = if let Ok(absolute) = Url::parse(specifier) {
+        (absolute.to_string(), true)
+    } else if specifier.starts_with('/')
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('?')
+        || specifier.starts_with('#')
+    {
+        let resolved = referrer_url.join(specifier).map_err(|error| {
+            JsError::Reference(format!("Could not resolve module '{specifier}': {error}"))
+        })?;
+        (resolved.to_string(), true)
+    } else {
+        (specifier.to_owned(), false)
+    };
+
+    let mut matching_scopes: Vec<_> = import_map
+        .scopes
+        .iter()
+        .filter(|(scope, _)| normalized_referrer.starts_with(scope.as_str()))
+        .collect();
+    matching_scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
+
+    for (_, entries) in matching_scopes {
+        if let Some(resolved) = resolve_import_map_match(entries, &normalized_specifier)? {
+            return Ok(resolved);
+        }
+    }
+
+    if let Some(resolved) = resolve_import_map_match(&import_map.imports, &normalized_specifier)? {
+        return Ok(resolved);
+    }
+
+    if is_url_like {
+        Ok(normalized_specifier)
+    } else {
+        Err(JsError::Type(format!(
+            "Unmapped bare module specifier '{specifier}' from '{referrer}'"
+        )))
+    }
 }
 
 #[derive(Debug)]
 struct ScriptModuleResolver {
     loader: Option<Rc<dyn ScriptResourceLoader>>,
     preloaded: RefCell<Option<ModuleSource>>,
+    import_map: ImportMap,
 }
 
 impl ModuleResolver for ScriptModuleResolver {
     fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, JsError> {
-        resolve_module_specifier(referrer, specifier)
+        resolve_module_specifier(referrer, specifier, &self.import_map)
     }
 
     fn load(&self, canonical_url: &str, max_bytes: usize) -> Result<String, JsError> {
@@ -1255,6 +1512,7 @@ fn evaluate_module_response(
             canonical_url: canonical_url.clone(),
             source: response.body,
         })),
+        import_map: environment.import_map.borrow().clone(),
     };
 
     let graph = ModuleGraph::build(canonical_url, &resolver)?;
@@ -1435,6 +1693,10 @@ fn script_text_content(document: &Document, id: NodeId) -> Result<String, JsErro
 
 fn is_module_script_type(script_type: Option<&str>) -> bool {
     script_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("module"))
+}
+
+fn is_import_map_script_type(script_type: Option<&str>) -> bool {
+    script_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("importmap"))
 }
 
 fn is_classic_javascript_type(script_type: Option<&str>) -> bool {
@@ -4071,6 +4333,170 @@ mod tests {
                 .evaluate("document.getElementById('output').textContent")
                 .unwrap(),
             JsValue::String("unchanged".into())
+        );
+    }
+
+    #[test]
+    fn import_map_resolves_exact_and_prefix_mappings() {
+        let map = super::parse_import_map(
+            r#"{"imports":{"react":"./vendor/react.js","pkg/":"./packages/"}}"#,
+            "https://example.test/app/index.html",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::resolve_module_specifier("https://example.test/app/main.js", "react", &map,)
+                .unwrap(),
+            "https://example.test/app/vendor/react.js"
+        );
+        assert_eq!(
+            super::resolve_module_specifier(
+                "https://example.test/app/main.js",
+                "pkg/utils.js",
+                &map,
+            )
+            .unwrap(),
+            "https://example.test/app/packages/utils.js"
+        );
+    }
+
+    #[test]
+    fn import_map_uses_longest_matching_scope_before_global_imports() {
+        let map = super::parse_import_map(
+            r#"{
+                "imports":{"tool":"/global/tool.js","fallback":"/global/fallback.js"},
+                "scopes":{
+                    "/app/":{"tool":"/scoped/tool.js"},
+                    "/app/deep/":{"tool":"/deep/tool.js"}
+                }
+            }"#,
+            "https://example.test/index.html",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::resolve_module_specifier("https://example.test/app/deep/main.js", "tool", &map,)
+                .unwrap(),
+            "https://example.test/deep/tool.js"
+        );
+        assert_eq!(
+            super::resolve_module_specifier("https://example.test/app/main.js", "tool", &map,)
+                .unwrap(),
+            "https://example.test/scoped/tool.js"
+        );
+        assert_eq!(
+            super::resolve_module_specifier("https://example.test/app/main.js", "fallback", &map,)
+                .unwrap(),
+            "https://example.test/global/fallback.js"
+        );
+    }
+
+    #[test]
+    fn import_map_null_entries_block_resolution_and_invalid_prefixes_fail() {
+        let map = super::parse_import_map(
+            r#"{"imports":{"blocked":null}}"#,
+            "https://example.test/index.html",
+        )
+        .unwrap();
+
+        assert!(
+            super::resolve_module_specifier("https://example.test/main.js", "blocked", &map,)
+                .is_err()
+        );
+
+        assert!(
+            super::parse_import_map(
+                r#"{"imports":{"pkg/":"https://cdn.example.test/pkg"}}"#,
+                "https://example.test/index.html",
+            )
+            .is_err()
+        );
+
+        assert!(super::parse_import_map("{not-json", "https://example.test/index.html",).is_err());
+    }
+
+    #[test]
+    fn parser_import_map_resolves_bare_module_dependencies() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/modules/main.js".to_owned(),
+                fake_script_response(
+                    r#"import { message } from "pkg"; document.getElementById("output").textContent = message;"#,
+                    "text/javascript",
+                ),
+            ),
+            (
+                "https://example.test/vendor/pkg.js".to_owned(),
+                fake_script_response(
+                    r#"export const message = "import-map-loaded";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output"></p>
+                    <script type="importmap">
+                        {"imports":{"pkg":"/vendor/pkg.js"}}
+                    </script>
+                    <script type="module" src="/modules/main.js"></script>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("import-map-loaded".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].src, "https://example.test/vendor/pkg.js");
+    }
+
+    #[test]
+    fn parser_rejects_import_maps_after_module_scripts() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"
+                <html><body>
+                    <p id="output"></p>
+                    <script type="module">
+                        document.getElementById("output").textContent = "module-ran";
+                    </script>
+                    <script type="importmap">
+                        {"imports":{"late":"/late.js"}}
+                    </script>
+                </body></html>
+                "#,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("module-ran".into())
         );
     }
 

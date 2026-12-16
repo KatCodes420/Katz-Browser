@@ -9,6 +9,7 @@ katz-js = { path = "../katz-js" }
 katz-dom = { path = "../katz-dom" }
 katz-html = { path = "../katz-html" }
 url = "2.5"
+serde_json = "1"
 
 [lints]
 workspace = true
