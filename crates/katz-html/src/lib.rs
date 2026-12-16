@@ -93,7 +93,7 @@ pub fn parse_with_scripting_and_script_handler<F>(
 where
     F: FnMut(&mut Document, katz_dom::NodeId),
 {
-    let tokens = tokenize_with_context_and_scripting(input, None, scripting_enabled);
+    let tokens = Tokenizer::new(input, None, scripting_enabled);
     parse_tokens_with_fragment_context_and_scripting(
         tokens,
         None,
@@ -410,7 +410,7 @@ fn update_selectedcontent_after_parse(document: &mut Document) {
 }
 
 fn parse_tokens_with_fragment_context_and_scripting(
-    tokens: Vec<Token>,
+    tokens: impl IntoIterator<Item = Token>,
     fragment_context: Option<TokenizerContext<'_>>,
     scripting_enabled: bool,
     script_handler: &mut dyn FnMut(&mut Document, katz_dom::NodeId),
@@ -2605,7 +2605,7 @@ pub fn parse_fragment_native_with_scripting(
         tag_name: &tag,
     };
 
-    let tokens = tokenize_with_context_and_scripting(input, Some(context), scripting_enabled);
+    let tokens = Tokenizer::new(input, Some(context), scripting_enabled);
     let mut ignore_script = |_: &mut Document, _: katz_dom::NodeId| {};
     parse_tokens_with_fragment_context_and_scripting(
         tokens,
@@ -6067,363 +6067,399 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
     tokenize_with_context_and_scripting(input, context, true)
 }
 
+struct Tokenizer {
+    chars: Vec<char>,
+    cursor: usize,
+    text_mode: Option<(String, TextMode)>,
+    foreign_stack: Vec<ForeignStackEntry>,
+    scripting_enabled: bool,
+}
+
+impl Tokenizer {
+    fn new(input: &str, context: Option<TokenizerContext<'_>>, scripting_enabled: bool) -> Self {
+        let normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
+
+        Self {
+            chars: normalized_input.chars().collect(),
+            cursor: 0,
+            text_mode: context
+                .and_then(|context| initial_tokenizer_text_mode(context, scripting_enabled)),
+            foreign_stack: context.map(initial_foreign_stack).unwrap_or_default(),
+            scripting_enabled,
+        }
+    }
+
+    fn next_token(&mut self) -> Option<Token> {
+        use katz_dom::ElementNamespace;
+
+        let chars = &self.chars;
+        let mut cursor = self.cursor;
+        let mut text_mode = self.text_mode.clone();
+        let mut foreign_stack = std::mem::take(&mut self.foreign_stack);
+        let scripting_enabled = self.scripting_enabled;
+
+        macro_rules! emit {
+            ($token:expr) => {{
+                self.cursor = cursor;
+                self.text_mode = text_mode;
+                self.foreign_stack = foreign_stack;
+                return Some($token);
+            }};
+        }
+
+        while cursor < chars.len() {
+            // Handle text elements until their appropriate closing tag.
+            if let Some((tag_name, mode)) = text_mode.clone() {
+                if matches!(mode, TextMode::PlainText) {
+                    let raw: String = chars[cursor..].iter().collect();
+                    cursor = chars.len();
+                    emit!(Token::Text(raw.replace('\0', "\u{FFFD}")));
+                }
+
+                let appropriate_end_tag = if matches!(mode, TextMode::ScriptData) {
+                    find_script_data_end_tag(chars, cursor, &tag_name)
+                } else {
+                    find_appropriate_end_tag(chars, cursor, &tag_name)
+                };
+
+                match appropriate_end_tag {
+                    Some(end) if end > cursor => {
+                        let raw: String = chars[cursor..end].iter().collect();
+
+                        let text = match mode {
+                            TextMode::Rcdata => {
+                                decode_entities(&raw, false).replace('\0', "\u{FFFD}")
+                            }
+                            TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => {
+                                raw.replace('\0', "\u{FFFD}")
+                            }
+                        };
+
+                        cursor = end;
+                        text_mode = None;
+                        if !text.is_empty() {
+                            emit!(Token::Text(text));
+                        }
+                        continue;
+                    }
+
+                    Some(_) => {
+                        text_mode = None;
+                    }
+
+                    None => {
+                        let raw: String = chars[cursor..].iter().collect();
+
+                        let text = match mode {
+                            TextMode::Rcdata => {
+                                decode_entities(&raw, false).replace('\0', "\u{FFFD}")
+                            }
+                            TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => {
+                                raw.replace('\0', "\u{FFFD}")
+                            }
+                        };
+
+                        cursor = chars.len();
+                        if !text.is_empty() {
+                            emit!(Token::Text(text));
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if chars[cursor] != '<' {
+                let start = cursor;
+
+                while cursor < chars.len() && chars[cursor] != '<' {
+                    cursor += 1;
+                }
+
+                let text: String = chars[start..cursor].iter().collect();
+                emit!(Token::Text(decode_entities(&text, false)));
+            }
+
+            if starts_with(chars, cursor, "<!--") {
+                let (text, next) = parse_comment(chars, cursor);
+                cursor = next;
+                emit!(Token::Comment(text));
+            }
+
+            if starts_with_ascii_case(chars, cursor, "<!DOCTYPE") {
+                let (token, next) = parse_doctype(chars, cursor + 2);
+                cursor = next;
+                emit!(token);
+            }
+
+            if starts_with(chars, cursor, "<![CDATA[")
+                && foreign_stack
+                    .last()
+                    .is_some_and(|(_, namespace, _, _)| *namespace != ElementNamespace::Html)
+            {
+                let content_start = cursor + "<![CDATA[".len();
+                let mut end = content_start;
+
+                while end + 2 < chars.len() && !starts_with(chars, end, "]]>") {
+                    end += 1;
+                }
+
+                // If EOF arrives before the CDATA terminator, all remaining
+                // characters are still CDATA content.
+                let has_terminator = end + 2 < chars.len();
+                let content_end = if has_terminator { end } else { chars.len() };
+
+                cursor = if has_terminator { end + 3 } else { chars.len() };
+
+                if content_start < content_end {
+                    emit!(Token::Cdata(
+                        chars[content_start..content_end].iter().collect(),
+                    ));
+                }
+                continue;
+            }
+
+            if starts_with_ascii_case(chars, cursor, "<!") {
+                cursor += 2;
+                let start = cursor;
+
+                while cursor < chars.len() && chars[cursor] != '>' {
+                    cursor += 1;
+                }
+
+                let body: String = chars[start..cursor]
+                    .iter()
+                    .collect::<String>()
+                    .replace('\0', "\u{FFFD}");
+                if cursor < chars.len() {
+                    cursor += 1;
+                }
+
+                emit!(Token::Comment(body));
+            }
+
+            if starts_with(chars, cursor, "<?") {
+                match parse_processing_instruction(chars, cursor) {
+                    Some((token, next)) => {
+                        cursor = next;
+                        emit!(token);
+                    }
+                    None => {
+                        // Incomplete processing instructions at EOF are ignored.
+                        cursor = chars.len();
+                    }
+                }
+
+                continue;
+            }
+
+            if starts_with(chars, cursor, "</") {
+                let next = cursor + 2;
+
+                // EOF immediately after "</": emit both characters as text.
+                if next >= chars.len() {
+                    cursor = chars.len();
+                    emit!(Token::Text("</".into()));
+                }
+
+                // "</>" is a missing-end-tag-name parse error.
+                // Ignore the malformed opener.
+                if chars[next] == '>' {
+                    cursor = next + 1;
+                    continue;
+                }
+
+                // A non-letter after "</" starts a bogus comment.
+                if !chars[next].is_ascii_alphabetic() {
+                    let mut end = next;
+
+                    while end < chars.len() && chars[end] != '>' {
+                        end += 1;
+                    }
+
+                    let text: String = chars[next..end]
+                        .iter()
+                        .collect::<String>()
+                        .replace('\0', "\u{FFFD}");
+
+                    cursor = if end < chars.len() { end + 1 } else { end };
+                    emit!(Token::Comment(text));
+                }
+
+                // A valid end tag starts with an ASCII letter.
+                let mut end = next;
+
+                while end < chars.len()
+                    && !chars[end].is_ascii_whitespace()
+                    && !matches!(chars[end], '>' | '/')
+                {
+                    end += 1;
+                }
+
+                let name: String = chars[next..end]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+
+                let Some(next_cursor) = find_end_tag_end(chars, end) else {
+                    cursor = chars.len();
+                    continue;
+                };
+
+                if let Some(position) = foreign_stack
+                    .iter()
+                    .rposition(|(open_name, _, _, _)| open_name == &name)
+                {
+                    foreign_stack.truncate(position);
+                }
+
+                cursor = next_cursor;
+                emit!(Token::EndTag(name));
+            }
+
+            // A start tag must begin with an ASCII alphabetic character.
+            // Otherwise emit '<' as text and reconsume the following character.
+            if cursor + 1 >= chars.len() || !chars[cursor + 1].is_ascii_alphabetic() {
+                cursor += 1;
+                emit!(Token::Text("<".into()));
+            }
+
+            if let Some((token, next)) = parse_start_tag(chars, cursor) {
+                if let Token::StartTag {
+                    name,
+                    attributes,
+                    self_closing,
+                    ..
+                } = &token
+                {
+                    let parent_namespace = foreign_stack
+                        .last()
+                        .map(|(_, namespace, _, _)| *namespace)
+                        .unwrap_or(ElementNamespace::Html);
+
+                    let parent_is_html_integration_point = foreign_stack
+                        .last()
+                        .is_some_and(|(_, _, integration_point, _)| *integration_point);
+
+                    let parent_is_mathml_text_integration_point =
+                        foreign_stack
+                            .last()
+                            .is_some_and(|(_, namespace, _, text_point)| {
+                                *namespace == ElementNamespace::MathMl && *text_point
+                            });
+
+                    let parent_is_annotation_xml =
+                        foreign_stack.last().is_some_and(|(tag, namespace, _, _)| {
+                            *namespace == ElementNamespace::MathMl && tag == "annotation-xml"
+                        });
+
+                    let process_as_html = parent_namespace == ElementNamespace::Html
+                        || parent_is_html_integration_point
+                        || (parent_is_mathml_text_integration_point
+                            && !matches!(name.as_str(), "mglyph" | "malignmark"))
+                        || (parent_is_annotation_xml && name == "svg");
+
+                    let namespace = if process_as_html {
+                        match name.as_str() {
+                            "svg" => ElementNamespace::Svg,
+                            "math" => ElementNamespace::MathMl,
+                            _ => ElementNamespace::Html,
+                        }
+                    } else {
+                        parent_namespace
+                    };
+
+                    let adjusted_name = if namespace == ElementNamespace::Svg {
+                        adjust_svg_tag_name(name).to_ascii_lowercase()
+                    } else {
+                        name.clone()
+                    };
+
+                    // Text modes only apply to HTML-namespace elements.
+                    text_mode = if namespace != ElementNamespace::Html {
+                        None
+                    } else {
+                        match name.as_str() {
+                            "title" | "textarea" => Some((name.clone(), TextMode::Rcdata)),
+
+                            "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                                Some((name.clone(), TextMode::RawText))
+                            }
+
+                            "script" => Some((name.clone(), TextMode::ScriptData)),
+                            "noscript" if scripting_enabled => {
+                                Some((name.clone(), TextMode::RawText))
+                            }
+                            "plaintext" => Some((name.clone(), TextMode::PlainText)),
+
+                            _ => None,
+                        }
+                    };
+
+                    let integration_point = match namespace {
+                        ElementNamespace::Svg => {
+                            matches!(adjusted_name.as_str(), "foreignobject" | "desc" | "title")
+                        }
+                        ElementNamespace::MathMl => {
+                            name == "annotation-xml"
+                                && attributes.iter().any(|attribute| {
+                                    attribute.name == "encoding"
+                                        && (attribute.value.eq_ignore_ascii_case("text/html")
+                                            || attribute
+                                                .value
+                                                .eq_ignore_ascii_case("application/xhtml+xml"))
+                                })
+                        }
+                        ElementNamespace::Html => false,
+                    };
+
+                    let mathml_text_integration_point = namespace == ElementNamespace::MathMl
+                        && matches!(name.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext");
+
+                    if !*self_closing
+                        && (namespace != ElementNamespace::Html || !is_void_element(name))
+                    {
+                        foreign_stack.push((
+                            adjusted_name,
+                            namespace,
+                            integration_point,
+                            mathml_text_integration_point,
+                        ));
+                    }
+                }
+
+                cursor = next;
+                emit!(token);
+            } else {
+                // The input began a start tag but reached EOF before its
+                // closing delimiter. Discard the incomplete tag.
+                cursor = chars.len();
+            }
+        }
+
+        self.cursor = cursor;
+        self.text_mode = text_mode;
+        self.foreign_stack = foreign_stack;
+        None
+    }
+}
+
+impl Iterator for Tokenizer {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_token()
+    }
+}
+
+// Compatibility helper for tests and callers that still need a complete
+// token vector. Document and fragment parsing use Tokenizer directly.
+#[cfg(test)]
 fn tokenize_with_context_and_scripting(
     input: &str,
     context: Option<TokenizerContext<'_>>,
     scripting_enabled: bool,
 ) -> Vec<Token> {
-    let normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
-    let chars: Vec<char> = normalized_input.chars().collect();
-    let mut cursor = 0;
-    let mut tokens = Vec::new();
-    let mut text_mode =
-        context.and_then(|context| initial_tokenizer_text_mode(context, scripting_enabled));
-
-    // (lowercase tag name, is SVG namespace, is HTML integration point)
-    use katz_dom::ElementNamespace;
-
-    // Begin with the fragment context when one is supplied.
-    let mut foreign_stack = context.map(initial_foreign_stack).unwrap_or_default();
-
-    while cursor < chars.len() {
-        // Handle text elements until their appropriate closing tag.
-        if let Some((tag_name, mode)) = text_mode.clone() {
-            if matches!(mode, TextMode::PlainText) {
-                let raw: String = chars[cursor..].iter().collect();
-                if !raw.is_empty() {
-                    tokens.push(Token::Text(raw.replace('\0', "\u{FFFD}")));
-                }
-                cursor = chars.len();
-                continue;
-            }
-
-            let appropriate_end_tag = if matches!(mode, TextMode::ScriptData) {
-                find_script_data_end_tag(&chars, cursor, &tag_name)
-            } else {
-                find_appropriate_end_tag(&chars, cursor, &tag_name)
-            };
-
-            match appropriate_end_tag {
-                Some(end) if end > cursor => {
-                    let raw: String = chars[cursor..end].iter().collect();
-
-                    let text = match mode {
-                        TextMode::Rcdata => decode_entities(&raw, false).replace('\0', "\u{FFFD}"),
-                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => {
-                            raw.replace('\0', "\u{FFFD}")
-                        }
-                    };
-
-                    if !text.is_empty() {
-                        tokens.push(Token::Text(text));
-                    }
-
-                    cursor = end;
-                    text_mode = None;
-                    continue;
-                }
-
-                Some(_) => {
-                    text_mode = None;
-                }
-
-                None => {
-                    let raw: String = chars[cursor..].iter().collect();
-
-                    let text = match mode {
-                        TextMode::Rcdata => decode_entities(&raw, false).replace('\0', "\u{FFFD}"),
-                        TextMode::RawText | TextMode::ScriptData | TextMode::PlainText => {
-                            raw.replace('\0', "\u{FFFD}")
-                        }
-                    };
-
-                    if !text.is_empty() {
-                        tokens.push(Token::Text(text));
-                    }
-
-                    cursor = chars.len();
-                    continue;
-                }
-            }
-        }
-
-        if chars[cursor] != '<' {
-            let start = cursor;
-
-            while cursor < chars.len() && chars[cursor] != '<' {
-                cursor += 1;
-            }
-
-            let text: String = chars[start..cursor].iter().collect();
-            tokens.push(Token::Text(decode_entities(&text, false)));
-            continue;
-        }
-
-        if starts_with(&chars, cursor, "<!--") {
-            let (text, next) = parse_comment(&chars, cursor);
-            tokens.push(Token::Comment(text));
-            cursor = next;
-            continue;
-        }
-
-        if starts_with_ascii_case(&chars, cursor, "<!DOCTYPE") {
-            let (token, next) = parse_doctype(&chars, cursor + 2);
-            tokens.push(token);
-            cursor = next;
-            continue;
-        }
-
-        if starts_with(&chars, cursor, "<![CDATA[")
-            && foreign_stack
-                .last()
-                .is_some_and(|(_, namespace, _, _)| *namespace != ElementNamespace::Html)
-        {
-            let content_start = cursor + "<![CDATA[".len();
-            let mut end = content_start;
-
-            while end + 2 < chars.len() && !starts_with(&chars, end, "]]>") {
-                end += 1;
-            }
-
-            // If EOF arrives before the CDATA terminator, all remaining
-            // characters are still CDATA content.
-            let has_terminator = end + 2 < chars.len();
-            let content_end = if has_terminator { end } else { chars.len() };
-
-            if content_start < content_end {
-                tokens.push(Token::Cdata(
-                    chars[content_start..content_end].iter().collect(),
-                ));
-            }
-
-            cursor = if has_terminator { end + 3 } else { chars.len() };
-            continue;
-        }
-
-        if starts_with_ascii_case(&chars, cursor, "<!") {
-            cursor += 2;
-            let start = cursor;
-
-            while cursor < chars.len() && chars[cursor] != '>' {
-                cursor += 1;
-            }
-
-            let body: String = chars[start..cursor]
-                .iter()
-                .collect::<String>()
-                .replace('\0', "\u{FFFD}");
-            tokens.push(Token::Comment(body));
-
-            if cursor < chars.len() {
-                cursor += 1;
-            }
-
-            continue;
-        }
-
-        if starts_with(&chars, cursor, "<?") {
-            match parse_processing_instruction(&chars, cursor) {
-                Some((token, next)) => {
-                    tokens.push(token);
-                    cursor = next;
-                }
-                None => {
-                    // Incomplete processing instructions at EOF are ignored.
-                    cursor = chars.len();
-                }
-            }
-
-            continue;
-        }
-
-        if starts_with(&chars, cursor, "</") {
-            let next = cursor + 2;
-
-            // EOF immediately after "</": emit both characters as text.
-            if next >= chars.len() {
-                tokens.push(Token::Text("</".into()));
-                cursor = chars.len();
-                continue;
-            }
-
-            // "</>" is a missing-end-tag-name parse error.
-            // Ignore the malformed opener.
-            if chars[next] == '>' {
-                cursor = next + 1;
-                continue;
-            }
-
-            // A non-letter after "</" starts a bogus comment.
-            if !chars[next].is_ascii_alphabetic() {
-                let mut end = next;
-
-                while end < chars.len() && chars[end] != '>' {
-                    end += 1;
-                }
-
-                let text: String = chars[next..end]
-                    .iter()
-                    .collect::<String>()
-                    .replace('\0', "\u{FFFD}");
-
-                tokens.push(Token::Comment(text));
-
-                cursor = if end < chars.len() { end + 1 } else { end };
-
-                continue;
-            }
-
-            // A valid end tag starts with an ASCII letter.
-            let mut end = next;
-
-            while end < chars.len()
-                && !chars[end].is_ascii_whitespace()
-                && !matches!(chars[end], '>' | '/')
-            {
-                end += 1;
-            }
-
-            let name: String = chars[next..end]
-                .iter()
-                .collect::<String>()
-                .to_ascii_lowercase();
-
-            let Some(next_cursor) = find_end_tag_end(&chars, end) else {
-                cursor = chars.len();
-                continue;
-            };
-
-            if let Some(position) = foreign_stack
-                .iter()
-                .rposition(|(open_name, _, _, _)| open_name == &name)
-            {
-                foreign_stack.truncate(position);
-            }
-
-            tokens.push(Token::EndTag(name));
-            cursor = next_cursor;
-            continue;
-        }
-
-        // A start tag must begin with an ASCII alphabetic character.
-        // Otherwise emit '<' as text and reconsume the following character.
-        if cursor + 1 >= chars.len() || !chars[cursor + 1].is_ascii_alphabetic() {
-            tokens.push(Token::Text("<".into()));
-            cursor += 1;
-            continue;
-        }
-
-        if let Some((token, next)) = parse_start_tag(&chars, cursor) {
-            if let Token::StartTag {
-                name,
-                attributes,
-                self_closing,
-                ..
-            } = &token
-            {
-                let parent_namespace = foreign_stack
-                    .last()
-                    .map(|(_, namespace, _, _)| *namespace)
-                    .unwrap_or(ElementNamespace::Html);
-
-                let parent_is_html_integration_point = foreign_stack
-                    .last()
-                    .is_some_and(|(_, _, integration_point, _)| *integration_point);
-
-                let parent_is_mathml_text_integration_point =
-                    foreign_stack
-                        .last()
-                        .is_some_and(|(_, namespace, _, text_point)| {
-                            *namespace == ElementNamespace::MathMl && *text_point
-                        });
-
-                let parent_is_annotation_xml =
-                    foreign_stack.last().is_some_and(|(tag, namespace, _, _)| {
-                        *namespace == ElementNamespace::MathMl && tag == "annotation-xml"
-                    });
-
-                let process_as_html = parent_namespace == ElementNamespace::Html
-                    || parent_is_html_integration_point
-                    || (parent_is_mathml_text_integration_point
-                        && !matches!(name.as_str(), "mglyph" | "malignmark"))
-                    || (parent_is_annotation_xml && name == "svg");
-
-                let namespace = if process_as_html {
-                    match name.as_str() {
-                        "svg" => ElementNamespace::Svg,
-                        "math" => ElementNamespace::MathMl,
-                        _ => ElementNamespace::Html,
-                    }
-                } else {
-                    parent_namespace
-                };
-
-                let adjusted_name = if namespace == ElementNamespace::Svg {
-                    adjust_svg_tag_name(name).to_ascii_lowercase()
-                } else {
-                    name.clone()
-                };
-
-                // Text modes only apply to HTML-namespace elements.
-                text_mode = if namespace != ElementNamespace::Html {
-                    None
-                } else {
-                    match name.as_str() {
-                        "title" | "textarea" => Some((name.clone(), TextMode::Rcdata)),
-
-                        "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
-                            Some((name.clone(), TextMode::RawText))
-                        }
-
-                        "script" => Some((name.clone(), TextMode::ScriptData)),
-                        "noscript" if scripting_enabled => Some((name.clone(), TextMode::RawText)),
-                        "plaintext" => Some((name.clone(), TextMode::PlainText)),
-
-                        _ => None,
-                    }
-                };
-
-                let integration_point = match namespace {
-                    ElementNamespace::Svg => {
-                        matches!(adjusted_name.as_str(), "foreignobject" | "desc" | "title")
-                    }
-                    ElementNamespace::MathMl => {
-                        name == "annotation-xml"
-                            && attributes.iter().any(|attribute| {
-                                attribute.name == "encoding"
-                                    && (attribute.value.eq_ignore_ascii_case("text/html")
-                                        || attribute
-                                            .value
-                                            .eq_ignore_ascii_case("application/xhtml+xml"))
-                            })
-                    }
-                    ElementNamespace::Html => false,
-                };
-
-                let mathml_text_integration_point = namespace == ElementNamespace::MathMl
-                    && matches!(name.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext");
-
-                if !*self_closing && (namespace != ElementNamespace::Html || !is_void_element(name))
-                {
-                    foreign_stack.push((
-                        adjusted_name,
-                        namespace,
-                        integration_point,
-                        mathml_text_integration_point,
-                    ));
-                }
-            }
-
-            tokens.push(token);
-            cursor = next;
-        } else {
-            // The input began a start tag but reached EOF before its
-            // closing delimiter. Discard the incomplete tag.
-            cursor = chars.len();
-        }
-    }
-
-    tokens
+    Tokenizer::new(input, context, scripting_enabled).collect()
 }
 
 fn parse_processing_instruction(chars: &[char], start: usize) -> Option<(Token, usize)> {
