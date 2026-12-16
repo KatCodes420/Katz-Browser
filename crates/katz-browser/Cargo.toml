@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 katz-core = { path = "../katz-core" }
+katz-dom = { path = "../katz-dom" }
 katz-net = { path = "../katz-net" }
 url = "2.5"
 
