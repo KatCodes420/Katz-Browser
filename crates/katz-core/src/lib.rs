@@ -48,7 +48,7 @@ struct DomEnvironment {
     document_base_url: Option<String>,
     script_resource_loader: Option<Rc<dyn ScriptResourceLoader>>,
     import_map: RefCell<ImportMap>,
-    module_script_seen: Cell<bool>,
+    resolved_module_set: Rc<RefCell<HashSet<SpecifierResolutionRecord>>>,
 }
 
 #[derive(Debug)]
@@ -285,6 +285,7 @@ impl KatzDomRuntime {
         src: &str,
         script_index: usize,
         kind: ParserResourceKind,
+        base_url: Option<String>,
     ) -> Result<(), JsError> {
         let loader = self
             .environment
@@ -294,13 +295,15 @@ impl KatzDomRuntime {
                 JsError::Type("No external script resource loader is configured".into())
             })?;
 
+        let request_base_url = base_url.or_else(|| self.environment.document_base_url.clone());
+
         let requested_url = if matches!(
             kind,
             ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
         ) {
             Some(resolve_external_module_url(
                 src,
-                self.environment.document_base_url.as_deref(),
+                request_base_url.as_deref(),
             )?)
         } else {
             None
@@ -308,7 +311,7 @@ impl KatzDomRuntime {
 
         let request = ScriptResourceRequest {
             src: src.to_owned(),
-            base_url: self.environment.document_base_url.clone(),
+            base_url: request_base_url,
             max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
         };
 
@@ -576,17 +579,6 @@ impl KatzDomRuntime {
         }
 
         if data.import_map_type {
-            if self.environment.module_script_seen.get() {
-                report.skipped += 1;
-                report.errors.push(ScriptExecutionError {
-                    script_index,
-                    error: JsError::Type(
-                        "Import maps must appear before the first module script".into(),
-                    ),
-                });
-                return;
-            }
-
             if data.src.is_some() {
                 report.skipped += 1;
                 report.errors.push(ScriptExecutionError {
@@ -598,7 +590,7 @@ impl KatzDomRuntime {
                 return;
             }
 
-            let base_url = match import_map_base_url(&self.environment) {
+            let base_url = match import_map_base_url(&self.environment, parser_document) {
                 Ok(base_url) => base_url,
                 Err(error) => {
                     report.skipped += 1;
@@ -612,7 +604,11 @@ impl KatzDomRuntime {
 
             match parse_import_map(&data.inline_source, &base_url) {
                 Ok(import_map) => {
-                    self.environment.import_map.borrow_mut().merge(import_map);
+                    let resolved = self.environment.resolved_module_set.borrow();
+                    self.environment
+                        .import_map
+                        .borrow_mut()
+                        .merge(import_map, &resolved);
                     // Import maps are metadata, not executable JavaScript.
                     report.skipped += 1;
                 }
@@ -628,13 +624,27 @@ impl KatzDomRuntime {
         }
 
         if data.module_type {
-            self.environment.module_script_seen.set(true);
+            let module_base_url = match effective_document_base_url(
+                parser_document,
+                self.environment.document_base_url.as_deref(),
+            ) {
+                Ok(url) => url,
+                Err(error) => {
+                    report.errors.push(ScriptExecutionError {
+                        script_index,
+                        error,
+                    });
+                    return;
+                }
+            };
+
             if data.async_attribute {
                 let start_result = match data.src.as_deref() {
                     Some(src) => self.start_parser_external_script_load(
                         src,
                         script_index,
                         ParserResourceKind::ModuleAsync,
+                        Some(module_base_url.clone()),
                     ),
                     None => self
                         .environment
@@ -646,7 +656,7 @@ impl KatzDomRuntime {
                             result: Ok(ScriptResourceResponse {
                                 body: data.inline_source.clone(),
                                 content_type: "text/javascript".to_owned(),
-                                final_url: Some(inline_module_entry_url(&self.environment)),
+                                final_url: Some(module_base_url.clone()),
                             }),
                         })
                         .map_err(|_| {
@@ -668,7 +678,7 @@ impl KatzDomRuntime {
                     Some(Ok(ScriptResourceResponse {
                         body: data.inline_source.clone(),
                         content_type: "text/javascript".to_owned(),
-                        final_url: Some(inline_module_entry_url(&self.environment)),
+                        final_url: Some(module_base_url.clone()),
                     }))
                 } else {
                     None
@@ -688,6 +698,7 @@ impl KatzDomRuntime {
                         src,
                         script_index,
                         ParserResourceKind::ModuleDefer,
+                        Some(module_base_url.clone()),
                     ) {
                         if let Some(deferred) = self
                             .environment
@@ -716,9 +727,12 @@ impl KatzDomRuntime {
 
         if is_async {
             let src = data.src.as_deref().expect("external script has src");
-            if let Err(error) =
-                self.start_parser_external_script_load(src, script_index, ParserResourceKind::Async)
-            {
+            if let Err(error) = self.start_parser_external_script_load(
+                src,
+                script_index,
+                ParserResourceKind::Async,
+                None,
+            ) {
                 report.errors.push(ScriptExecutionError {
                     script_index,
                     error,
@@ -739,9 +753,12 @@ impl KatzDomRuntime {
                     result: None,
                 });
 
-            if let Err(error) =
-                self.start_parser_external_script_load(src, script_index, ParserResourceKind::Defer)
-            {
+            if let Err(error) = self.start_parser_external_script_load(
+                src,
+                script_index,
+                ParserResourceKind::Defer,
+                None,
+            ) {
                 if let Some(deferred) = self
                     .environment
                     .deferred_scripts
@@ -999,7 +1016,7 @@ impl KatzEngine {
             document_base_url,
             script_resource_loader,
             import_map: RefCell::new(ImportMap::default()),
-            module_script_seen: Cell::new(false),
+            resolved_module_set: Rc::new(RefCell::new(HashSet::new())),
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -1188,11 +1205,49 @@ fn validate_external_module_response_metadata(
 
 const INLINE_MODULE_FALLBACK_URL: &str = "katz-inline://document/inline-module.js";
 
-fn inline_module_entry_url(environment: &DomEnvironment) -> String {
-    environment
-        .document_base_url
-        .clone()
-        .unwrap_or_else(|| INLINE_MODULE_FALLBACK_URL.to_owned())
+/// Compute the current document base URL from the first HTML <base href>
+/// element in tree order, falling back to the configured document URL.
+fn effective_document_base_url(
+    document: &Document,
+    fallback_base_url: Option<&str>,
+) -> Result<String, JsError> {
+    let fallback = match fallback_base_url {
+        Some(value) => Url::parse(value)
+            .map_err(|error| JsError::Type(format!("Invalid document base URL: {error}")))?,
+        None => {
+            Url::parse(INLINE_MODULE_FALLBACK_URL).expect("static inline fallback URL is valid")
+        }
+    };
+
+    let mut pending = document
+        .get(document.root())
+        .map(|node| node.children().iter().rev().copied().collect::<Vec<_>>())
+        .unwrap_or_default();
+
+    while let Some(id) = pending.pop() {
+        let node = document.get(id).ok_or_else(|| {
+            JsError::Type("Invalid document child while resolving base URL".into())
+        })?;
+
+        if let Some(element) = node.element() {
+            if element.namespace == ElementNamespace::Html && element.tag_name == "base" {
+                if let Some(href) = element
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.name == "href")
+                {
+                    return Ok(fallback
+                        .join(href.value.trim())
+                        .unwrap_or_else(|_| fallback.clone())
+                        .to_string());
+                }
+            }
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    Ok(fallback.to_string())
 }
 
 /// Resolve an external script URL for use as its module graph identity.
@@ -1219,6 +1274,37 @@ fn canonicalize_absolute_module_url(value: &str) -> Result<String, JsError> {
         .map_err(|error| JsError::Type(format!("Invalid canonical module URL: {error}")))
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SpecifierResolutionRecord {
+    serialized_base_url: String,
+    specifier: String,
+    specifier_as_url: Option<String>,
+}
+
+fn is_special_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        matches!(
+            url.scheme(),
+            "ftp" | "file" | "http" | "https" | "ws" | "wss"
+        )
+    })
+}
+
+fn scope_matches_referrer(scope: &str, referrer: &str) -> bool {
+    scope == referrer || (scope.ends_with('/') && referrer.starts_with(scope))
+}
+
+fn scope_entry_matches_record(key: &str, record: &SpecifierResolutionRecord) -> bool {
+    key == record.specifier
+        || (key.ends_with('/')
+            && record.specifier.starts_with(key)
+            && record
+                .specifier_as_url
+                .as_deref()
+                .map(is_special_url)
+                .unwrap_or(true))
+}
+
 #[derive(Clone, Debug, Default)]
 struct ImportMap {
     imports: HashMap<String, Option<String>>,
@@ -1226,8 +1312,26 @@ struct ImportMap {
 }
 
 impl ImportMap {
-    fn merge(&mut self, other: Self) {
-        // Earlier maps retain precedence when a later map repeats a key.
+    fn merge(&mut self, mut other: Self, resolved_module_set: &HashSet<SpecifierResolutionRecord>) {
+        // Filter only scope rules that could affect a prior resolution
+        // made by a module whose URL matches this scope.
+        for (scope, entries) in other.scopes.iter_mut() {
+            for record in resolved_module_set {
+                if scope_matches_referrer(scope, &record.serialized_base_url) {
+                    entries.retain(|key, _| !scope_entry_matches_record(key, record));
+                }
+            }
+        }
+
+        // A new global key beginning with an already-resolved specifier
+        // could alter its resolution, so discard that new rule.
+        for record in resolved_module_set {
+            other
+                .imports
+                .retain(|key, _| !scope_entry_matches_record(key, record));
+        }
+
+        // Earlier mappings win when maps contain the same key.
         for (key, value) in other.imports {
             self.imports.entry(key).or_insert(value);
         }
@@ -1241,12 +1345,11 @@ impl ImportMap {
     }
 }
 
-fn import_map_base_url(environment: &DomEnvironment) -> Result<String, JsError> {
-    let base = environment
-        .document_base_url
-        .as_deref()
-        .unwrap_or(INLINE_MODULE_FALLBACK_URL);
-    canonicalize_absolute_module_url(base)
+fn import_map_base_url(
+    environment: &DomEnvironment,
+    document: &Document,
+) -> Result<String, JsError> {
+    effective_document_base_url(document, environment.document_base_url.as_deref())
 }
 
 fn resolve_import_map_url(value: &str, base_url: &str) -> Result<String, JsError> {
@@ -1262,23 +1365,37 @@ fn resolve_import_map_url(value: &str, base_url: &str) -> Result<String, JsError
         .map_err(|error| JsError::Type(format!("Invalid import map URL '{value}': {error}")))
 }
 
-fn normalize_import_map_key(key: &str, base_url: &str) -> Result<String, JsError> {
+fn normalize_import_map_key(key: &str, base_url: &str) -> Option<String> {
     if key.is_empty() {
-        return Err(JsError::Type("Import map keys must not be empty".into()));
+        return None;
     }
 
     let is_url_like = Url::parse(key).is_ok()
         || key.starts_with('/')
         || key.starts_with("./")
-        || key.starts_with("../")
-        || key.starts_with('?')
-        || key.starts_with('#');
+        || key.starts_with("../");
 
-    if is_url_like {
-        resolve_import_map_url(key, base_url)
-    } else {
-        Ok(key.to_owned())
+    if !is_url_like {
+        return Some(key.to_owned());
     }
+
+    resolve_url_like_import_map_value(key, base_url)
+}
+
+fn resolve_url_like_import_map_value(value: &str, base_url: &str) -> Option<String> {
+    if let Ok(absolute) = Url::parse(value) {
+        return Some(absolute.to_string());
+    }
+
+    if !(value.starts_with('/') || value.starts_with("./") || value.starts_with("../")) {
+        return None;
+    }
+
+    Url::parse(base_url)
+        .ok()?
+        .join(value)
+        .ok()
+        .map(|url| url.to_string())
 }
 
 fn parse_import_map_entries(
@@ -1291,25 +1408,19 @@ fn parse_import_map_entries(
     let mut entries = HashMap::new();
 
     for (raw_key, raw_target) in object {
-        let key = normalize_import_map_key(raw_key, base_url)?;
-        let target = match raw_target {
-            JsonValue::Null => None,
-            JsonValue::String(target) => Some(resolve_import_map_url(target, base_url)?),
-            _ => {
-                return Err(JsError::Type(format!(
-                    "Import map target for '{raw_key}' must be a string or null"
-                )));
-            }
+        let Some(key) = normalize_import_map_key(raw_key, base_url) else {
+            continue;
         };
 
-        if key.ends_with('/')
-            && target
-                .as_deref()
-                .is_some_and(|target| !target.ends_with('/'))
-        {
-            return Err(JsError::Type(format!(
-                "Import map prefix target for '{raw_key}' must end with '/'"
-            )));
+        // Invalid targets are retained as blocking entries. This prevents
+        // fallback to another prefix or the global map for this key.
+        let mut target = match raw_target {
+            JsonValue::String(value) => resolve_url_like_import_map_value(value, base_url),
+            _ => None,
+        };
+
+        if key.ends_with('/') && target.as_deref().is_some_and(|value| !value.ends_with('/')) {
+            target = None;
         }
 
         entries.entry(key).or_insert(target);
@@ -1337,16 +1448,54 @@ fn parse_import_map(source: &str, base_url: &str) -> Result<ImportMap, JsError> 
             .ok_or_else(|| JsError::Type("Import map scopes must be a JSON object".into()))?;
 
         for (raw_scope, raw_entries) in raw_scopes {
-            let scope = resolve_import_map_url(raw_scope, base_url)?;
+            if !raw_entries.is_object() {
+                return Err(JsError::Type(format!(
+                    "Import map scope '{raw_scope}' must contain a JSON object"
+                )));
+            }
+
+            // Invalid scope URLs are ignored independently.
+            let Ok(scope) = resolve_import_map_url(raw_scope, base_url) else {
+                continue;
+            };
+
             let entries = parse_import_map_entries(raw_entries, base_url)?;
             scopes.entry(scope).or_insert(entries);
+        }
+    }
+
+    if let Some(integrity) = object.get("integrity") {
+        let integrity = integrity
+            .as_object()
+            .ok_or_else(|| JsError::Type("Import map integrity must be a JSON object".into()))?;
+
+        if !integrity.is_empty() {
+            return Err(JsError::Type(
+                "Non-empty import map integrity metadata is not supported yet".into(),
+            ));
         }
     }
 
     Ok(ImportMap { imports, scopes })
 }
 
-fn resolve_import_map_target(
+fn resolve_import_map_target(target: Option<&str>, key: &str) -> Result<String, JsError> {
+    let target = target.ok_or_else(|| {
+        JsError::Reference(format!(
+            "Module specifier '{key}' is blocked by the import map"
+        ))
+    })?;
+
+    Url::parse(target)
+        .map(|url| url.to_string())
+        .map_err(|error| {
+            JsError::Reference(format!(
+                "Import map target '{target}' for '{key}' is invalid: {error}"
+            ))
+        })
+}
+
+fn resolve_import_map_prefix_target(
     target: Option<&str>,
     suffix: &str,
     key: &str,
@@ -1357,22 +1506,41 @@ fn resolve_import_map_target(
         ))
     })?;
 
-    let combined = format!("{target}{suffix}");
-    Url::parse(&combined)
-        .map(|url| url.to_string())
-        .map_err(|error| {
-            JsError::Reference(format!(
-                "Import map target '{combined}' for '{key}' is not a valid URL: {error}"
-            ))
-        })
+    let target_url = Url::parse(target).map_err(|error| {
+        JsError::Reference(format!(
+            "Invalid import map prefix target '{target}': {error}"
+        ))
+    })?;
+
+    let resolved = target_url.join(suffix).map_err(|error| {
+        JsError::Reference(format!(
+            "Could not resolve import-map suffix '{suffix}' for '{key}': {error}"
+        ))
+    })?;
+
+    let resolved = resolved.to_string();
+    if !resolved.starts_with(target) {
+        return Err(JsError::Reference(format!(
+            "Import map prefix target '{target}' for '{key}' would be escaped"
+        )));
+    }
+
+    Ok(resolved)
 }
 
 fn resolve_import_map_match(
     entries: &HashMap<String, Option<String>>,
     specifier: &str,
+    specifier_as_url: Option<&str>,
 ) -> Result<Option<String>, JsError> {
     if let Some(target) = entries.get(specifier) {
-        return resolve_import_map_target(target.as_deref(), "", specifier).map(Some);
+        return resolve_import_map_target(target.as_deref(), specifier).map(Some);
+    }
+
+    let prefix_allowed = specifier_as_url.map(is_special_url).unwrap_or(true);
+
+    if !prefix_allowed {
+        return Ok(None);
     }
 
     let prefix_match = entries
@@ -1384,58 +1552,89 @@ fn resolve_import_map_match(
         return Ok(None);
     };
 
-    resolve_import_map_target(target.as_deref(), &specifier[key.len()..], key).map(Some)
+    resolve_import_map_prefix_target(target.as_deref(), &specifier[key.len()..], key).map(Some)
 }
 
+fn resolve_module_specifier_with_record(
+    referrer: &str,
+    specifier: &str,
+    import_map: &ImportMap,
+) -> Result<(String, SpecifierResolutionRecord), JsError> {
+    let referrer_url = Url::parse(referrer)
+        .map_err(|error| JsError::Reference(format!("Invalid module referrer URL: {error}")))?;
+    let serialized_base_url = referrer_url.to_string();
+
+    let specifier_as_url = if specifier.starts_with('/')
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+    {
+        referrer_url.join(specifier).ok()
+    } else {
+        Url::parse(specifier).ok()
+    };
+
+    let normalized_specifier = specifier_as_url
+        .as_ref()
+        .map(Url::to_string)
+        .unwrap_or_else(|| specifier.to_owned());
+
+    let as_url_string = specifier_as_url.as_ref().map(Url::to_string);
+
+    let mut matching_scopes: Vec<_> = import_map
+        .scopes
+        .iter()
+        .filter(|(scope, _)| scope_matches_referrer(scope, &serialized_base_url))
+        .collect();
+    matching_scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
+
+    let mut resolved = None;
+
+    for (_, entries) in matching_scopes {
+        if let Some(value) =
+            resolve_import_map_match(entries, &normalized_specifier, as_url_string.as_deref())?
+        {
+            resolved = Some(value);
+            break;
+        }
+    }
+
+    if resolved.is_none() {
+        resolved = resolve_import_map_match(
+            &import_map.imports,
+            &normalized_specifier,
+            as_url_string.as_deref(),
+        )?;
+    }
+
+    let resolved = match resolved {
+        Some(value) => value,
+        None => match specifier_as_url {
+            Some(url) => url.to_string(),
+            None => {
+                return Err(JsError::Type(format!(
+                    "Unmapped bare module specifier '{specifier}' from '{referrer}'"
+                )));
+            }
+        },
+    };
+
+    let record = SpecifierResolutionRecord {
+        serialized_base_url,
+        specifier: normalized_specifier,
+        specifier_as_url: as_url_string,
+    };
+
+    Ok((resolved, record))
+}
+
+#[cfg(test)]
 fn resolve_module_specifier(
     referrer: &str,
     specifier: &str,
     import_map: &ImportMap,
 ) -> Result<String, JsError> {
-    let referrer_url = Url::parse(referrer)
-        .map_err(|error| JsError::Reference(format!("Invalid module referrer URL: {error}")))?;
-    let normalized_referrer = referrer_url.to_string();
-
-    let (normalized_specifier, is_url_like) = if let Ok(absolute) = Url::parse(specifier) {
-        (absolute.to_string(), true)
-    } else if specifier.starts_with('/')
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier.starts_with('?')
-        || specifier.starts_with('#')
-    {
-        let resolved = referrer_url.join(specifier).map_err(|error| {
-            JsError::Reference(format!("Could not resolve module '{specifier}': {error}"))
-        })?;
-        (resolved.to_string(), true)
-    } else {
-        (specifier.to_owned(), false)
-    };
-
-    let mut matching_scopes: Vec<_> = import_map
-        .scopes
-        .iter()
-        .filter(|(scope, _)| normalized_referrer.starts_with(scope.as_str()))
-        .collect();
-    matching_scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
-
-    for (_, entries) in matching_scopes {
-        if let Some(resolved) = resolve_import_map_match(entries, &normalized_specifier)? {
-            return Ok(resolved);
-        }
-    }
-
-    if let Some(resolved) = resolve_import_map_match(&import_map.imports, &normalized_specifier)? {
-        return Ok(resolved);
-    }
-
-    if is_url_like {
-        Ok(normalized_specifier)
-    } else {
-        Err(JsError::Type(format!(
-            "Unmapped bare module specifier '{specifier}' from '{referrer}'"
-        )))
-    }
+    resolve_module_specifier_with_record(referrer, specifier, import_map)
+        .map(|(resolved, _)| resolved)
 }
 
 #[derive(Debug)]
@@ -1443,11 +1642,15 @@ struct ScriptModuleResolver {
     loader: Option<Rc<dyn ScriptResourceLoader>>,
     preloaded: RefCell<Option<ModuleSource>>,
     import_map: ImportMap,
+    resolved_module_set: Rc<RefCell<HashSet<SpecifierResolutionRecord>>>,
 }
 
 impl ModuleResolver for ScriptModuleResolver {
     fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, JsError> {
-        resolve_module_specifier(referrer, specifier, &self.import_map)
+        let (resolved, record) =
+            resolve_module_specifier_with_record(referrer, specifier, &self.import_map)?;
+        self.resolved_module_set.borrow_mut().insert(record);
+        Ok(resolved)
     }
 
     fn load(&self, canonical_url: &str, max_bytes: usize) -> Result<String, JsError> {
@@ -1513,6 +1716,7 @@ fn evaluate_module_response(
             source: response.body,
         })),
         import_map: environment.import_map.borrow().clone(),
+        resolved_module_set: Rc::clone(&environment.resolved_module_set),
     };
 
     let graph = ModuleGraph::build(canonical_url, &resolver)?;
@@ -4337,6 +4541,142 @@ mod tests {
     }
 
     #[test]
+    fn import_map_recovers_invalid_entries_as_blocked_mappings() {
+        let map = super::parse_import_map(
+            r#"{
+                "imports": {
+                    "good": "./good.js",
+                    "bad-target": "vendor.js",
+                    "bad-prefix/": "./not-a-directory",
+                    "": "/empty-key.js"
+                }
+            }"#,
+            "https://example.test/app/index.html",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::resolve_module_specifier("https://example.test/app/main.js", "good", &map,)
+                .unwrap(),
+            "https://example.test/app/good.js"
+        );
+
+        assert!(super::resolve_module_specifier(
+            "https://example.test/app/main.js",
+            "bad-target",
+            &map,
+        )
+        .is_err());
+
+        assert!(
+            super::resolve_module_specifier(
+                "https://example.test/app/main.js",
+                "bad-prefix/file.js",
+                &map,
+            )
+            .is_err()
+        );
+
+        assert!(!map.imports.contains_key(""));
+    }
+
+    #[test]
+    fn import_map_prefix_cannot_escape_its_target_directory() {
+        let map = super::parse_import_map(
+            r#"{"imports":{"pkg/":"./packages/"}}"#,
+            "https://example.test/app/index.html",
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::resolve_module_specifier(
+                "https://example.test/app/main.js",
+                "pkg/utils.js",
+                &map,
+            )
+            .unwrap(),
+            "https://example.test/app/packages/utils.js"
+        );
+
+        assert!(
+            super::resolve_module_specifier(
+                "https://example.test/app/main.js",
+                "pkg/../private.js",
+                &map,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn import_map_merge_filters_only_rules_affecting_resolved_modules() {
+        let mut existing = super::ImportMap::default();
+        existing.imports.insert(
+            "lodash".to_owned(),
+            Some("https://example.test/old-lodash.js".to_owned()),
+        );
+
+        let later = super::parse_import_map(
+            r#"{
+                "imports": {
+                    "pkg": "/new-pkg.js",
+                    "pkg/": "/new-pkg/",
+                    "pkg-extra": "/pkg-extra.js",
+                    "https://example.test/already/": "/would-change/",
+                    "lodash": "/new-lodash.js",
+                    "unrelated": "/unrelated.js"
+                },
+                "scopes": {
+                    "/app/": {
+                        "pkg": "/scoped-pkg.js",
+                        "other": "/scoped-other.js"
+                    },
+                    "/vendor/": {
+                        "pkg": "/vendor-pkg.js"
+                    }
+                }
+            }"#,
+            "https://example.test/index.html",
+        )
+        .unwrap();
+
+        let mut resolved = std::collections::HashSet::new();
+        resolved.insert(super::SpecifierResolutionRecord {
+            serialized_base_url: "https://example.test/app/main.js".to_owned(),
+            specifier: "pkg".to_owned(),
+            specifier_as_url: None,
+        });
+        resolved.insert(super::SpecifierResolutionRecord {
+            serialized_base_url: "https://example.test/app/main.js".to_owned(),
+            specifier: "https://example.test/already/file.js".to_owned(),
+            specifier_as_url: Some("https://example.test/already/file.js".to_owned()),
+        });
+
+        existing.merge(later, &resolved);
+
+        assert!(!existing.imports.contains_key("pkg"));
+        assert!(existing.imports.contains_key("pkg/"));
+        assert!(existing.imports.contains_key("pkg-extra"));
+        assert!(
+            !existing
+                .imports
+                .contains_key("https://example.test/already/")
+        );
+        assert_eq!(
+            existing.imports.get("lodash"),
+            Some(&Some("https://example.test/old-lodash.js".to_owned()))
+        );
+        assert!(existing.imports.contains_key("unrelated"));
+
+        let app_scope = existing.scopes.get("https://example.test/app/").unwrap();
+        assert!(!app_scope.contains_key("pkg"));
+        assert!(app_scope.contains_key("other"));
+
+        let vendor_scope = existing.scopes.get("https://example.test/vendor/").unwrap();
+        assert!(vendor_scope.contains_key("pkg"));
+    }
+
+    #[test]
     fn import_map_resolves_exact_and_prefix_mappings() {
         let map = super::parse_import_map(
             r#"{"imports":{"react":"./vendor/react.js","pkg/":"./packages/"}}"#,
@@ -4392,7 +4732,7 @@ mod tests {
     }
 
     #[test]
-    fn import_map_null_entries_block_resolution_and_invalid_prefixes_fail() {
+    fn import_map_null_entries_and_invalid_prefixes_block_resolution() {
         let map = super::parse_import_map(
             r#"{"imports":{"blocked":null}}"#,
             "https://example.test/index.html",
@@ -4404,15 +4744,83 @@ mod tests {
                 .is_err()
         );
 
+        let invalid_prefix_map = super::parse_import_map(
+            r#"{"imports":{"pkg/":"https://cdn.example.test/pkg"}}"#,
+            "https://example.test/index.html",
+        )
+        .unwrap();
+
         assert!(
-            super::parse_import_map(
-                r#"{"imports":{"pkg/":"https://cdn.example.test/pkg"}}"#,
-                "https://example.test/index.html",
+            super::resolve_module_specifier(
+                "https://example.test/main.js",
+                "pkg/file.js",
+                &invalid_prefix_map,
             )
             .is_err()
         );
 
         assert!(super::parse_import_map("{not-json", "https://example.test/index.html",).is_err());
+    }
+
+    #[test]
+    fn parser_import_map_and_external_module_use_first_base_href() {
+        let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([
+            (
+                "./modules/main.js".to_owned(),
+                fake_script_response(
+                    r#"import { message } from "pkg"; document.getElementById("output").textContent = message;"#,
+                    "text/javascript",
+                ),
+            ),
+            (
+                "https://example.test/assets/vendor/pkg.js".to_owned(),
+                fake_script_response(
+                    r#"export const message = "base-href-loaded";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><head>
+                    <base href="/assets/">
+                    <base href="/ignored/">
+                </head><body>
+                    <p id="output"></p>
+                    <script type="importmap">
+                        {"imports":{"pkg":"./vendor/pkg.js"}}
+                    </script>
+                    <script type="module" src="./modules/main.js"></script>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("base-href-loaded".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].base_url.as_deref(),
+            Some("https://example.test/assets/")
+        );
+        assert_eq!(requests[1].src, "https://example.test/assets/vendor/pkg.js");
     }
 
     #[test]
@@ -4469,21 +4877,38 @@ mod tests {
     }
 
     #[test]
-    fn parser_rejects_import_maps_after_module_scripts() {
+    fn parser_late_import_map_adds_mapping_for_deferred_module() {
         let engine = KatzEngine::new();
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/modules/main.js".to_owned(),
+                fake_script_response(
+                    r#"import { message } from "late-pkg"; document.getElementById("output").textContent = message;"#,
+                    "text/javascript",
+                ),
+            ),
+            (
+                "https://example.test/vendor/late.js".to_owned(),
+                fake_script_response(
+                    r#"export const message = "late-map-loaded";"#,
+                    "text/javascript",
+                ),
+            ),
+        ]);
+
         let mut browser = engine
-            .parse_html_runtime(
+            .parse_html_runtime_with_resource_loader(
                 r#"
                 <html><body>
                     <p id="output"></p>
-                    <script type="module">
-                        document.getElementById("output").textContent = "module-ran";
-                    </script>
+                    <script type="module" src="/modules/main.js"></script>
                     <script type="importmap">
-                        {"imports":{"late":"/late.js"}}
+                        {"imports":{"late-pkg":"/vendor/late.js"}}
                     </script>
                 </body></html>
                 "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
             )
             .unwrap();
 
@@ -4491,12 +4916,18 @@ mod tests {
         assert_eq!(report.discovered, 2);
         assert_eq!(report.executed, 1);
         assert_eq!(report.skipped, 1);
-        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors.is_empty());
+
         assert_eq!(
             browser
                 .evaluate("document.getElementById('output').textContent")
                 .unwrap(),
-            JsValue::String("module-ran".into())
+            JsValue::String("late-map-loaded".into())
+        );
+
+        assert_eq!(
+            requests.borrow()[1].src,
+            "https://example.test/vendor/late.js"
         );
     }
 
