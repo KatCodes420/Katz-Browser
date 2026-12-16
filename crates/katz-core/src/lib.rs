@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use katz_dom::{Document, DomError, ElementNamespace, NodeId, NodeKind};
+use katz_html::ParserInput;
 use katz_js::{CallContext, HostObject};
 
 pub use katz_js::{JsError, Runtime as JsRuntime, Value as JsValue};
@@ -18,6 +19,7 @@ struct DomEnvironment {
     nodes: RefCell<HashMap<NodeId, Weak<DomNode>>>,
     collections: RefCell<HashMap<(NodeId, CollectionQuery), Weak<DomCollection>>>,
     events: Weak<EventRegistry>,
+    parser_input: RefCell<Option<ParserInput>>,
 }
 
 #[derive(Debug)]
@@ -151,6 +153,7 @@ impl KatzDomRuntime {
         &mut self,
         parser_document: &mut Document,
         id: NodeId,
+        parser_input: &ParserInput,
         report: &mut ScriptExecutionReport,
     ) {
         let script_index = report.discovered + 1;
@@ -188,7 +191,16 @@ impl KatzDomRuntime {
             std::mem::swap(&mut *shared_document, parser_document);
         }
 
+        // Make parser input available only while this parser script runs.
+        // A retained document.write function will fail once parsing resumes.
+        let previous_parser_input = self
+            .environment
+            .parser_input
+            .replace(Some(parser_input.clone()));
+
         let evaluation = self.runtime.evaluate(&script_source);
+
+        self.environment.parser_input.replace(previous_parser_input);
 
         // Restore the parser's document, including all mutations made by JS.
         {
@@ -267,13 +279,14 @@ impl KatzEngine {
         let mut browser = self.dom_runtime(Document::new(), scripting_enabled)?;
         let mut script_report = ScriptExecutionReport::default();
 
-        let parsed_document = katz_html::parse_with_scripting_and_script_handler(
+        let parsed_document = katz_html::parse_with_scripting_and_parser_handler(
             source,
             scripting_enabled,
-            |parser_document, script_id| {
+            |parser_document, script_id, parser_input| {
                 browser.execute_parser_inline_script(
                     parser_document,
                     script_id,
+                    parser_input,
                     &mut script_report,
                 );
             },
@@ -300,6 +313,7 @@ impl KatzEngine {
             nodes: RefCell::new(HashMap::new()),
             collections: RefCell::new(HashMap::new()),
             events: Rc::downgrade(&events),
+            parser_input: RefCell::new(None),
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -592,6 +606,32 @@ impl HostObject for DomNode {
                 ))
             }
 
+            "write" if matches!(&kind, NodeKind::Document) => {
+                let environment = self.environment.clone();
+
+                Ok(JsValue::native_function("write", move |arguments| {
+                    let parser_input = environment
+                        .parser_input
+                        .try_borrow()
+                        .map_err(|_| JsError::Type("Parser input is already borrowed".into()))?
+                        .clone()
+                        .ok_or_else(|| {
+                            JsError::Type(
+                                "document.write() is only available during parser script execution"
+                                    .into(),
+                            )
+                        })?;
+
+                    // document.write concatenates all supplied arguments.
+                    let markup = arguments
+                        .iter()
+                        .map(JsValue::to_js_string)
+                        .collect::<String>();
+
+                    parser_input.insert(&markup);
+                    Ok(JsValue::Undefined)
+                }))
+            }
             "createElement" if matches!(&kind, NodeKind::Document) => {
                 let environment = self.environment.clone();
                 Ok(JsValue::native_function(
@@ -2537,6 +2577,87 @@ mod tests {
         assert_eq!(report.executed, 2);
         assert_eq!(report.skipped, 0);
         assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn document_write_inserts_markup_before_remaining_source() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.write("<div id='written-first'></div>");
+                    document.write("<div id='written-second'></div>");
+                </script><div id="original"></div></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("written-first").nextSibling.id"#)
+                .unwrap(),
+            JsValue::String("written-second".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("written-second").nextSibling.id"#)
+                .unwrap(),
+            JsValue::String("original".into())
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn scripts_inserted_by_document_write_execute_during_parsing() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                r#"<html><body><script>
+                    document.write(
+                        "<scr" + "ipt>document.body.setAttribute('written-script', 'executed');</scr" + "ipt>"
+                    );
+                </script><div id="after-written-script"></div></body></html>"#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.body.getAttribute("written-script")"#)
+                .unwrap(),
+            JsValue::String("executed".into())
+        );
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.getElementById("after-written-script").id"#)
+                .unwrap(),
+            JsValue::String("after-written-script".into())
+        );
+
+        let report = browser.parser_script_report().unwrap();
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn document_write_is_rejected_outside_parser_script_execution() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime("<html><body><p>Ready</p></body></html>")
+            .unwrap();
+
+        let result = browser.evaluate(r#"document.write("<p>Too late</p>")"#);
+
+        assert!(matches!(result, Err(JsError::Type(_))));
+        assert_eq!(
+            browser.evaluate(r#"document.body.textContent"#).unwrap(),
+            JsValue::String("Ready".into())
+        );
     }
 
     #[test]

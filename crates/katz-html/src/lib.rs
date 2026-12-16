@@ -5,6 +5,9 @@
 
 mod entities;
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use katz_dom::{Attribute, Document, NodeId};
 
 #[derive(Debug)]
@@ -83,8 +86,7 @@ pub fn parse_with_scripting(input: &str, scripting_enabled: bool) -> Document {
 }
 
 /// Parse a document and invoke a callback when the parser closes an HTML script
-/// element outside template contents. The callback receives the live,
-/// partially constructed document and the completed script element.
+/// element outside template contents.
 pub fn parse_with_scripting_and_script_handler<F>(
     input: &str,
     scripting_enabled: bool,
@@ -93,11 +95,28 @@ pub fn parse_with_scripting_and_script_handler<F>(
 where
     F: FnMut(&mut Document, katz_dom::NodeId),
 {
+    parse_with_scripting_and_parser_handler(input, scripting_enabled, |document, id, _| {
+        script_handler(document, id);
+    })
+}
+
+/// Parse a document and provide the active parser input to each script callback.
+pub fn parse_with_scripting_and_parser_handler<F>(
+    input: &str,
+    scripting_enabled: bool,
+    mut script_handler: F,
+) -> Document
+where
+    F: FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
+{
     let tokens = Tokenizer::new(input, None, scripting_enabled);
+    let parser_input = tokens.parser_input();
+
     parse_tokens_with_fragment_context_and_scripting(
         tokens,
         None,
         scripting_enabled,
+        &parser_input,
         &mut script_handler,
     )
 }
@@ -413,7 +432,8 @@ fn parse_tokens_with_fragment_context_and_scripting(
     tokens: impl IntoIterator<Item = Token>,
     fragment_context: Option<TokenizerContext<'_>>,
     scripting_enabled: bool,
-    script_handler: &mut dyn FnMut(&mut Document, katz_dom::NodeId),
+    parser_input: &ParserInput,
+    script_handler: &mut dyn FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
 ) -> Document {
     let mut document = Document::new();
     let root = document.root();
@@ -2119,7 +2139,7 @@ fn parse_tokens_with_fragment_context_and_scripting(
                     handle_generic_end_tag(&document, &mut open_elements, &name);
 
                     if let Some(script_id) = parser_script {
-                        script_handler(&mut document, script_id);
+                        script_handler(&mut document, script_id, parser_input);
                     }
 
                     temporary_head_element = None;
@@ -2459,7 +2479,7 @@ fn parse_tokens_with_fragment_context_and_scripting(
                 handle_generic_end_tag(&document, &mut open_elements, &name);
 
                 if let Some(script_id) = parser_script {
-                    script_handler(&mut document, script_id);
+                    script_handler(&mut document, script_id, parser_input);
                 }
             }
         }
@@ -2606,11 +2626,13 @@ pub fn parse_fragment_native_with_scripting(
     };
 
     let tokens = Tokenizer::new(input, Some(context), scripting_enabled);
-    let mut ignore_script = |_: &mut Document, _: katz_dom::NodeId| {};
+    let parser_input = tokens.parser_input();
+    let mut ignore_script = |_: &mut Document, _: katz_dom::NodeId, _: &ParserInput| {};
     parse_tokens_with_fragment_context_and_scripting(
         tokens,
         Some(context),
         scripting_enabled,
+        &parser_input,
         &mut ignore_script,
     )
 }
@@ -6067,9 +6089,45 @@ fn tokenize_with_context(input: &str, context: Option<TokenizerContext<'_>>) -> 
     tokenize_with_context_and_scripting(input, context, true)
 }
 
+/// Shared insertion point for parser-provided markup.
+///
+/// Clones refer to the same input stream. Inserted characters are placed at the
+/// tokenizer's current cursor and are consumed before the remaining input.
+#[derive(Clone, Debug)]
+pub struct ParserInput {
+    chars: Rc<RefCell<Vec<char>>>,
+    cursor: Rc<Cell<usize>>,
+    insertion_offset: Rc<Cell<usize>>,
+}
+
+impl ParserInput {
+    /// Insert markup at the tokenizer's current position.
+    pub fn insert(&self, input: &str) {
+        if input.is_empty() {
+            return;
+        }
+
+        let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return;
+        }
+
+        let inserted: Vec<char> = normalized.chars().collect();
+        let inserted_len = inserted.len();
+
+        let mut chars = self.chars.borrow_mut();
+        let cursor = self.cursor.get().min(chars.len());
+        let offset = self.insertion_offset.get();
+        let position = cursor.saturating_add(offset).min(chars.len());
+
+        chars.splice(position..position, inserted);
+        self.insertion_offset
+            .set(offset.saturating_add(inserted_len));
+    }
+}
+
 struct Tokenizer {
-    chars: Vec<char>,
-    cursor: usize,
+    input: ParserInput,
     text_mode: Option<(String, TextMode)>,
     foreign_stack: Vec<ForeignStackEntry>,
     scripting_enabled: bool,
@@ -6080,8 +6138,11 @@ impl Tokenizer {
         let normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
 
         Self {
-            chars: normalized_input.chars().collect(),
-            cursor: 0,
+            input: ParserInput {
+                chars: Rc::new(RefCell::new(normalized_input.chars().collect())),
+                cursor: Rc::new(Cell::new(0)),
+                insertion_offset: Rc::new(Cell::new(0)),
+            },
             text_mode: context
                 .and_then(|context| initial_tokenizer_text_mode(context, scripting_enabled)),
             foreign_stack: context.map(initial_foreign_stack).unwrap_or_default(),
@@ -6089,18 +6150,27 @@ impl Tokenizer {
         }
     }
 
+    fn parser_input(&self) -> ParserInput {
+        self.input.clone()
+    }
+
     fn next_token(&mut self) -> Option<Token> {
         use katz_dom::ElementNamespace;
 
-        let chars = &self.chars;
-        let mut cursor = self.cursor;
+        // A new token advances parsing beyond the previous insertion point.
+        // Writes during the next script callback begin at the new cursor.
+        self.input.insertion_offset.set(0);
+
+        let chars_guard = self.input.chars.borrow();
+        let chars = chars_guard.as_slice();
+        let mut cursor = self.input.cursor.get();
         let mut text_mode = self.text_mode.clone();
         let mut foreign_stack = std::mem::take(&mut self.foreign_stack);
         let scripting_enabled = self.scripting_enabled;
 
         macro_rules! emit {
             ($token:expr) => {{
-                self.cursor = cursor;
+                self.input.cursor.set(cursor);
                 self.text_mode = text_mode;
                 self.foreign_stack = foreign_stack;
                 return Some($token);
@@ -6436,7 +6506,7 @@ impl Tokenizer {
             }
         }
 
-        self.cursor = cursor;
+        self.input.cursor.set(cursor);
         self.text_mode = text_mode;
         self.foreign_stack = foreign_stack;
         None
