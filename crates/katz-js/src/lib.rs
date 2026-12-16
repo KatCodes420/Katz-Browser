@@ -82,6 +82,7 @@ pub enum Value {
     Array(Rc<ArrayValue>),
     NativeFunction(Rc<NativeFunctionValue>),
     HostObject(Rc<dyn HostObject>),
+    ModuleNamespace(Rc<ModuleNamespaceValue>),
 }
 
 impl PartialEq for Value {
@@ -97,6 +98,7 @@ impl PartialEq for Value {
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             (Self::NativeFunction(a), Self::NativeFunction(b)) => Rc::ptr_eq(a, b),
             (Self::HostObject(a), Self::HostObject(b)) => Rc::ptr_eq(a, b),
+            (Self::ModuleNamespace(a), Self::ModuleNamespace(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -154,7 +156,8 @@ impl Value {
             | Self::Object(_)
             | Self::Array(_)
             | Self::NativeFunction(_)
-            | Self::HostObject(_) => f64::NAN,
+            | Self::HostObject(_)
+            | Self::ModuleNamespace(_) => f64::NAN,
             Self::String(value) => value.trim().parse().unwrap_or(f64::NAN),
         }
     }
@@ -187,6 +190,7 @@ impl Value {
                 format!("function {}() {{ [native code] }}", function.name)
             }
             Self::HostObject(_) => "[object HostObject]".into(),
+            Self::ModuleNamespace(_) => "[object Module]".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Array(array) => {
                 let identity = Rc::as_ptr(array) as usize;
@@ -227,7 +231,8 @@ impl Value {
             | Self::NativeFunction(_)
             | Self::Object(_)
             | Self::Array(_)
-            | Self::HostObject(_) => true,
+            | Self::HostObject(_)
+            | Self::ModuleNamespace(_) => true,
         }
     }
 }
@@ -2188,6 +2193,33 @@ impl LinkedBinding {
     }
 }
 
+/// Read-only, live view of all exports from one linked JavaScript module.
+#[derive(Debug)]
+pub struct ModuleNamespaceValue {
+    module_url: String,
+    exports: HashMap<String, LinkedBinding>,
+}
+
+impl ModuleNamespaceValue {
+    pub fn module_url(&self) -> &str {
+        &self.module_url
+    }
+
+    pub fn export_names(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.exports.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Reads an export through its original live binding cell.
+    pub fn get(&self, name: &str) -> Result<Value, JsError> {
+        match self.exports.get(name) {
+            Some(binding) => binding.read(),
+            None => Ok(Value::Undefined),
+        }
+    }
+}
+
 /// Linked local, import, and export tables for one module.
 #[derive(Clone, Debug)]
 pub struct LinkedModuleEnvironment {
@@ -2311,10 +2343,8 @@ impl LinkedModuleGraph {
     }
 }
 
-/// Creates live binding relationships for a parsed module graph.
-///
-/// Namespace imports are unsupported until namespace objects are implemented.
-/// Linking does not evaluate module source.
+/// Creates live binding relationships and namespace objects for a parsed
+/// module graph. Linking does not evaluate module source.
 pub struct ModuleLinker;
 
 impl ModuleLinker {
@@ -2402,6 +2432,10 @@ impl ModuleLinker {
             );
         }
 
+        // Namespace imports are deferred until every module's export table
+        // has been constructed.
+        let mut namespace_imports: Vec<(String, String, String)> = Vec::new();
+
         // Imported views point directly at the target module's binding cell.
         for record in graph.modules_in_load_order() {
             for import in record.parsed_module().imports() {
@@ -2419,11 +2453,13 @@ impl ModuleLinker {
                         ModuleImportBinding::Named { imported, local } => {
                             (local.clone(), imported.clone())
                         }
-                        ModuleImportBinding::Namespace { .. } => {
-                            return Err(JsError::Unsupported(
-                                "Namespace imports are not yet supported by the module linker"
-                                    .into(),
+                        ModuleImportBinding::Namespace { local } => {
+                            namespace_imports.push((
+                                record.canonical_url().to_owned(),
+                                local.clone(),
+                                dependency_url.clone(),
                             ));
+                            continue;
                         }
                     };
 
@@ -2508,6 +2544,59 @@ impl ModuleLinker {
                         read_only: true,
                     },
                 );
+            }
+        }
+
+        // Create exactly one namespace object per module in this linked
+        // graph. Multiple imports of the same module share its identity.
+        let namespaces: HashMap<String, Rc<ModuleNamespaceValue>> = modules
+            .iter()
+            .map(|(url, environment)| {
+                (
+                    url.clone(),
+                    Rc::new(ModuleNamespaceValue {
+                        module_url: url.clone(),
+                        exports: environment.exports.clone(),
+                    }),
+                )
+            })
+            .collect();
+
+        // Namespace imports are immutable local bindings containing the
+        // shared namespace object for their target module.
+        for (importer_url, local_name, dependency_url) in namespace_imports {
+            let namespace = namespaces.get(&dependency_url).cloned().ok_or_else(|| {
+                JsError::Reference(format!(
+                    "Missing namespace object for module '{dependency_url}'"
+                ))
+            })?;
+
+            let environment = modules.get_mut(&importer_url).ok_or_else(|| {
+                JsError::Reference(format!(
+                    "Missing linked environment for module '{importer_url}'"
+                ))
+            })?;
+
+            let binding = Rc::new(RefCell::new(Binding {
+                value: Value::ModuleNamespace(namespace),
+                constant: true,
+                initialized: true,
+            }));
+
+            if environment
+                .imports
+                .insert(
+                    local_name.clone(),
+                    LinkedBinding {
+                        binding,
+                        read_only: true,
+                    },
+                )
+                .is_some()
+            {
+                return Err(JsError::Syntax(format!(
+                    "Duplicate namespace import binding: {local_name}"
+                )));
             }
         }
 
@@ -3729,6 +3818,8 @@ fn get_property(object: &Value, property: &str) -> Result<Value, JsError> {
             .cloned()
             .unwrap_or(Value::Undefined)),
 
+        Value::ModuleNamespace(namespace) => namespace.get(property),
+
         Value::Array(array) => {
             if property == "length" {
                 return Ok(Value::Number(array.elements.borrow().len() as f64));
@@ -3863,6 +3954,10 @@ fn set_property(
         }
 
         Value::HostObject(host) => host.set(property, value),
+
+        Value::ModuleNamespace(_) => Err(JsError::Type(format!(
+            "Cannot assign to read-only module namespace property '{property}'"
+        ))),
 
         _ => Err(JsError::Type(format!(
             "Cannot set property '{property}' on {}",
@@ -4118,6 +4213,200 @@ mod tests {
             entry_env.imported_binding("count").unwrap().read().unwrap(),
             Value::Number(2.0)
         );
+    }
+
+    #[test]
+    fn module_execution_supports_live_namespace_imports_and_default_export() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/counter.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import * as namespace from "./counter.js";
+                        import * as alias from "./counter.js";
+
+                        export const initial = namespace.count;
+                        namespace.increment();
+                        export const updated = namespace.count;
+                        export const defaultValue = namespace.default;
+                    "#,
+                ),
+                (
+                    dependency,
+                    r#"
+                        export let count = 1;
+                        export function increment() {
+                            count = count + 1;
+                        }
+                        export default 42;
+                    "#,
+                ),
+            ],
+            &[(entry, "./counter.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+        let linked = runtime.evaluate_module_graph(&graph).unwrap();
+
+        let entry_environment = linked.module(entry).unwrap();
+        let dependency_environment = linked.module(dependency).unwrap();
+
+        assert_eq!(
+            entry_environment
+                .exported_binding("initial")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            entry_environment
+                .exported_binding("updated")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            entry_environment
+                .exported_binding("defaultValue")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(42.0)
+        );
+        assert_eq!(
+            dependency_environment
+                .exported_binding("count")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(2.0)
+        );
+
+        let namespace = entry_environment
+            .imported_binding("namespace")
+            .unwrap()
+            .read()
+            .unwrap();
+        let alias = entry_environment
+            .imported_binding("alias")
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(namespace, alias);
+    }
+
+    #[test]
+    fn module_execution_rejects_namespace_property_writes() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import * as namespace from "./dep.js";
+                        namespace.value = 9;
+                    "#,
+                ),
+                (dependency, "export let value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let linked = graph.link().unwrap();
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate_linked_module_graph(&linked),
+            Err(JsError::Type(message))
+                if message.contains("read-only module namespace property")
+        ));
+
+        assert_eq!(
+            linked
+                .module(dependency)
+                .unwrap()
+                .local_binding("value")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn module_execution_rejects_namespace_binding_reassignment() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import * as namespace from "./dep.js";
+                        namespace = {};
+                    "#,
+                ),
+                (dependency, "export const value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate_module_graph(&graph),
+            Err(JsError::Type(message))
+                if message.contains("Assignment to an imported binding")
+        ));
+    }
+
+    #[test]
+    fn module_execution_namespace_reads_obey_temporal_dead_zone() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import * as dependency from "./dep.js";
+                        export const entryValue = 1;
+                    "#,
+                ),
+                (
+                    dependency,
+                    r#"
+                        import * as entry from "./main.js";
+                        export const observed = entry.entryValue;
+                    "#,
+                ),
+            ],
+            &[
+                (entry, "./dep.js", dependency),
+                (dependency, "./main.js", entry),
+            ],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let mut runtime = Runtime::new();
+
+        assert!(matches!(
+            runtime.evaluate_module_graph(&graph),
+            Err(JsError::Reference(message))
+                if message.contains("uninitialized")
+        ));
     }
 
     #[test]
@@ -4768,21 +5057,47 @@ mod tests {
     }
 
     #[test]
-    fn module_linker_reports_namespace_imports_as_unsupported() {
+    fn module_linker_supports_namespace_imports_and_shares_identity() {
         let entry = "https://example.test/main.js";
         let dependency = "https://example.test/dep.js";
 
         let resolver = MapModuleResolver::new(
             &[
-                (entry, r#"import * as namespace from "./dep.js";"#),
-                (dependency, "export const value = 1;"),
+                (
+                    entry,
+                    r#"
+                        import * as namespace from "./dep.js";
+                        import * as alias from "./dep.js";
+                    "#,
+                ),
+                (dependency, "export let value = 1; export default 2;"),
             ],
             &[(entry, "./dep.js", dependency)],
         );
 
         let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let linked = graph.link().unwrap();
+        let importer = linked.module(entry).unwrap();
 
-        assert!(matches!(graph.link(), Err(JsError::Unsupported(_))));
+        let namespace = importer
+            .imported_binding("namespace")
+            .unwrap()
+            .read()
+            .unwrap();
+        let alias = importer.imported_binding("alias").unwrap().read().unwrap();
+
+        assert_eq!(namespace, alias);
+
+        let Value::ModuleNamespace(namespace_object) = namespace else {
+            panic!("Expected a module namespace value");
+        };
+
+        assert_eq!(namespace_object.module_url(), dependency);
+        assert_eq!(namespace_object.export_names(), vec!["default", "value"]);
+        assert!(matches!(
+            namespace_object.get("value"),
+            Err(JsError::Reference(_))
+        ));
     }
 
     #[test]
