@@ -1,0 +1,13 @@
+[package]
+name = "katz-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+katz-core = { path = "../katz-core" }
+katz-net = { path = "../katz-net" }
+url = "2.5"
+
+[lints]
+workspace = true

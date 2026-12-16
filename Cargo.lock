@@ -717,6 +717,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "katz-browser"
+version = "0.1.0"
+dependencies = [
+ "katz-core",
+ "katz-net",
+ "url",
+]
+
+[[package]]
 name = "katz-core"
 version = "0.1.0"
 dependencies = [

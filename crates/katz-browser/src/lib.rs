@@ -1,0 +1,532 @@
+//! Host-facing browser session built on Katz's HTML, DOM, JavaScript,
+//! and HTTP resource-loading components.
+//!
+//! Each session owns one network loader and therefore one cookie context.
+//! Navigation supports UTF-8 HTML documents over HTTP and HTTPS. The host
+//! application must call `process_async_script_completions` from the runtime
+//! owner thread when it wants completed async scripts to execute.
+
+use std::{fmt, rc::Rc};
+
+use katz_core::{
+    JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport, ScriptResourceError,
+    ScriptResourceLoader,
+};
+use katz_net::KatzNetworkLoader;
+use url::Url;
+
+/// Errors produced while navigating or operating a browser session.
+#[derive(Debug)]
+pub enum BrowserError {
+    InvalidUrl(String),
+    UnsupportedScheme(String),
+    Network(ScriptResourceError),
+    UnsupportedContentType(String),
+    UnsupportedEncoding(String),
+    MissingFinalUrl,
+    JavaScript(JsError),
+    NoDocument,
+}
+
+impl fmt::Display for BrowserError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl(error) => write!(formatter, "Invalid navigation URL: {error}"),
+            Self::UnsupportedScheme(scheme) => {
+                write!(formatter, "Unsupported navigation scheme: {scheme}")
+            }
+            Self::Network(error) => write!(formatter, "Navigation network error: {error:?}"),
+            Self::UnsupportedContentType(content_type) => {
+                write!(
+                    formatter,
+                    "Unsupported document Content-Type: {content_type}"
+                )
+            }
+            Self::UnsupportedEncoding(encoding) => {
+                write!(
+                    formatter,
+                    "Unsupported document character encoding: {encoding}"
+                )
+            }
+            Self::MissingFinalUrl => {
+                formatter.write_str("The document response did not contain a final URL")
+            }
+            Self::JavaScript(error) => write!(formatter, "JavaScript runtime error: {error:?}"),
+            Self::NoDocument => formatter.write_str("The browser session has no loaded document"),
+        }
+    }
+}
+
+impl std::error::Error for BrowserError {}
+
+impl From<ScriptResourceError> for BrowserError {
+    fn from(error: ScriptResourceError) -> Self {
+        Self::Network(error)
+    }
+}
+
+impl From<JsError> for BrowserError {
+    fn from(error: JsError) -> Self {
+        Self::JavaScript(error)
+    }
+}
+
+/// Summary of a completed top-level navigation.
+#[derive(Debug)]
+pub struct NavigationReport {
+    /// URL supplied to `navigate`.
+    pub requested_url: String,
+    /// Final document URL after redirects.
+    pub final_url: String,
+    /// Scripts encountered and executed while parsing this document.
+    pub scripts: ScriptExecutionReport,
+}
+
+/// One browser page and its isolated network/storage context.
+///
+/// A session is intended to be owned by one application/runtime thread.
+/// Network workers may fetch resources concurrently, but DOM and JavaScript
+/// execution happen only when methods are called on this session.
+pub struct KatzBrowserSession {
+    engine: KatzEngine,
+    network: KatzNetworkLoader,
+    runtime: Option<KatzDomRuntime>,
+    current_url: Option<String>,
+}
+
+impl KatzBrowserSession {
+    /// Create a session with a new network loader and an isolated cookie jar.
+    pub fn new() -> Result<Self, BrowserError> {
+        let network = KatzNetworkLoader::new()?;
+        Ok(Self::with_network_loader(network))
+    }
+
+    /// Create a session using an existing network loader.
+    ///
+    /// Sessions deliberately given clones of the same loader share its
+    /// cookie jar and worker pool. Use `new` for isolated session storage.
+    pub fn with_network_loader(network: KatzNetworkLoader) -> Self {
+        Self {
+            engine: KatzEngine::new(),
+            network,
+            runtime: None,
+            current_url: None,
+        }
+    }
+
+    /// Navigate to an absolute HTTP or HTTPS URL.
+    ///
+    /// The old page remains active if the request, document validation, or
+    /// runtime construction fails. Only UTF-8 `text/html` documents are
+    /// currently accepted. Parser-blocking and deferred scripts complete
+    /// before this method returns; async scripts may complete later.
+    pub fn navigate(&mut self, address: &str) -> Result<NavigationReport, BrowserError> {
+        let requested_url =
+            Url::parse(address).map_err(|error| BrowserError::InvalidUrl(error.to_string()))?;
+
+        if !matches!(requested_url.scheme(), "http" | "https") {
+            return Err(BrowserError::UnsupportedScheme(
+                requested_url.scheme().to_owned(),
+            ));
+        }
+
+        let response = self.network.load_document(&requested_url)?;
+        validate_html_response(&response.content_type)?;
+
+        let final_url = response
+            .final_url
+            .as_deref()
+            .ok_or(BrowserError::MissingFinalUrl)
+            .and_then(|value| {
+                Url::parse(value).map_err(|error| BrowserError::InvalidUrl(error.to_string()))
+            })?;
+
+        let loader: Rc<dyn ScriptResourceLoader> = Rc::new(self.network.clone());
+        let mut candidate = self.engine.parse_html_runtime_with_resource_loader(
+            &response.body,
+            Some(final_url.as_str().to_owned()),
+            loader,
+        )?;
+
+        // Consume the parser's report before installing the new page. This
+        // does not prevent later async completions from being pumped.
+        let scripts = candidate.execute_inline_scripts()?;
+
+        let final_url = final_url.to_string();
+        self.runtime = Some(candidate);
+        self.current_url = Some(final_url.clone());
+
+        Ok(NavigationReport {
+            requested_url: requested_url.to_string(),
+            final_url,
+            scripts,
+        })
+    }
+
+    /// URL of the active document, including any redirects.
+    pub fn current_url(&self) -> Option<&str> {
+        self.current_url.as_deref()
+    }
+
+    /// Borrow the active DOM-backed runtime, if a document is loaded.
+    pub fn runtime(&self) -> Option<&KatzDomRuntime> {
+        self.runtime.as_ref()
+    }
+
+    /// Mutably borrow the active DOM-backed runtime, if a document is loaded.
+    pub fn runtime_mut(&mut self) -> Option<&mut KatzDomRuntime> {
+        self.runtime.as_mut()
+    }
+
+    /// Evaluate JavaScript against the active document.
+    pub fn evaluate(&mut self, source: &str) -> Result<JsValue, BrowserError> {
+        self.runtime
+            .as_mut()
+            .ok_or(BrowserError::NoDocument)?
+            .evaluate(source)
+            .map_err(BrowserError::JavaScript)
+    }
+
+    /// Execute completed parser-inserted async scripts on the calling thread.
+    ///
+    /// Call this from the same thread that owns the session/runtime. A report
+    /// with zero discovered scripts means no async completion was ready.
+    pub fn process_async_script_completions(&mut self) -> ScriptExecutionReport {
+        self.runtime
+            .as_mut()
+            .map(KatzDomRuntime::process_async_script_completions)
+            .unwrap_or_default()
+    }
+
+    /// Take the report for dynamically inserted scripts since the prior call.
+    pub fn take_dynamic_script_report(&mut self) -> ScriptExecutionReport {
+        self.runtime
+            .as_mut()
+            .map(|runtime| runtime.take_dynamic_script_report())
+            .unwrap_or_default()
+    }
+}
+
+fn validate_html_response(content_type: &str) -> Result<(), BrowserError> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next().unwrap_or_default().trim();
+
+    if !media_type.eq_ignore_ascii_case("text/html") {
+        return Err(BrowserError::UnsupportedContentType(
+            content_type.to_owned(),
+        ));
+    }
+
+    for parameter in parts {
+        let Some((name, value)) = parameter.trim().split_once('=') else {
+            continue;
+        };
+
+        if name.trim().eq_ignore_ascii_case("charset") {
+            let charset = value.trim().trim_matches('"').trim_matches('\'');
+
+            if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
+                return Err(BrowserError::UnsupportedEncoding(charset.to_owned()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{Arc, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    fn http_response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(error) => panic!("Could not read test HTTP request: {error}"),
+            }
+        }
+
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    #[test]
+    fn navigation_follows_redirects_shares_cookies_and_runs_external_scripts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                server_requests.lock().unwrap().push(request.clone());
+
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let reply = match path {
+                    "/redirect" => http_response(
+                        "302 Found",
+                        "Location: /index.html\r\nSet-Cookie: session=abc; Path=/; HttpOnly\r\n",
+                        "",
+                    ),
+                    "/index.html" => http_response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\n",
+                        r#"<html><body><p id="status">initial</p><script src="/app.js"></script></body></html>"#,
+                    ),
+                    "/app.js" => http_response(
+                        "200 OK",
+                        "Content-Type: text/javascript\r\n",
+                        r#"document.getElementById("status").textContent = "script-ran";"#,
+                    ),
+                    other => panic!("Unexpected request path: {other}"),
+                };
+
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        let start_url = format!("http://{address}/redirect");
+        let report = session.navigate(&start_url).unwrap();
+
+        assert_eq!(report.requested_url, start_url);
+        assert_eq!(report.final_url, format!("http://{address}/index.html"));
+        assert_eq!(report.scripts.discovered, 1);
+        assert_eq!(report.scripts.executed, 1);
+        assert!(report.scripts.errors.is_empty());
+        assert_eq!(session.current_url(), Some(report.final_url.as_str()));
+
+        assert_eq!(
+            session
+                .evaluate(r#"document.getElementById("status").textContent"#)
+                .unwrap(),
+            JsValue::String("script-ran".to_owned())
+        );
+
+        server.join().expect("HTTP test server panicked");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /redirect "));
+        assert!(requests[1].starts_with("GET /index.html "));
+        assert!(requests[2].starts_with("GET /app.js "));
+
+        for request in requests.iter().skip(1) {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("\r\ncookie: session=abc"),
+                "Expected navigation cookie to be reused for subresources: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_processes_async_script_completion_on_runtime_thread() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let (async_request_tx, async_request_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut document_stream, _) = listener.accept().unwrap();
+            let document_request = read_request(&mut document_stream);
+            assert!(
+                document_request.starts_with("GET /index.html "),
+                "Unexpected document request: {document_request}"
+            );
+
+            let html = r#"
+                <html><body>
+                    <p id="status">before</p>
+                    <script async src="/late.js"></script>
+                </body></html>
+            "#;
+            let document_reply =
+                http_response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html);
+            document_stream
+                .write_all(document_reply.as_bytes())
+                .unwrap();
+            document_stream.flush().unwrap();
+
+            let (mut script_stream, _) = listener.accept().unwrap();
+            let script_request = read_request(&mut script_stream);
+            assert!(
+                script_request.starts_with("GET /late.js "),
+                "Unexpected async script request: {script_request}"
+            );
+
+            async_request_tx
+                .send(())
+                .expect("test should still be waiting for async request");
+
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test did not release the delayed async response");
+
+            let script = r#"document.getElementById("status").textContent = "async-complete";"#;
+            let script_reply = http_response("200 OK", "Content-Type: text/javascript\r\n", script);
+            script_stream.write_all(script_reply.as_bytes()).unwrap();
+            script_stream.flush().unwrap();
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        let url = format!("http://{address}/index.html");
+        let navigation = session.navigate(&url).unwrap();
+
+        assert_eq!(navigation.scripts.discovered, 1);
+        assert_eq!(navigation.scripts.executed, 0);
+        assert!(navigation.scripts.errors.is_empty());
+
+        async_request_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("async script request did not reach the server");
+
+        assert_eq!(
+            session
+                .evaluate(r#"document.getElementById("status").textContent"#)
+                .unwrap(),
+            JsValue::String("before".to_owned()),
+            "Async script must not execute while its response is pending"
+        );
+
+        let early_report = session.process_async_script_completions();
+        assert_eq!(early_report.discovered, 0);
+        assert_eq!(early_report.executed, 0);
+        assert!(early_report.errors.is_empty());
+
+        release_tx
+            .send(())
+            .expect("HTTP server should still be waiting for release");
+
+        let completion_deadline = Instant::now() + Duration::from_secs(5);
+        let async_report = loop {
+            let report = session.process_async_script_completions();
+
+            if report.discovered != 0 || !report.errors.is_empty() {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < completion_deadline,
+                "Timed out waiting for async script completion"
+            );
+
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        assert_eq!(async_report.discovered, 1);
+        assert_eq!(async_report.executed, 1);
+        assert_eq!(async_report.skipped, 0);
+        assert!(async_report.errors.is_empty());
+
+        assert_eq!(
+            session
+                .evaluate(r#"document.getElementById("status").textContent"#)
+                .unwrap(),
+            JsValue::String("async-complete".to_owned())
+        );
+
+        server.join().expect("HTTP test server panicked");
+    }
+
+    #[test]
+    fn failed_navigation_preserves_the_previous_document() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for (path, status, content_type, body) in [
+                (
+                    "/good",
+                    "200 OK",
+                    "Content-Type: text/html; charset=utf-8\r\n",
+                    r#"<p id="state">previous-page</p>"#,
+                ),
+                (
+                    "/not-html",
+                    "200 OK",
+                    "Content-Type: text/plain; charset=utf-8\r\n",
+                    "This is not HTML",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                assert!(
+                    request.starts_with(&format!("GET {path} ")),
+                    "Unexpected request: {request}"
+                );
+
+                let reply = http_response(status, content_type, body);
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+
+        let good_url = format!("http://{address}/good");
+        session.navigate(&good_url).unwrap();
+
+        let bad_url = format!("http://{address}/not-html");
+        let error = session.navigate(&bad_url).unwrap_err();
+
+        assert!(
+            matches!(error, BrowserError::UnsupportedContentType(_)),
+            "Unexpected navigation error: {error:?}"
+        );
+        assert_eq!(session.current_url(), Some(good_url.as_str()));
+        assert_eq!(
+            session
+                .evaluate(r#"document.getElementById("state").textContent"#)
+                .unwrap(),
+            JsValue::String("previous-page".to_owned())
+        );
+
+        server.join().expect("HTTP test server panicked");
+    }
+}

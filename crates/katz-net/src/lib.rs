@@ -60,6 +60,8 @@ use reqwest::{
 use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum UTF-8 body size accepted for a top-level HTML document.
+pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_WORKER_COUNT: usize = 4;
 const DEFAULT_QUEUE_CAPACITY: usize = 64;
 const MAX_REDIRECTS: usize = 20;
@@ -219,6 +221,28 @@ impl KatzNetworkLoader {
     /// `new_dom_runtime_with_resource_loader`.
     pub fn new_shared() -> Result<Rc<dyn ScriptResourceLoader>, ScriptResourceError> {
         Ok(Rc::new(Self::new()?))
+    }
+
+    /// Fetch a top-level HTML document using this loader's cookie jar and redirect policy.
+    ///
+    /// Navigation requests use HTTP(S), No-CORS mode, and included credentials.
+    /// The response body must be valid UTF-8 and is bounded by
+    /// `MAX_DOCUMENT_BYTES`. The caller is responsible for validating the
+    /// document media type before parsing it.
+    pub fn load_document(&self, url: &Url) -> Result<ScriptResourceResponse, ScriptResourceError> {
+        let request = ScriptResourceRequest {
+            src: url.as_str().to_owned(),
+            origin: url.origin().ascii_serialization(),
+            base_url: None,
+            max_bytes: MAX_DOCUMENT_BYTES,
+        };
+
+        let options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+
+        self.fetch(&request, &options).map(|result| result.response)
     }
 
     /// Create a loader with a caller-selected timeout and default worker limits.
