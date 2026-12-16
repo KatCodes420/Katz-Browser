@@ -23,6 +23,8 @@ struct DomEnvironment {
     attempted_scripts: RefCell<HashSet<NodeId>>,
     dynamic_script_report: RefCell<ScriptExecutionReport>,
     scripting_enabled: bool,
+    document_base_url: Option<String>,
+    script_resource_loader: Option<Rc<dyn ScriptResourceLoader>>,
 }
 
 #[derive(Debug)]
@@ -82,6 +84,58 @@ pub struct ScriptExecutionError {
     pub error: JsError,
 }
 
+/// Maximum UTF-8 byte length accepted for one external script resource.
+pub const MAX_SCRIPT_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+/// A request for an external script resource.
+///
+/// `src` is the original, untrusted HTML attribute value. The trusted loader
+/// resolves it against `base_url` and applies its own URL and network policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScriptResourceRequest {
+    pub src: String,
+    pub base_url: Option<String>,
+    pub max_bytes: usize,
+}
+
+/// A successfully loaded external script resource.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScriptResourceResponse {
+    /// UTF-8 decoded response body.
+    pub body: String,
+    /// Response Content-Type, including any optional parameters.
+    pub content_type: String,
+    /// Final URL after redirects, when applicable.
+    pub final_url: Option<String>,
+}
+
+/// Failure to obtain an external script resource.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScriptResourceError {
+    InvalidUrl(String),
+    Blocked(String),
+    NotFound(String),
+    Failed(String),
+    TooLarge { limit: usize },
+}
+
+/// Trusted host-provided loader for external script resources.
+///
+/// Implementations must enforce their own scheme, origin, redirect, timeout,
+/// and network-access policies. They must also enforce `request.max_bytes`
+/// while reading the resource, returning `ScriptResourceError::TooLarge`
+/// rather than buffering an oversized response.
+///
+/// Katz checks the returned body size again as a defensive measure, but that
+/// post-load check cannot prevent allocations already performed by the loader.
+/// Page JavaScript never receives this capability.
+pub trait ScriptResourceLoader: std::fmt::Debug {
+    fn load(
+        &self,
+        request: &ScriptResourceRequest,
+    ) -> Result<ScriptResourceResponse, ScriptResourceError>;
+}
+
 /// A JavaScript runtime connected to one shared Katz DOM document.
 ///
 /// Node handles are opaque to JavaScript. Repeated retrieval of the same
@@ -100,13 +154,12 @@ impl KatzDomRuntime {
         self.runtime.evaluate(source)
     }
 
-    /// Execute supported inline classic scripts in document order.
+    /// Execute supported classic scripts in document order.
     ///
-    /// Script errors are recorded in the report and do not prevent later
-    /// scripts from running. External scripts and modules are not implemented.
+    /// External classic scripts are loaded only through the configured
+    /// trusted resource loader. Script failures are recorded without
+    /// preventing later scripts from running.
     pub fn execute_inline_scripts(&mut self) -> Result<ScriptExecutionReport, JsError> {
-        // Preserve the report generated during parsing. Subsequent calls can
-        // process additional inline scripts added to the document afterwards.
         if let Some(report) = self.parser_script_report.take() {
             return Ok(report);
         }
@@ -127,18 +180,43 @@ impl KatzDomRuntime {
                 continue;
             }
 
-            let (connected, has_src, classic_type, script_source) = {
+            let data = {
                 let document = borrow_document(&self.environment)?;
-                inline_script_data(&document, id)?
+                inline_script_data(&document, id)
             };
 
-            if !self.scripting_enabled || !connected || has_src || !classic_type {
+            let data = match data {
+                Ok(data) => data,
+                Err(error) => {
+                    report.errors.push(ScriptExecutionError {
+                        script_index: index + 1,
+                        error,
+                    });
+                    continue;
+                }
+            };
+
+            if !self.scripting_enabled || !data.connected || !data.classic_type {
                 report.skipped += 1;
                 continue;
             }
 
-            // Mark before evaluation so an error does not cause a retry.
             self.environment.attempted_scripts.borrow_mut().insert(id);
+
+            let script_source = match data.src.as_deref() {
+                Some(src) => match load_external_script_source(&self.environment, src) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        report.errors.push(ScriptExecutionError {
+                            script_index: index + 1,
+                            error,
+                        });
+                        continue;
+                    }
+                },
+                None => data.inline_source,
+            };
+
             match self.runtime.evaluate(&script_source) {
                 Ok(_) => report.executed += 1,
                 Err(error) => report.errors.push(ScriptExecutionError {
@@ -166,13 +244,29 @@ impl KatzDomRuntime {
             return;
         }
 
-        // Reaching a parser script marks it as started even when scripting
-        // is disabled or its script type is not currently supported.
         self.environment.attempted_scripts.borrow_mut().insert(id);
 
-        let (connected, has_src, classic_type, script_source) =
-            match inline_script_data(parser_document, id) {
-                Ok(data) => data,
+        let data = match inline_script_data(parser_document, id) {
+            Ok(data) => data,
+            Err(error) => {
+                report.errors.push(ScriptExecutionError {
+                    script_index,
+                    error,
+                });
+                return;
+            }
+        };
+
+        if !self.scripting_enabled || !data.connected || !data.classic_type {
+            report.skipped += 1;
+            return;
+        }
+
+        // Fetch external resources before exposing the parser's in-progress
+        // document to JavaScript. The loader never receives DOM capabilities.
+        let script_source = match data.src.as_deref() {
+            Some(src) => match load_external_script_source(&self.environment, src) {
+                Ok(source) => source,
                 Err(error) => {
                     report.errors.push(ScriptExecutionError {
                         script_index,
@@ -180,12 +274,9 @@ impl KatzDomRuntime {
                     });
                     return;
                 }
-            };
-
-        if !self.scripting_enabled || !connected || has_src || !classic_type {
-            report.skipped += 1;
-            return;
-        }
+            },
+            None => data.inline_source,
+        };
 
         // Temporarily expose the parser's in-progress document through the
         // existing DOM host objects. Release the RefCell borrow before JS runs.
@@ -195,7 +286,6 @@ impl KatzDomRuntime {
         }
 
         // Make parser input available only while this parser script runs.
-        // A retained document.write function will fail once parsing resumes.
         let previous_parser_input = self
             .environment
             .parser_input
@@ -267,7 +357,16 @@ impl KatzEngine {
 
     /// Create a new DOM-backed runtime with an initially empty document.
     pub fn new_dom_runtime(&self) -> Result<KatzDomRuntime, JsError> {
-        self.dom_runtime(Document::new(), true)
+        self.dom_runtime(Document::new(), true, None, None)
+    }
+
+    /// Create a DOM-backed runtime with a trusted external script loader.
+    pub fn new_dom_runtime_with_resource_loader(
+        &self,
+        base_url: Option<String>,
+        loader: Rc<dyn ScriptResourceLoader>,
+    ) -> Result<KatzDomRuntime, JsError> {
+        self.dom_runtime(Document::new(), true, base_url, Some(loader))
     }
 
     /// Parse HTML and expose the document to a JavaScript runtime.
@@ -284,7 +383,40 @@ impl KatzEngine {
         source: &str,
         scripting_enabled: bool,
     ) -> Result<KatzDomRuntime, JsError> {
-        let mut browser = self.dom_runtime(Document::new(), scripting_enabled)?;
+        self.parse_html_runtime_configured(source, scripting_enabled, None, None)
+    }
+
+    /// Parse HTML with a trusted external script resource loader.
+    ///
+    /// The loader receives external script requests with the supplied base URL.
+    pub fn parse_html_runtime_with_resource_loader(
+        &self,
+        source: &str,
+        base_url: Option<String>,
+        loader: Rc<dyn ScriptResourceLoader>,
+    ) -> Result<KatzDomRuntime, JsError> {
+        self.parse_html_runtime_configured(source, true, base_url, Some(loader))
+    }
+
+    /// Parse HTML with explicit scripting and external resource loading settings.
+    pub fn parse_html_runtime_with_scripting_and_resource_loader(
+        &self,
+        source: &str,
+        scripting_enabled: bool,
+        base_url: Option<String>,
+        loader: Rc<dyn ScriptResourceLoader>,
+    ) -> Result<KatzDomRuntime, JsError> {
+        self.parse_html_runtime_configured(source, scripting_enabled, base_url, Some(loader))
+    }
+
+    fn parse_html_runtime_configured(
+        &self,
+        source: &str,
+        scripting_enabled: bool,
+        base_url: Option<String>,
+        loader: Option<Rc<dyn ScriptResourceLoader>>,
+    ) -> Result<KatzDomRuntime, JsError> {
+        let mut browser = self.dom_runtime(Document::new(), scripting_enabled, base_url, loader)?;
         let mut script_report = ScriptExecutionReport::default();
 
         let (parsed_document, parser_input) =
@@ -321,6 +453,8 @@ impl KatzEngine {
         &self,
         document: Document,
         scripting_enabled: bool,
+        document_base_url: Option<String>,
+        script_resource_loader: Option<Rc<dyn ScriptResourceLoader>>,
     ) -> Result<KatzDomRuntime, JsError> {
         let root = document.root();
         let events = Rc::new(EventRegistry {
@@ -336,6 +470,8 @@ impl KatzEngine {
             attempted_scripts: RefCell::new(HashSet::new()),
             dynamic_script_report: RefCell::new(ScriptExecutionReport::default()),
             scripting_enabled,
+            document_base_url,
+            script_resource_loader,
         });
 
         let document_value = wrap_node(&environment, root)?;
@@ -385,10 +521,14 @@ fn collect_html_script_nodes(document: &Document) -> Vec<NodeId> {
     scripts
 }
 
-fn inline_script_data(
-    document: &Document,
-    id: NodeId,
-) -> Result<(bool, bool, bool, String), JsError> {
+struct ScriptElementData {
+    connected: bool,
+    src: Option<String>,
+    classic_type: bool,
+    inline_source: String,
+}
+
+fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementData, JsError> {
     let node = document
         .get(id)
         .ok_or_else(|| JsError::Type("Invalid script element".into()))?;
@@ -401,19 +541,82 @@ fn inline_script_data(
         .ok_or_else(|| JsError::Type("Expected an HTML script element".into()))?;
 
     let connected = node_is_connected(document, id);
-    let has_src = element
+    let src = element
         .attributes
         .iter()
-        .any(|attribute| attribute.name == "src");
+        .find(|attribute| attribute.name == "src")
+        .map(|attribute| attribute.value.clone());
     let script_type = element
         .attributes
         .iter()
         .find(|attribute| attribute.name == "type")
         .map(|attribute| attribute.value.as_str());
     let classic_type = is_classic_javascript_type(script_type);
-    let script_source = script_text_content(document, id)?;
+    let inline_source = script_text_content(document, id)?;
 
-    Ok((connected, has_src, classic_type, script_source))
+    Ok(ScriptElementData {
+        connected,
+        src,
+        classic_type,
+        inline_source,
+    })
+}
+
+fn load_external_script_source(environment: &DomEnvironment, src: &str) -> Result<String, JsError> {
+    let loader = environment
+        .script_resource_loader
+        .as_ref()
+        .ok_or_else(|| JsError::Type("No external script resource loader is configured".into()))?;
+
+    let request = ScriptResourceRequest {
+        src: src.to_owned(),
+        base_url: environment.document_base_url.clone(),
+        max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
+    };
+
+    let response = loader
+        .load(&request)
+        .map_err(script_resource_error_to_js_error)?;
+
+    if response.body.len() > request.max_bytes {
+        return Err(JsError::Type(format!(
+            "External script response exceeds the {}-byte limit",
+            request.max_bytes
+        )));
+    }
+
+    let mime_essence = response.content_type.split(';').next().unwrap_or("").trim();
+
+    if mime_essence.is_empty() || !is_classic_javascript_type(Some(mime_essence)) {
+        return Err(JsError::Type(format!(
+            "Unsupported external script MIME type: {}",
+            response.content_type
+        )));
+    }
+
+    Ok(response.body)
+}
+
+fn script_resource_error_to_js_error(error: ScriptResourceError) -> JsError {
+    let message = match error {
+        ScriptResourceError::InvalidUrl(message) => {
+            format!("Invalid external script URL: {message}")
+        }
+        ScriptResourceError::Blocked(message) => {
+            format!("External script request blocked: {message}")
+        }
+        ScriptResourceError::NotFound(message) => {
+            format!("External script not found: {message}")
+        }
+        ScriptResourceError::Failed(message) => {
+            format!("External script loading failed: {message}")
+        }
+        ScriptResourceError::TooLarge { limit } => {
+            format!("External script exceeds the {limit}-byte limit")
+        }
+    };
+
+    JsError::Type(message)
 }
 
 fn collect_html_script_nodes_in_subtree(document: &Document, root: NodeId) -> Vec<NodeId> {
@@ -454,34 +657,26 @@ fn execute_dynamic_scripts(
             inline_script_data(&document, id)
         };
 
-        let (connected, has_src, classic_type, script_source) =
-            match data {
-                Ok(data) => data,
-                Err(error) => {
-                    environment.attempted_scripts.borrow_mut().insert(id);
-                    let script_index = {
-                        let mut report = environment.dynamic_script_report.borrow_mut();
-                        report.discovered += 1;
-                        report.discovered
-                    };
-                    environment.dynamic_script_report.borrow_mut().errors.push(
-                        ScriptExecutionError {
-                            script_index,
-                            error,
-                        },
-                    );
-                    continue;
-                }
-            };
+        let data = match data {
+            Ok(data) => data,
+            Err(error) => {
+                environment.attempted_scripts.borrow_mut().insert(id);
+                let mut report = environment.dynamic_script_report.borrow_mut();
+                report.discovered += 1;
+                let script_index = report.discovered;
+                report.errors.push(ScriptExecutionError {
+                    script_index,
+                    error,
+                });
+                continue;
+            }
+        };
 
-        // Inserting into a detached parent does not start a script. It may
-        // become connected later when an ancestor is inserted.
-        if !connected {
+        // Inserting into a detached parent does not start a script.
+        if !data.connected {
             continue;
         }
 
-        // Mark before evaluation so nested insertions and reinsertion cannot
-        // start the same script twice.
         environment.attempted_scripts.borrow_mut().insert(id);
 
         let script_index = {
@@ -490,10 +685,26 @@ fn execute_dynamic_scripts(
             report.discovered
         };
 
-        if !environment.scripting_enabled || has_src || !classic_type {
+        if !environment.scripting_enabled || !data.classic_type {
             environment.dynamic_script_report.borrow_mut().skipped += 1;
             continue;
         }
+
+        let script_source = match data.src.as_deref() {
+            Some(src) => match load_external_script_source(environment, src) {
+                Ok(source) => source,
+                Err(error) => {
+                    environment.dynamic_script_report.borrow_mut().errors.push(
+                        ScriptExecutionError {
+                            script_index,
+                            error,
+                        },
+                    );
+                    continue;
+                }
+            },
+            None => data.inline_source,
+        };
 
         // Dynamic scripts run in global scope with the caller's active
         // instruction budget.
@@ -2255,6 +2466,49 @@ fn dom_error(error: DomError) -> JsError {
 mod tests {
     use super::*;
 
+    #[derive(Debug)]
+    struct FakeScriptResourceLoader {
+        resources: HashMap<String, ScriptResourceResponse>,
+        requests: Rc<RefCell<Vec<ScriptResourceRequest>>>,
+    }
+
+    impl ScriptResourceLoader for FakeScriptResourceLoader {
+        fn load(
+            &self,
+            request: &ScriptResourceRequest,
+        ) -> Result<ScriptResourceResponse, ScriptResourceError> {
+            self.requests.borrow_mut().push(request.clone());
+
+            self.resources
+                .get(&request.src)
+                .cloned()
+                .ok_or_else(|| ScriptResourceError::NotFound(request.src.clone()))
+        }
+    }
+
+    fn fake_resource_loader(
+        resources: impl IntoIterator<Item = (String, ScriptResourceResponse)>,
+    ) -> (
+        Rc<FakeScriptResourceLoader>,
+        Rc<RefCell<Vec<ScriptResourceRequest>>>,
+    ) {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let loader = Rc::new(FakeScriptResourceLoader {
+            resources: resources.into_iter().collect(),
+            requests: Rc::clone(&requests),
+        });
+
+        (loader, requests)
+    }
+
+    fn fake_script_response(body: &str, content_type: &str) -> ScriptResourceResponse {
+        ScriptResourceResponse {
+            body: body.to_owned(),
+            content_type: content_type.to_owned(),
+            final_url: None,
+        }
+    }
+
     #[test]
     fn event_dispatch_runs_capture_target_and_bubble_phases_in_order() {
         let engine = KatzEngine::new();
@@ -2929,7 +3183,7 @@ mod tests {
     }
 
     #[test]
-    fn external_module_and_data_scripts_are_skipped() {
+    fn external_classic_without_loader_errors_while_module_and_data_are_skipped() {
         let engine = KatzEngine::new();
         let mut browser = engine
             .parse_html_runtime(
@@ -2949,13 +3203,168 @@ mod tests {
 
         assert_eq!(report.discovered, 4);
         assert_eq!(report.executed, 1);
-        assert_eq!(report.skipped, 3);
-        assert!(report.errors.is_empty());
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.errors.len(), 1);
         assert_eq!(
             browser
                 .evaluate("document.getElementById('output').textContent")
                 .unwrap(),
             JsValue::String("classic".into())
+        );
+    }
+
+    #[test]
+    fn parser_external_classic_script_runs_at_its_parser_position() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/pages/index.html".to_owned();
+        let (loader, requests) = fake_resource_loader([(
+            "/first.js".to_owned(),
+            fake_script_response(
+                r#"document.getElementById("output").textContent = "external";"#,
+                "text/javascript; charset=utf-8",
+            ),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <p id="output"></p>
+                    <script src="/first.js"></script>
+                    <script>
+                        document.getElementById("output").textContent =
+                            document.getElementById("output").textContent + "inline";
+                    </script>
+                </body></html>
+                "#,
+                Some(base_url.clone()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 2);
+        assert_eq!(report.executed, 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("externalinline".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].src, "/first.js");
+        assert_eq!(requests[0].base_url.as_deref(), Some(base_url.as_str()));
+        assert_eq!(requests[0].max_bytes, MAX_SCRIPT_RESOURCE_BYTES);
+    }
+
+    #[test]
+    fn dynamically_inserted_external_script_runs_through_resource_loader() {
+        let engine = KatzEngine::new();
+        let base_url = "https://example.test/app/index.html".to_owned();
+        let (loader, requests) = fake_resource_loader([(
+            "/dynamic.js".to_owned(),
+            fake_script_response(
+                r#"document.getElementById("output").textContent = "dynamic";"#,
+                "application/javascript",
+            ),
+        )]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                "<html><body><div id='host'></div><p id='output'></p></body></html>",
+                Some(base_url.clone()),
+                loader,
+            )
+            .unwrap();
+
+        browser
+            .evaluate(
+                r#"
+                let script = document.createElement("script");
+                script.setAttribute("src", "/dynamic.js");
+                document.getElementById("host").appendChild(script);
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("dynamic".into())
+        );
+
+        let report = browser.take_dynamic_script_report();
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].src, "/dynamic.js");
+        assert_eq!(requests[0].base_url.as_deref(), Some(base_url.as_str()));
+        assert_eq!(requests[0].max_bytes, MAX_SCRIPT_RESOURCE_BYTES);
+    }
+
+    #[test]
+    fn external_scripts_reject_unsupported_mime_and_oversized_bodies() {
+        let engine = KatzEngine::new();
+        let too_large = "x".repeat(MAX_SCRIPT_RESOURCE_BYTES + 1);
+        let (loader, requests) = fake_resource_loader([
+            (
+                "/wrong-type.js".to_owned(),
+                fake_script_response("wrongTypeRan = true;", "text/plain"),
+            ),
+            (
+                "/too-large.js".to_owned(),
+                fake_script_response(&too_large, "text/javascript"),
+            ),
+        ]);
+
+        let mut browser = engine
+            .parse_html_runtime_with_resource_loader(
+                r#"
+                <html><body>
+                    <script src="/wrong-type.js"></script>
+                    <script src="/too-large.js"></script>
+                    <p id="output"></p>
+                    <script>
+                        document.getElementById("output").textContent = "later";
+                    </script>
+                </body></html>
+                "#,
+                Some("https://example.test/index.html".to_owned()),
+                loader,
+            )
+            .unwrap();
+
+        let report = browser.execute_inline_scripts().unwrap();
+
+        assert_eq!(report.discovered, 3);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.errors.len(), 2);
+
+        assert_eq!(
+            browser
+                .evaluate("document.getElementById('output').textContent")
+                .unwrap(),
+            JsValue::String("later".into())
+        );
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| { request.max_bytes == MAX_SCRIPT_RESOURCE_BYTES })
         );
     }
 
