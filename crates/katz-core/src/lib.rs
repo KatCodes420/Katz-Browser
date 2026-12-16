@@ -279,18 +279,25 @@ impl KatzEngine {
         let mut browser = self.dom_runtime(Document::new(), scripting_enabled)?;
         let mut script_report = ScriptExecutionReport::default();
 
-        let parsed_document = katz_html::parse_with_scripting_and_parser_handler(
-            source,
-            scripting_enabled,
-            |parser_document, script_id, parser_input| {
-                browser.execute_parser_inline_script(
-                    parser_document,
-                    script_id,
-                    parser_input,
-                    &mut script_report,
-                );
-            },
-        );
+        let (parsed_document, parser_input) =
+            katz_html::parse_with_scripting_and_parser_handler_with_input(
+                source,
+                scripting_enabled,
+                |parser_document, script_id, parser_input| {
+                    browser.execute_parser_inline_script(
+                        parser_document,
+                        script_id,
+                        parser_input,
+                        &mut script_report,
+                    );
+                },
+            );
+
+        // An EOF-terminated parser script is already started even though it
+        // never received an end tag and therefore never ran.
+        for script_id in parser_input.unclosed_script_ids() {
+            browser.attempted_scripts.insert(script_id);
+        }
 
         *browser.environment.document.borrow_mut() = parsed_document;
         browser.parser_script_report = Some(script_report);
@@ -3001,6 +3008,36 @@ mod tests {
         assert_eq!(
             browser.evaluate("document.body.textContent").unwrap(),
             JsValue::String("Ready".into())
+        );
+    }
+
+    #[test]
+    fn unterminated_parser_script_is_not_executed_by_a_later_scan() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><script>document.body.setAttribute('unfinished-ran', 'yes')",
+            )
+            .unwrap();
+
+        // No closing script tag means the parser never prepares or executes it.
+        let parser_report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(parser_report.discovered, 0);
+        assert_eq!(parser_report.executed, 0);
+        assert!(parser_report.errors.is_empty());
+
+        // A later scan discovers the DOM node but must not execute it.
+        let later_report = browser.execute_inline_scripts().unwrap();
+        assert_eq!(later_report.discovered, 1);
+        assert_eq!(later_report.skipped, 1);
+        assert_eq!(later_report.executed, 0);
+        assert!(later_report.errors.is_empty());
+
+        assert_eq!(
+            browser
+                .evaluate(r#"document.body.getAttribute("unfinished-ran")"#)
+                .unwrap(),
+            JsValue::Null
         );
     }
 

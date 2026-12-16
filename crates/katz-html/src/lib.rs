@@ -104,21 +104,35 @@ where
 pub fn parse_with_scripting_and_parser_handler<F>(
     input: &str,
     scripting_enabled: bool,
-    mut script_handler: F,
+    script_handler: F,
 ) -> Document
+where
+    F: FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
+{
+    parse_with_scripting_and_parser_handler_with_input(input, scripting_enabled, script_handler).0
+}
+
+/// Parse a document and also return its parser-input metadata.
+pub fn parse_with_scripting_and_parser_handler_with_input<F>(
+    input: &str,
+    scripting_enabled: bool,
+    mut script_handler: F,
+) -> (Document, ParserInput)
 where
     F: FnMut(&mut Document, katz_dom::NodeId, &ParserInput),
 {
     let tokens = Tokenizer::new(input, None, scripting_enabled);
     let parser_input = tokens.parser_input();
 
-    parse_tokens_with_fragment_context_and_scripting(
+    let document = parse_tokens_with_fragment_context_and_scripting(
         tokens,
         None,
         scripting_enabled,
         &parser_input,
         &mut script_handler,
-    )
+    );
+
+    (document, parser_input)
 }
 
 fn append_fragment_scaffold_element(
@@ -2520,6 +2534,19 @@ fn parse_tokens_with_fragment_context_and_scripting(
                     invoke_parser_script!(script_id);
                 }
             }
+        }
+    }
+
+    // In the text insertion mode, EOF marks an open script as already
+    // started and pops it; it does not execute the unfinished script.
+    if fragment_context_node.is_none() {
+        if let Some(script_id) = open_elements
+            .last()
+            .copied()
+            .filter(|id| is_html_element_named(&document, *id, "script"))
+        {
+            parser_input.mark_unclosed_script(script_id);
+            open_elements.pop();
         }
     }
 
@@ -6138,6 +6165,7 @@ pub struct ParserInput {
     insertion_offset: Rc<Cell<usize>>,
     generation: Rc<Cell<usize>>,
     write_closed: Rc<Cell<bool>>,
+    unclosed_scripts: Rc<RefCell<Vec<katz_dom::NodeId>>>,
 }
 
 impl ParserInput {
@@ -6187,6 +6215,19 @@ impl ParserInput {
     pub fn generation(&self) -> usize {
         self.generation.get()
     }
+
+    /// Record a script that reached EOF without a closing script tag.
+    pub fn mark_unclosed_script(&self, id: katz_dom::NodeId) {
+        let mut scripts = self.unclosed_scripts.borrow_mut();
+        if !scripts.contains(&id) {
+            scripts.push(id);
+        }
+    }
+
+    /// Return parser scripts that were unfinished at document EOF.
+    pub fn unclosed_script_ids(&self) -> Vec<katz_dom::NodeId> {
+        self.unclosed_scripts.borrow().clone()
+    }
 }
 
 struct Tokenizer {
@@ -6208,6 +6249,7 @@ impl Tokenizer {
                 insertion_offset: Rc::new(Cell::new(0)),
                 generation: Rc::new(Cell::new(0)),
                 write_closed: Rc::new(Cell::new(false)),
+                unclosed_scripts: Rc::new(RefCell::new(Vec::new())),
             },
             observed_generation: 0,
             text_mode: context
