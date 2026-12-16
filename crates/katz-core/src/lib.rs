@@ -30,7 +30,8 @@ struct ParserResourceCompletionMessage {
     kind: ParserResourceKind,
     requested_url: Option<String>,
     integrity: Option<String>,
-    result: Result<ScriptResourceResponse, ScriptResourceError>,
+    fetch_options: ScriptResourceFetchOptions,
+    result: Result<ScriptResourceFetchResponse, ScriptResourceError>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -126,6 +127,31 @@ pub struct ScriptResourceRequest {
     pub max_bytes: usize,
 }
 
+/// Fetch mode required for an external script resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptResourceRequestMode {
+    /// Fetch without CORS response sharing.
+    NoCors,
+    /// Fetch using the CORS protocol.
+    Cors,
+}
+
+/// Credentials policy for an external script resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptResourceCredentialsMode {
+    /// Send credentials only for same-origin requests.
+    SameOrigin,
+    /// Include credentials for cross-origin requests too.
+    Include,
+}
+
+/// Fetch options derived from the HTML script element and its type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScriptResourceFetchOptions {
+    pub mode: ScriptResourceRequestMode,
+    pub credentials_mode: ScriptResourceCredentialsMode,
+}
+
 /// A successfully loaded external script resource.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScriptResourceResponse {
@@ -140,6 +166,16 @@ pub struct ScriptResourceResponse {
     /// Final URL after redirects. Loaders must populate this when a redirect
     /// occurred so integrity checks can validate the final response origin.
     pub final_url: Option<String>,
+}
+
+/// A fetched resource together with the host's CORS validation result.
+///
+/// `cors_validated` may only be true when the host performed the CORS check
+/// for the request, including every redirect in the response chain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScriptResourceFetchResponse {
+    pub response: ScriptResourceResponse,
+    pub cors_validated: bool,
 }
 
 /// Failure to obtain an external script resource.
@@ -158,6 +194,10 @@ pub enum ScriptResourceError {
 /// bounded worker pool or asynchronous runtime.
 pub type ScriptResourceCompletion =
     Box<dyn FnOnce(Result<ScriptResourceResponse, ScriptResourceError>) + Send + 'static>;
+
+/// Completion callback for a fetch that includes CORS validation metadata.
+pub type ScriptResourceFetchCompletion =
+    Box<dyn FnOnce(Result<ScriptResourceFetchResponse, ScriptResourceError>) + Send + 'static>;
 
 /// Trusted host-provided loader for external script resources.
 ///
@@ -178,6 +218,24 @@ pub trait ScriptResourceLoader: std::fmt::Debug {
         request: &ScriptResourceRequest,
     ) -> Result<ScriptResourceResponse, ScriptResourceError>;
 
+    /// Load a script using explicit Fetch mode and credentials settings.
+    ///
+    /// The default implementation preserves compatibility with existing
+    /// loaders, but does not claim that a CORS check was performed.
+    /// Hosts supporting cross-origin scripts must override this method and
+    /// set `cors_validated` to true only after successful CORS validation,
+    /// including all redirect responses.
+    fn load_with_options(
+        &self,
+        request: &ScriptResourceRequest,
+        _options: &ScriptResourceFetchOptions,
+    ) -> Result<ScriptResourceFetchResponse, ScriptResourceError> {
+        Ok(ScriptResourceFetchResponse {
+            response: self.load(request)?,
+            cors_validated: false,
+        })
+    }
+
     /// Start loading a resource without requiring the caller to wait.
     ///
     /// Implementations may override this method to dispatch work to a bounded
@@ -195,6 +253,29 @@ pub trait ScriptResourceLoader: std::fmt::Debug {
     ) -> Result<(), ScriptResourceError> {
         completion(self.load(request));
         Ok(())
+    }
+
+    /// Start a fetch with explicit mode and credentials settings.
+    ///
+    /// The default implementation preserves legacy asynchronous loaders,
+    /// but cannot establish CORS validation. Hosts supporting asynchronous
+    /// cross-origin CORS requests must override this method as well as
+    /// `load_with_options`.
+    fn start_load_with_options(
+        &self,
+        request: &ScriptResourceRequest,
+        _options: &ScriptResourceFetchOptions,
+        completion: ScriptResourceFetchCompletion,
+    ) -> Result<(), ScriptResourceError> {
+        self.start_load(
+            request,
+            Box::new(move |result| {
+                completion(result.map(|response| ScriptResourceFetchResponse {
+                    response,
+                    cors_validated: false,
+                }));
+            }),
+        )
     }
 }
 
@@ -272,6 +353,7 @@ impl KatzDomRuntime {
                     src,
                     data.integrity.as_deref(),
                     None,
+                    script_resource_fetch_options(data.crossorigin.as_deref(), false),
                 ) {
                     Ok(source) => source,
                     Err(error) => {
@@ -304,7 +386,16 @@ impl KatzDomRuntime {
         kind: ParserResourceKind,
         base_url: Option<String>,
         integrity: Option<String>,
+        crossorigin: Option<String>,
     ) -> Result<(), JsError> {
+        let fetch_options = script_resource_fetch_options(
+            crossorigin.as_deref(),
+            matches!(
+                kind,
+                ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
+            ),
+        );
+
         let loader = self
             .environment
             .script_resource_loader
@@ -318,7 +409,8 @@ impl KatzDomRuntime {
         let requested_url = if matches!(
             kind,
             ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
-        ) || has_sri_metadata(integrity.as_deref())
+        ) || fetch_options.mode == ScriptResourceRequestMode::Cors
+            || has_sri_metadata(integrity.as_deref())
         {
             Some(resolve_external_module_url(
                 src,
@@ -335,18 +427,19 @@ impl KatzDomRuntime {
         };
 
         let sender = self.environment.resource_completion_sender.clone();
-        let completion: ScriptResourceCompletion = Box::new(move |result| {
+        let completion: ScriptResourceFetchCompletion = Box::new(move |result| {
             let _ = sender.send(ParserResourceCompletionMessage {
                 script_index,
                 kind,
                 requested_url,
                 integrity,
+                fetch_options,
                 result,
             });
         });
 
         loader
-            .start_load(&request, completion)
+            .start_load_with_options(&request, &fetch_options, completion)
             .map_err(script_resource_error_to_js_error)
     }
 
@@ -362,10 +455,20 @@ impl KatzDomRuntime {
             ParserResourceKind::ModuleAsync | ParserResourceKind::ModuleDefer
         );
 
+        let fetch_options = completion.fetch_options;
+        let requested_url = completion.requested_url.clone();
+        let integrity = completion.integrity.clone();
+        let document_url = self.environment.document_base_url.clone();
+
         let source_result = completion
             .result
             .map_err(script_resource_error_to_js_error)
-            .and_then(|mut response| {
+            .and_then(|fetched| {
+                let ScriptResourceFetchResponse {
+                    mut response,
+                    cors_validated,
+                } = fetched;
+
                 if is_module {
                     validate_external_module_response_metadata(
                         &response,
@@ -373,7 +476,7 @@ impl KatzDomRuntime {
                     )?;
 
                     if response.final_url.is_none() {
-                        response.final_url = completion.requested_url.clone();
+                        response.final_url = requested_url.clone();
                     }
                 } else {
                     validate_external_script_response_metadata(
@@ -382,11 +485,13 @@ impl KatzDomRuntime {
                     )?;
                 }
 
-                verify_script_element_integrity(
+                verify_script_resource_response(
                     &response,
-                    completion.integrity.as_deref(),
-                    completion.requested_url.as_deref(),
-                    self.environment.document_base_url.as_deref(),
+                    &fetch_options,
+                    cors_validated,
+                    requested_url.as_deref(),
+                    document_url.as_deref(),
+                    integrity.as_deref(),
                 )?;
 
                 Ok(response)
@@ -400,6 +505,7 @@ impl KatzDomRuntime {
                     .iter_mut()
                     .find(|script| script.script_index == completion.script_index)
                 {
+                    deferred.fetch_options = fetch_options;
                     deferred.result = Some(source_result);
                 } else {
                     report.errors.push(ScriptExecutionError {
@@ -437,7 +543,12 @@ impl KatzDomRuntime {
                 // Async scripts never receive parser document.write access.
                 let previous_parser_input = self.environment.parser_input.replace(None);
                 let evaluation = if is_module {
-                    evaluate_module_response(&mut self.runtime, &self.environment, source)
+                    evaluate_module_response(
+                        &mut self.runtime,
+                        &self.environment,
+                        source,
+                        fetch_options,
+                    )
                 } else {
                     self.runtime.evaluate(&source.body).map(|_| ())
                 };
@@ -557,7 +668,12 @@ impl KatzDomRuntime {
             };
 
             let evaluation = if deferred.module {
-                evaluate_module_response(&mut self.runtime, &self.environment, source)
+                evaluate_module_response(
+                    &mut self.runtime,
+                    &self.environment,
+                    source,
+                    deferred.fetch_options,
+                )
             } else {
                 self.runtime.evaluate(&source.body).map(|_| ())
             };
@@ -673,6 +789,7 @@ impl KatzDomRuntime {
                         ParserResourceKind::ModuleAsync,
                         Some(module_base_url.clone()),
                         data.integrity.clone(),
+                        data.crossorigin.clone(),
                     ),
                     None => self
                         .environment
@@ -682,10 +799,17 @@ impl KatzDomRuntime {
                             kind: ParserResourceKind::ModuleAsync,
                             requested_url: None,
                             integrity: None,
-                            result: Ok(ScriptResourceResponse {
-                                body: data.inline_source.clone(),
-                                content_type: "text/javascript".to_owned(),
-                                final_url: Some(module_base_url.clone()),
+                            fetch_options: script_resource_fetch_options(
+                                data.crossorigin.as_deref(),
+                                true,
+                            ),
+                            result: Ok(ScriptResourceFetchResponse {
+                                response: ScriptResourceResponse {
+                                    body: data.inline_source.clone(),
+                                    content_type: "text/javascript".to_owned(),
+                                    final_url: Some(module_base_url.clone()),
+                                },
+                                cors_validated: false,
                             }),
                         })
                         .map_err(|_| {
@@ -719,6 +843,10 @@ impl KatzDomRuntime {
                     .push(DeferredScript {
                         script_index,
                         module: true,
+                        fetch_options: script_resource_fetch_options(
+                            data.crossorigin.as_deref(),
+                            true,
+                        ),
                         result: initial_result,
                     });
 
@@ -729,6 +857,7 @@ impl KatzDomRuntime {
                         ParserResourceKind::ModuleDefer,
                         Some(module_base_url.clone()),
                         data.integrity.clone(),
+                        data.crossorigin.clone(),
                     ) {
                         if let Some(deferred) = self
                             .environment
@@ -753,8 +882,13 @@ impl KatzDomRuntime {
 
         let is_external = data.src.is_some();
         let classic_has_integrity = has_sri_metadata(data.integrity.as_deref());
+        let classic_fetch_options =
+            script_resource_fetch_options(data.crossorigin.as_deref(), false);
 
-        let classic_base_url = if is_external && classic_has_integrity {
+        let classic_base_url = if is_external
+            && (classic_has_integrity
+                || classic_fetch_options.mode == ScriptResourceRequestMode::Cors)
+        {
             match effective_document_base_url(
                 parser_document,
                 self.environment.document_base_url.as_deref(),
@@ -783,6 +917,7 @@ impl KatzDomRuntime {
                 ParserResourceKind::Async,
                 classic_base_url.clone(),
                 data.integrity.clone(),
+                data.crossorigin.clone(),
             ) {
                 report.errors.push(ScriptExecutionError {
                     script_index,
@@ -801,6 +936,10 @@ impl KatzDomRuntime {
                 .push(DeferredScript {
                     script_index,
                     module: false,
+                    fetch_options: script_resource_fetch_options(
+                        data.crossorigin.as_deref(),
+                        false,
+                    ),
                     result: None,
                 });
 
@@ -810,6 +949,7 @@ impl KatzDomRuntime {
                 ParserResourceKind::Defer,
                 classic_base_url.clone(),
                 data.integrity.clone(),
+                data.crossorigin.clone(),
             ) {
                 if let Some(deferred) = self
                     .environment
@@ -831,6 +971,7 @@ impl KatzDomRuntime {
                 src,
                 data.integrity.as_deref(),
                 classic_base_url.as_deref(),
+                classic_fetch_options,
             ) {
                 Ok(source) => source,
                 Err(error) => {
@@ -1127,6 +1268,7 @@ fn collect_html_script_nodes(document: &Document) -> Vec<NodeId> {
 struct DeferredScript {
     script_index: usize,
     module: bool,
+    fetch_options: ScriptResourceFetchOptions,
     result: Option<Result<ScriptResourceResponse, JsError>>,
 }
 
@@ -1134,6 +1276,7 @@ struct ScriptElementData {
     connected: bool,
     src: Option<String>,
     integrity: Option<String>,
+    crossorigin: Option<String>,
     classic_type: bool,
     module_type: bool,
     import_map_type: bool,
@@ -1165,6 +1308,11 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         .iter()
         .find(|attribute| attribute.name == "integrity")
         .map(|attribute| attribute.value.clone());
+    let crossorigin = element
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name == "crossorigin")
+        .map(|attribute| attribute.value.clone());
     let script_type = element
         .attributes
         .iter()
@@ -1187,6 +1335,7 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
         connected,
         src,
         integrity,
+        crossorigin,
         classic_type,
         module_type,
         import_map_type,
@@ -1196,35 +1345,59 @@ fn inline_script_data(document: &Document, id: NodeId) -> Result<ScriptElementDa
     })
 }
 
+fn script_resource_fetch_options(
+    crossorigin: Option<&str>,
+    is_module: bool,
+) -> ScriptResourceFetchOptions {
+    let mode = if is_module || crossorigin.is_some() {
+        ScriptResourceRequestMode::Cors
+    } else {
+        ScriptResourceRequestMode::NoCors
+    };
+
+    let credentials_mode = if crossorigin
+        .is_some_and(|value| value.eq_ignore_ascii_case("use-credentials"))
+        || (!is_module && crossorigin.is_none())
+    {
+        ScriptResourceCredentialsMode::Include
+    } else {
+        ScriptResourceCredentialsMode::SameOrigin
+    };
+
+    ScriptResourceFetchOptions {
+        mode,
+        credentials_mode,
+    }
+}
+
 fn load_external_script_source(
     environment: &Rc<DomEnvironment>,
     src: &str,
     integrity: Option<&str>,
     effective_base_url: Option<&str>,
+    fetch_options: ScriptResourceFetchOptions,
 ) -> Result<String, JsError> {
     let loader = environment
         .script_resource_loader
         .as_ref()
         .ok_or_else(|| JsError::Type("No external script resource loader is configured".into()))?;
 
-    let has_integrity = has_sri_metadata(integrity);
+    let needs_resolved_url =
+        has_sri_metadata(integrity) || fetch_options.mode == ScriptResourceRequestMode::Cors;
 
-    let request_base_url = if has_integrity {
-        match effective_base_url {
-            Some(value) => Some(value.to_owned()),
-            None => {
-                let document = borrow_document(environment)?;
-                Some(effective_document_base_url(
-                    &document,
-                    environment.document_base_url.as_deref(),
-                )?)
-            }
+    let request_base_url = match effective_base_url {
+        Some(value) => Some(value.to_owned()),
+        None if needs_resolved_url => {
+            let document = borrow_document(environment)?;
+            Some(effective_document_base_url(
+                &document,
+                environment.document_base_url.as_deref(),
+            )?)
         }
-    } else {
-        environment.document_base_url.clone()
+        None => environment.document_base_url.clone(),
     };
 
-    let requested_url = if has_integrity {
+    let requested_url = if needs_resolved_url {
         Some(resolve_external_module_url(
             src,
             request_base_url.as_deref(),
@@ -1239,17 +1412,20 @@ fn load_external_script_source(
         max_bytes: MAX_SCRIPT_RESOURCE_BYTES,
     };
 
-    let response = loader
-        .load(&request)
+    let fetched = loader
+        .load_with_options(&request, &fetch_options)
         .map_err(script_resource_error_to_js_error)?;
 
-    let response = validate_external_script_response(response, request.max_bytes)?;
+    let cors_validated = fetched.cors_validated;
+    let response = validate_external_script_response(fetched.response, request.max_bytes)?;
 
-    verify_script_element_integrity(
+    verify_script_resource_response(
         &response,
-        integrity,
+        &fetch_options,
+        cors_validated,
         requested_url.as_deref(),
         environment.document_base_url.as_deref(),
+        integrity,
     )?;
 
     Ok(response.body)
@@ -1296,43 +1472,56 @@ fn same_origin_urls(left: &str, right: &str) -> bool {
     }
 }
 
-fn verify_script_element_integrity(
+fn verify_script_resource_response(
     response: &ScriptResourceResponse,
-    metadata: Option<&str>,
+    fetch_options: &ScriptResourceFetchOptions,
+    cors_validated: bool,
     requested_url: Option<&str>,
     document_url: Option<&str>,
+    integrity: Option<&str>,
 ) -> Result<(), JsError> {
-    if !has_sri_metadata(metadata) {
+    let has_integrity = has_sri_metadata(integrity);
+
+    let Some(requested_url) = requested_url else {
+        if has_integrity {
+            return Err(JsError::Type(
+                "Unable to resolve the URL of an integrity-protected script".into(),
+            ));
+        }
         return Ok(());
-    }
+    };
 
-    let metadata = metadata.expect("checked above");
-    let requested_url = requested_url.ok_or_else(|| {
-        JsError::Type("Unable to resolve the URL of an integrity-protected script".into())
-    })?;
-    let document_url = document_url.ok_or_else(|| {
-        JsError::Type(
-            "Subresource integrity requires a document URL to verify the response origin".into(),
-        )
-    })?;
-
+    // An unknown document origin is treated as cross-origin.
+    let document_url = document_url.unwrap_or(INLINE_MODULE_FALLBACK_URL);
     let response_url = response.final_url.as_deref().unwrap_or(requested_url);
 
-    // Cross-origin SRI requires CORS validation. The current trusted loader
-    // API does not expose that result, so reject cross-origin requests and
-    // cross-origin redirect destinations rather than trusting the hash alone.
-    if !same_origin_urls(requested_url, document_url)
-        || !same_origin_urls(response_url, document_url)
-    {
-        return Err(JsError::Type(
-            "Subresource integrity requires a same-origin response; cross-origin CORS validation is unavailable".into(),
-        ));
+    let cross_origin = !same_origin_urls(requested_url, document_url)
+        || !same_origin_urls(response_url, document_url);
+
+    if cross_origin {
+        if fetch_options.mode != ScriptResourceRequestMode::Cors {
+            if has_integrity {
+                return Err(JsError::Type(
+                    "Cross-origin subresource integrity requires CORS mode".into(),
+                ));
+            }
+            // Ordinary classic scripts without crossorigin retain no-CORS behavior.
+            return Ok(());
+        }
+
+        if !cors_validated {
+            return Err(JsError::Type(
+                "Cross-origin script response failed CORS validation".into(),
+            ));
+        }
     }
 
-    if !verify_integrity_metadata(response.body.as_bytes(), metadata) {
-        return Err(JsError::Type(format!(
-            "Subresource integrity check failed for script '{requested_url}'"
-        )));
+    if let Some(metadata) = integrity {
+        if has_integrity && !verify_integrity_metadata(response.body.as_bytes(), metadata) {
+            return Err(JsError::Type(format!(
+                "Subresource integrity check failed for script '{requested_url}'"
+            )));
+        }
     }
 
     Ok(())
@@ -1882,6 +2071,8 @@ struct ScriptModuleResolver {
     loader: Option<Rc<dyn ScriptResourceLoader>>,
     preloaded: RefCell<Option<ModuleSource>>,
     import_map: ImportMap,
+    fetch_options: ScriptResourceFetchOptions,
+    document_url: Option<String>,
     resolved_module_set: Rc<RefCell<HashSet<SpecifierResolutionRecord>>>,
 }
 
@@ -1921,19 +2112,28 @@ impl ModuleResolver for ScriptModuleResolver {
             max_bytes: max_bytes.min(MAX_SCRIPT_RESOURCE_BYTES),
         };
 
-        let response = loader
-            .load(&request)
+        let fetched = loader
+            .load_with_options(&request, &self.fetch_options)
             .map_err(script_resource_error_to_js_error)?;
+
+        let ScriptResourceFetchResponse {
+            response,
+            cors_validated,
+        } = fetched;
 
         validate_external_module_response_metadata(&response, request.max_bytes)?;
 
-        if let Some(metadata) = self.import_map.integrity.get(canonical_url) {
-            if !verify_integrity_metadata(response.body.as_bytes(), metadata) {
-                return Err(JsError::Type(format!(
-                    "Subresource integrity check failed for module '{canonical_url}'"
-                )));
-            }
-        }
+        verify_script_resource_response(
+            &response,
+            &self.fetch_options,
+            cors_validated,
+            Some(canonical_url),
+            self.document_url.as_deref(),
+            self.import_map
+                .integrity
+                .get(canonical_url)
+                .map(String::as_str),
+        )?;
 
         let final_url = response.final_url.as_deref().unwrap_or(canonical_url);
 
@@ -1949,6 +2149,7 @@ fn evaluate_module_response(
     runtime: &mut JsRuntime,
     environment: &DomEnvironment,
     response: ScriptResourceResponse,
+    fetch_options: ScriptResourceFetchOptions,
 ) -> Result<(), JsError> {
     let entry_url = response
         .final_url
@@ -1964,6 +2165,8 @@ fn evaluate_module_response(
             source: response.body,
         })),
         import_map: environment.import_map.borrow().clone(),
+        fetch_options,
+        document_url: environment.document_base_url.clone(),
         resolved_module_set: Rc::clone(&environment.resolved_module_set),
     };
 
@@ -2067,8 +2270,13 @@ fn execute_dynamic_scripts(
 
         let script_source = match data.src.as_deref() {
             Some(src) => {
-                match load_external_script_source(environment, src, data.integrity.as_deref(), None)
-                {
+                match load_external_script_source(
+                    environment,
+                    src,
+                    data.integrity.as_deref(),
+                    None,
+                    script_resource_fetch_options(data.crossorigin.as_deref(), false),
+                ) {
                     Ok(source) => source,
                     Err(error) => {
                         environment.dynamic_script_report.borrow_mut().errors.push(
@@ -3862,6 +4070,8 @@ mod tests {
     struct FakeScriptResourceLoader {
         resources: HashMap<String, ScriptResourceResponse>,
         requests: Rc<RefCell<Vec<ScriptResourceRequest>>>,
+        cors_validated: bool,
+        fetch_options: Rc<RefCell<Vec<ScriptResourceFetchOptions>>>,
     }
 
     impl ScriptResourceLoader for FakeScriptResourceLoader {
@@ -3876,6 +4086,29 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| ScriptResourceError::NotFound(request.src.clone()))
         }
+
+        fn load_with_options(
+            &self,
+            request: &ScriptResourceRequest,
+            _options: &ScriptResourceFetchOptions,
+        ) -> Result<ScriptResourceFetchResponse, ScriptResourceError> {
+            self.fetch_options.borrow_mut().push(*_options);
+
+            Ok(ScriptResourceFetchResponse {
+                response: self.load(request)?,
+                cors_validated: self.cors_validated,
+            })
+        }
+
+        fn start_load_with_options(
+            &self,
+            request: &ScriptResourceRequest,
+            options: &ScriptResourceFetchOptions,
+            completion: ScriptResourceFetchCompletion,
+        ) -> Result<(), ScriptResourceError> {
+            completion(self.load_with_options(request, options));
+            Ok(())
+        }
     }
 
     fn fake_resource_loader(
@@ -3884,10 +4117,22 @@ mod tests {
         Rc<FakeScriptResourceLoader>,
         Rc<RefCell<Vec<ScriptResourceRequest>>>,
     ) {
+        fake_resource_loader_with_cors(resources, false)
+    }
+
+    fn fake_resource_loader_with_cors(
+        resources: impl IntoIterator<Item = (String, ScriptResourceResponse)>,
+        cors_validated: bool,
+    ) -> (
+        Rc<FakeScriptResourceLoader>,
+        Rc<RefCell<Vec<ScriptResourceRequest>>>,
+    ) {
         let requests = Rc::new(RefCell::new(Vec::new()));
         let loader = Rc::new(FakeScriptResourceLoader {
             resources: resources.into_iter().collect(),
             requests: Rc::clone(&requests),
+            cors_validated,
+            fetch_options: Rc::new(RefCell::new(Vec::new())),
         });
 
         (loader, requests)
@@ -3919,6 +4164,143 @@ mod tests {
         };
 
         format!("{algorithm}-{digest}")
+    }
+
+    #[test]
+    fn script_crossorigin_attributes_select_fetch_mode_and_credentials() {
+        let no_cors_include = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+        let cors_same_origin = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::Cors,
+            credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+        };
+        let cors_include = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::Cors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+
+        assert_eq!(script_resource_fetch_options(None, false), no_cors_include);
+        assert_eq!(
+            script_resource_fetch_options(Some(""), false),
+            cors_same_origin
+        );
+        assert_eq!(
+            script_resource_fetch_options(Some("anonymous"), false),
+            cors_same_origin
+        );
+        assert_eq!(
+            script_resource_fetch_options(Some("invalid-value"), false),
+            cors_same_origin
+        );
+        assert_eq!(
+            script_resource_fetch_options(Some("use-credentials"), false),
+            cors_include
+        );
+
+        assert_eq!(script_resource_fetch_options(None, true), cors_same_origin);
+        assert_eq!(
+            script_resource_fetch_options(Some("anonymous"), true),
+            cors_same_origin
+        );
+        assert_eq!(
+            script_resource_fetch_options(Some("invalid-value"), true),
+            cors_same_origin
+        );
+        assert_eq!(
+            script_resource_fetch_options(Some("use-credentials"), true),
+            cors_include
+        );
+    }
+
+    #[test]
+    fn cross_origin_script_fetch_requires_explicit_cors_approval() {
+        let response = fake_script_response("console.log('cors');", "text/javascript");
+        let document_url = "https://page.example.test/index.html";
+        let requested_url = "https://cdn.example.test/script.js";
+        let options = script_resource_fetch_options(Some("anonymous"), false);
+
+        let error = verify_script_resource_response(
+            &response,
+            &options,
+            false,
+            Some(requested_url),
+            Some(document_url),
+            None,
+        )
+        .expect_err("cross-origin response without CORS approval must fail");
+
+        assert!(
+            format!("{error:?}").contains("CORS validation"),
+            "unexpected error: {error:?}",
+        );
+
+        verify_script_resource_response(
+            &response,
+            &options,
+            true,
+            Some(requested_url),
+            Some(document_url),
+            None,
+        )
+        .expect("explicitly approved cross-origin response should pass");
+    }
+
+    #[test]
+    fn redirected_cross_origin_script_response_requires_cors_approval() {
+        let mut response = fake_script_response("console.log('redirect');", "text/javascript");
+        response.final_url = Some("https://cdn.example.test/final.js".to_owned());
+
+        let options = script_resource_fetch_options(Some("anonymous"), false);
+        let document_url = "https://page.example.test/index.html";
+        let requested_url = "https://page.example.test/redirect.js";
+
+        assert!(
+            verify_script_resource_response(
+                &response,
+                &options,
+                false,
+                Some(requested_url),
+                Some(document_url),
+                None,
+            )
+            .is_err(),
+            "a cross-origin final response URL must require CORS approval",
+        );
+
+        verify_script_resource_response(
+            &response,
+            &options,
+            true,
+            Some(requested_url),
+            Some(document_url),
+            None,
+        )
+        .expect("approved redirected response should pass");
+    }
+
+    #[test]
+    fn cross_origin_sri_without_cors_mode_is_rejected() {
+        let body = "console.log('integrity');";
+        let response = fake_script_response(body, "text/javascript");
+        let metadata = test_sri_token("sha256", body.as_bytes());
+        let options = script_resource_fetch_options(None, false);
+
+        let error = verify_script_resource_response(
+            &response,
+            &options,
+            false,
+            Some("https://cdn.example.test/script.js"),
+            Some("https://page.example.test/index.html"),
+            Some(&metadata),
+        )
+        .expect_err("cross-origin SRI without CORS mode must fail");
+
+        assert!(
+            format!("{error:?}").contains("requires CORS mode"),
+            "unexpected error: {error:?}",
+        );
     }
 
     struct DelayedScriptResourceLoader {
@@ -5542,22 +5924,26 @@ mod tests {
         );
         redirected_entry.final_url = Some("https://cdn.example.test/assets/main.js".to_owned());
 
-        let (loader, requests) = fake_resource_loader([
-            ("/redirect/main.js".to_owned(), redirected_entry),
-            (
-                "https://cdn.example.test/assets/dep.js".to_owned(),
-                fake_script_response(
-                    r#"export const message = "redirect-relative-dependency";"#,
-                    "text/javascript",
+        let (loader, requests) = fake_resource_loader_with_cors(
+            [
+                ("/redirect/main.js".to_owned(), redirected_entry),
+                (
+                    "https://cdn.example.test/assets/dep.js".to_owned(),
+                    fake_script_response(
+                        r#"export const message = "redirect-relative-dependency";"#,
+                        "text/javascript",
+                    ),
                 ),
-            ),
-        ]);
+            ],
+            true,
+        );
+        let recorded_fetch_options = Rc::clone(&loader.fetch_options);
 
         let mut browser = engine
             .parse_html_runtime_with_resource_loader(
                 r#"<html><body>
                     <p id="output"></p>
-                    <script type="module" src="/redirect/main.js"></script>
+                    <script type="module" crossorigin="use-credentials" src="/redirect/main.js"></script>
                 </body></html>"#,
                 Some("https://example.test/index.html".to_owned()),
                 loader,
@@ -5569,6 +5955,16 @@ mod tests {
         assert_eq!(report.discovered, 1);
         assert_eq!(report.executed, 1);
         assert!(report.errors.is_empty());
+
+        let expected_options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::Cors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+        assert_eq!(
+            recorded_fetch_options.borrow().as_slice(),
+            &[expected_options, expected_options],
+            "the module entry and its dependency must both use the entry credentials mode",
+        );
         assert_eq!(
             browser
                 .evaluate("document.getElementById('output').textContent")
@@ -6049,7 +6445,7 @@ mod tests {
 
         assert_eq!(report.executed, 0);
         assert_eq!(report.errors.len(), 1);
-        assert!(format!("{:?}", report.errors[0].error).contains("same-origin"));
+        assert!(format!("{:?}", report.errors[0].error).contains("requires CORS mode"));
         assert_eq!(
             browser
                 .evaluate("document.getElementById('output').textContent")
