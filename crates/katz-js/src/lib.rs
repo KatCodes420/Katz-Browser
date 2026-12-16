@@ -564,12 +564,29 @@ pub struct ModuleExport {
 ///
 /// This represents syntax only. It does not resolve dependencies, create
 /// bindings, or execute the module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleLocalBinding {
+    name: String,
+    constant: bool,
+}
+
+impl ModuleLocalBinding {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_constant(&self) -> bool {
+        self.constant
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedModule {
     source: String,
     imports: Vec<ModuleImport>,
     exports: Vec<ModuleExport>,
     local_bindings: Vec<String>,
+    local_binding_metadata: Vec<ModuleLocalBinding>,
 }
 
 impl ParsedModule {
@@ -591,6 +608,10 @@ impl ParsedModule {
     /// Returns module-level lexical and function declarations in source order.
     pub fn local_bindings(&self) -> &[String] {
         &self.local_bindings
+    }
+
+    pub fn local_binding_metadata(&self) -> &[ModuleLocalBinding] {
+        &self.local_binding_metadata
     }
 }
 
@@ -723,6 +744,7 @@ impl Parser {
         let mut imports = Vec::new();
         let mut exports: Vec<ModuleExport> = Vec::new();
         let mut local_bindings = Vec::new();
+        let mut local_binding_metadata = Vec::new();
 
         while *self.current() != Token::Eof {
             if self.is_contextual_keyword("import") {
@@ -745,7 +767,9 @@ impl Parser {
 
                 imports.push(declaration);
             } else if self.is_contextual_keyword("export") {
-                for export in self.parse_export_declaration(&mut local_bindings)? {
+                for export in
+                    self.parse_export_declaration(&mut local_bindings, &mut local_binding_metadata)?
+                {
                     if exports
                         .iter()
                         .any(|existing| existing.exported_name == export.exported_name)
@@ -770,8 +794,21 @@ impl Parser {
                 }
 
                 match &statement {
-                    Stmt::Declaration(name, _, _) | Stmt::FunctionDeclaration(name, _, _) => {
-                        register_module_local_binding(&mut local_bindings, name)?;
+                    Stmt::Declaration(name, _, constant) => {
+                        register_module_local_binding(
+                            &mut local_bindings,
+                            &mut local_binding_metadata,
+                            name,
+                            *constant,
+                        )?;
+                    }
+                    Stmt::FunctionDeclaration(name, _, _) => {
+                        register_module_local_binding(
+                            &mut local_bindings,
+                            &mut local_binding_metadata,
+                            name,
+                            false,
+                        )?;
                     }
                     _ => {}
                 }
@@ -821,6 +858,7 @@ impl Parser {
             imports,
             exports,
             local_bindings,
+            local_binding_metadata,
         })
     }
 
@@ -946,6 +984,7 @@ impl Parser {
     fn parse_export_declaration(
         &mut self,
         local_bindings: &mut Vec<String>,
+        local_binding_metadata: &mut Vec<ModuleLocalBinding>,
     ) -> Result<Vec<ModuleExport>, JsError> {
         self.consume_contextual_keyword("export")?;
 
@@ -966,7 +1005,12 @@ impl Parser {
                 self.function_expression()?;
 
                 if let Some(name) = &local_name {
-                    register_module_local_binding(local_bindings, name)?;
+                    register_module_local_binding(
+                        local_bindings,
+                        local_binding_metadata,
+                        name,
+                        false,
+                    )?;
                 }
 
                 self.optional_semicolon();
@@ -1046,14 +1090,20 @@ impl Parser {
         if matches!(self.current(), Token::Let | Token::Const | Token::Function) {
             let statement = self.statement()?;
 
-            let local_name = match statement {
-                Stmt::Declaration(name, _, _) | Stmt::FunctionDeclaration(name, _, _) => name,
+            let (local_name, constant) = match &statement {
+                Stmt::Declaration(name, _, constant) => (name.clone(), *constant),
+                Stmt::FunctionDeclaration(name, _, _) => (name.clone(), false),
                 _ => {
                     return Err(JsError::Syntax("Expected an exportable declaration".into()));
                 }
             };
 
-            register_module_local_binding(local_bindings, &local_name)?;
+            register_module_local_binding(
+                local_bindings,
+                local_binding_metadata,
+                &local_name,
+                constant,
+            )?;
 
             return Ok(vec![ModuleExport {
                 exported_name: local_name.clone(),
@@ -1598,7 +1648,12 @@ fn is_reserved_module_binding_identifier(name: &str) -> bool {
     )
 }
 
-fn register_module_local_binding(bindings: &mut Vec<String>, name: &str) -> Result<(), JsError> {
+fn register_module_local_binding(
+    bindings: &mut Vec<String>,
+    metadata: &mut Vec<ModuleLocalBinding>,
+    name: &str,
+    constant: bool,
+) -> Result<(), JsError> {
     if is_reserved_module_binding_identifier(name) {
         return Err(JsError::Syntax(format!(
             "Reserved word cannot be used as a module binding: {name}"
@@ -1610,6 +1665,10 @@ fn register_module_local_binding(bindings: &mut Vec<String>, name: &str) -> Resu
     }
 
     bindings.push(name.to_owned());
+    metadata.push(ModuleLocalBinding {
+        name: name.to_owned(),
+        constant,
+    });
     Ok(())
 }
 
@@ -1918,6 +1977,510 @@ impl ModuleGraph {
     }
 }
 
+impl ModuleGraph {
+    /// Link imports and exports without evaluating module bodies.
+    pub fn link(&self) -> Result<LinkedModuleGraph, JsError> {
+        ModuleLinker::link(self)
+    }
+}
+
+/// A view of a binding cell shared by its defining and importing modules.
+#[derive(Clone, Debug)]
+pub struct LinkedBinding {
+    binding: BindingRef,
+    read_only: bool,
+}
+
+impl LinkedBinding {
+    /// Read the current value, returning a reference error before initialization.
+    pub fn read(&self) -> Result<Value, JsError> {
+        let binding = self.binding.borrow();
+
+        if !binding.initialized {
+            return Err(JsError::Reference(
+                "Cannot access an uninitialized module binding".into(),
+            ));
+        }
+
+        Ok(binding.value.clone())
+    }
+
+    /// Initialize a binding cell exactly once.
+    pub fn initialize(&self, value: Value) -> Result<(), JsError> {
+        if self.read_only {
+            return Err(JsError::Type(
+                "This module binding view is read-only".into(),
+            ));
+        }
+
+        let mut binding = self.binding.borrow_mut();
+
+        if binding.initialized {
+            return Err(JsError::Type(
+                "Module binding has already been initialized".into(),
+            ));
+        }
+
+        binding.value = value;
+        binding.initialized = true;
+        Ok(())
+    }
+
+    /// Assign to an initialized mutable local binding.
+    pub fn write(&self, value: Value) -> Result<(), JsError> {
+        if self.read_only {
+            return Err(JsError::Type(
+                "This module binding view is read-only".into(),
+            ));
+        }
+
+        let mut binding = self.binding.borrow_mut();
+
+        if !binding.initialized {
+            return Err(JsError::Reference(
+                "Cannot assign to an uninitialized module binding".into(),
+            ));
+        }
+
+        if binding.constant {
+            return Err(JsError::Type(
+                "Assignment to constant module binding".into(),
+            ));
+        }
+
+        binding.value = value;
+        Ok(())
+    }
+
+    /// Returns whether this view prevents writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns whether the underlying declaration is constant.
+    pub fn is_constant(&self) -> bool {
+        self.binding.borrow().constant
+    }
+
+    /// Returns whether two views point to the same live binding cell.
+    pub fn same_cell_as(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.binding, &other.binding)
+    }
+}
+
+/// Linked local, import, and export tables for one module.
+#[derive(Clone, Debug)]
+pub struct LinkedModuleEnvironment {
+    canonical_url: String,
+    locals: HashMap<String, LinkedBinding>,
+    imports: HashMap<String, LinkedBinding>,
+    exports: HashMap<String, LinkedBinding>,
+    default_export_local_binding: Option<LinkedBinding>,
+}
+
+impl LinkedModuleEnvironment {
+    /// Returns this module's canonical URL.
+    pub fn canonical_url(&self) -> &str {
+        &self.canonical_url
+    }
+
+    /// Looks up a local declaration.
+    pub fn local_binding(&self, name: &str) -> Option<&LinkedBinding> {
+        self.locals.get(name)
+    }
+
+    /// Looks up an imported local name.
+    pub fn imported_binding(&self, name: &str) -> Option<&LinkedBinding> {
+        self.imports.get(name)
+    }
+
+    /// Looks up a name exported by this module.
+    pub fn exported_binding(&self, name: &str) -> Option<&LinkedBinding> {
+        self.exports.get(name)
+    }
+
+    /// Returns this module's local declaration views.
+    pub fn local_bindings(&self) -> &HashMap<String, LinkedBinding> {
+        &self.locals
+    }
+
+    /// Returns this module's imported binding views.
+    pub fn imports(&self) -> &HashMap<String, LinkedBinding> {
+        &self.imports
+    }
+
+    /// Returns this module's exported binding views.
+    pub fn exports(&self) -> &HashMap<String, LinkedBinding> {
+        &self.exports
+    }
+
+    /// Returns the initializer for an expression or anonymous default export.
+    ///
+    /// Named default function declarations use their ordinary local binding.
+    pub fn default_export_local_binding(&self) -> Option<&LinkedBinding> {
+        self.default_export_local_binding.as_ref()
+    }
+}
+
+/// A module graph with import and export binding relationships linked.
+#[derive(Clone, Debug)]
+pub struct LinkedModuleGraph {
+    entry_url: String,
+    modules: HashMap<String, LinkedModuleEnvironment>,
+}
+
+impl LinkedModuleGraph {
+    /// Returns the entry module's canonical URL.
+    pub fn entry_url(&self) -> &str {
+        &self.entry_url
+    }
+
+    /// Returns the number of linked modules.
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns whether the linked graph contains no modules.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// Looks up a linked module by canonical URL.
+    pub fn module(&self, canonical_url: &str) -> Option<&LinkedModuleEnvironment> {
+        self.modules.get(canonical_url)
+    }
+}
+
+/// Creates live binding relationships for a parsed module graph.
+///
+/// Namespace imports are unsupported until namespace objects are implemented.
+/// Linking does not evaluate module source.
+pub struct ModuleLinker;
+
+impl ModuleLinker {
+    /// Link all imports and exports in a module graph.
+    pub fn link(graph: &ModuleGraph) -> Result<LinkedModuleGraph, JsError> {
+        let mut local_cells: HashMap<String, HashMap<String, BindingRef>> = HashMap::new();
+        let mut default_cells: HashMap<String, BindingRef> = HashMap::new();
+
+        // Allocate every local cell before resolving imports. This permits
+        // circular module dependencies to refer to uninitialized declarations.
+        for record in graph.modules_in_load_order() {
+            let mut cells = HashMap::new();
+
+            for metadata in record.parsed_module().local_binding_metadata() {
+                cells.insert(
+                    metadata.name().to_owned(),
+                    Rc::new(RefCell::new(Binding {
+                        value: Value::Undefined,
+                        constant: metadata.is_constant(),
+                        initialized: false,
+                    })),
+                );
+            }
+
+            // Expressions and anonymous functions exported as default do not
+            // have a source-level local name, so they receive a synthetic cell.
+            let has_synthetic_default = record.parsed_module().exports().iter().any(|export| {
+                export.exported_name == "default"
+                    && export.from.is_none()
+                    && export.local_name.is_none()
+            });
+
+            if has_synthetic_default {
+                default_cells.insert(
+                    record.canonical_url().to_owned(),
+                    Rc::new(RefCell::new(Binding {
+                        value: Value::Undefined,
+                        constant: true,
+                        initialized: false,
+                    })),
+                );
+            }
+
+            local_cells.insert(record.canonical_url().to_owned(), cells);
+        }
+
+        let mut modules = HashMap::new();
+
+        // Construct the local views for every module first.
+        for record in graph.modules_in_load_order() {
+            let url = record.canonical_url();
+            let cells = local_cells.get(url).ok_or_else(|| {
+                JsError::Reference(format!("Missing local cells for module '{url}'"))
+            })?;
+
+            let locals = cells
+                .iter()
+                .map(|(name, binding)| {
+                    (
+                        name.clone(),
+                        LinkedBinding {
+                            binding: binding.clone(),
+                            read_only: false,
+                        },
+                    )
+                })
+                .collect();
+
+            let default_export_local_binding =
+                default_cells.get(url).map(|binding| LinkedBinding {
+                    binding: binding.clone(),
+                    read_only: false,
+                });
+
+            modules.insert(
+                url.to_owned(),
+                LinkedModuleEnvironment {
+                    canonical_url: url.to_owned(),
+                    locals,
+                    imports: HashMap::new(),
+                    exports: HashMap::new(),
+                    default_export_local_binding,
+                },
+            );
+        }
+
+        // Imported views point directly at the target module's binding cell.
+        for record in graph.modules_in_load_order() {
+            for import in record.parsed_module().imports() {
+                let dependency_url = find_linker_dependency(
+                    record,
+                    &import.specifier,
+                    &ModuleDependencyKind::Import,
+                )?;
+
+                for imported_binding in &import.bindings {
+                    let (local_name, imported_name) = match imported_binding {
+                        ModuleImportBinding::Default { local } => {
+                            (local.clone(), "default".to_owned())
+                        }
+                        ModuleImportBinding::Named { imported, local } => {
+                            (local.clone(), imported.clone())
+                        }
+                        ModuleImportBinding::Namespace { .. } => {
+                            return Err(JsError::Unsupported(
+                                "Namespace imports are not yet supported by the module linker"
+                                    .into(),
+                            ));
+                        }
+                    };
+
+                    let target = resolve_linker_binding(
+                        graph,
+                        &local_cells,
+                        &default_cells,
+                        &dependency_url,
+                        &imported_name,
+                        true,
+                    )?;
+
+                    let environment = modules.get_mut(record.canonical_url()).ok_or_else(|| {
+                        JsError::Reference(format!(
+                            "Missing linked environment for module '{}'",
+                            record.canonical_url()
+                        ))
+                    })?;
+
+                    environment.imports.insert(
+                        local_name,
+                        LinkedBinding {
+                            binding: target,
+                            read_only: true,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Local exports and re-exports also point to original binding cells.
+        for record in graph.modules_in_load_order() {
+            for export in record.parsed_module().exports() {
+                let target = if let Some(specifier) = &export.from {
+                    let dependency_url =
+                        find_linker_dependency(record, specifier, &ModuleDependencyKind::ReExport)?;
+
+                    let imported_name = export.local_name.as_deref().ok_or_else(|| {
+                        JsError::Syntax("Re-export is missing its source name".into())
+                    })?;
+
+                    resolve_linker_binding(
+                        graph,
+                        &local_cells,
+                        &default_cells,
+                        &dependency_url,
+                        imported_name,
+                        true,
+                    )?
+                } else if let Some(local_name) = &export.local_name {
+                    resolve_linker_binding(
+                        graph,
+                        &local_cells,
+                        &default_cells,
+                        record.canonical_url(),
+                        local_name,
+                        false,
+                    )?
+                } else {
+                    default_cells
+                        .get(record.canonical_url())
+                        .cloned()
+                        .ok_or_else(|| {
+                            JsError::Reference(format!(
+                                "Missing synthetic default binding for module '{}'",
+                                record.canonical_url()
+                            ))
+                        })?
+                };
+
+                let environment = modules.get_mut(record.canonical_url()).ok_or_else(|| {
+                    JsError::Reference(format!(
+                        "Missing linked environment for module '{}'",
+                        record.canonical_url()
+                    ))
+                })?;
+
+                environment.exports.insert(
+                    export.exported_name.clone(),
+                    LinkedBinding {
+                        binding: target,
+                        read_only: true,
+                    },
+                );
+            }
+        }
+
+        Ok(LinkedModuleGraph {
+            entry_url: graph.entry_url().to_owned(),
+            modules,
+        })
+    }
+}
+
+fn find_linker_dependency(
+    record: &ModuleRecord,
+    specifier: &str,
+    expected_kind: &ModuleDependencyKind,
+) -> Result<String, JsError> {
+    record
+        .dependencies()
+        .iter()
+        .find(|dependency| dependency.specifier == specifier && &dependency.kind == expected_kind)
+        .map(|dependency| dependency.resolved_url.clone())
+        .ok_or_else(|| {
+            JsError::Reference(format!(
+                "Missing resolved dependency '{specifier}' from module '{}'",
+                record.canonical_url()
+            ))
+        })
+}
+
+/// Resolve an export or local name to its original binding cell.
+///
+/// The iterative traversal avoids recursive Rust calls on long re-export chains.
+fn resolve_linker_binding(
+    graph: &ModuleGraph,
+    local_cells: &HashMap<String, HashMap<String, BindingRef>>,
+    default_cells: &HashMap<String, BindingRef>,
+    start_url: &str,
+    start_name: &str,
+    start_as_export: bool,
+) -> Result<BindingRef, JsError> {
+    let mut current_url = start_url.to_owned();
+    let mut current_name = start_name.to_owned();
+    let mut resolving_export = start_as_export;
+    let mut visited: HashSet<(String, String, bool)> = HashSet::new();
+
+    loop {
+        if !visited.insert((current_url.clone(), current_name.clone(), resolving_export)) {
+            return Err(JsError::Reference(format!(
+                "Circular module binding resolution for '{current_name}' in '{current_url}'"
+            )));
+        }
+
+        let record = graph.get(&current_url).ok_or_else(|| {
+            JsError::Reference(format!(
+                "Module '{current_url}' is not present in the module graph"
+            ))
+        })?;
+
+        if resolving_export {
+            let export = record
+                .parsed_module()
+                .exports()
+                .iter()
+                .find(|export| export.exported_name == current_name)
+                .ok_or_else(|| {
+                    JsError::Reference(format!(
+                        "Module '{current_url}' does not export '{current_name}'"
+                    ))
+                })?;
+
+            if let Some(specifier) = export.from.clone() {
+                let source_name = export.local_name.clone().ok_or_else(|| {
+                    JsError::Syntax("Re-export is missing its source name".into())
+                })?;
+
+                let next_url =
+                    find_linker_dependency(record, &specifier, &ModuleDependencyKind::ReExport)?;
+
+                current_url = next_url;
+                current_name = source_name;
+                resolving_export = true;
+                continue;
+            }
+
+            if let Some(local_name) = export.local_name.clone() {
+                current_name = local_name;
+                resolving_export = false;
+                continue;
+            }
+
+            return default_cells.get(&current_url).cloned().ok_or_else(|| {
+                JsError::Reference(format!(
+                    "Module '{current_url}' has no default binding cell"
+                ))
+            });
+        }
+
+        if let Some(binding) = local_cells
+            .get(&current_url)
+            .and_then(|bindings| bindings.get(&current_name))
+        {
+            return Ok(binding.clone());
+        }
+
+        // An exported local name may refer to an imported binding.
+        let imported = record.parsed_module().imports().iter().find_map(|import| {
+            import
+                .bindings
+                .iter()
+                .find(|binding| binding.local_name() == current_name)
+                .map(|binding| (import.specifier.clone(), binding.clone()))
+        });
+
+        let Some((specifier, imported_binding)) = imported else {
+            return Err(JsError::Reference(format!(
+                "Module '{current_url}' has no local or imported binding named '{current_name}'"
+            )));
+        };
+
+        let imported_name = match imported_binding {
+            ModuleImportBinding::Default { .. } => "default".to_owned(),
+            ModuleImportBinding::Named { imported, .. } => imported,
+            ModuleImportBinding::Namespace { .. } => {
+                return Err(JsError::Unsupported(
+                    "Namespace imports are not yet supported by the module linker".into(),
+                ));
+            }
+        };
+
+        current_url = find_linker_dependency(record, &specifier, &ModuleDependencyKind::Import)?;
+        current_name = imported_name;
+        resolving_export = true;
+    }
+}
+
 fn resolve_module_dependency(
     resolver: &dyn ModuleResolver,
     referrer: &str,
@@ -1950,6 +2513,7 @@ fn resolve_module_dependency(
 struct Binding {
     value: Value,
     constant: bool,
+    initialized: bool,
 }
 
 enum Completion {
@@ -2068,6 +2632,8 @@ impl Runtime {
             Rc::new(RefCell::new(Binding {
                 value,
                 constant: true,
+
+                initialized: true,
             })),
         );
 
@@ -2114,6 +2680,8 @@ impl Runtime {
             Rc::new(RefCell::new(Binding {
                 value,
                 constant: true,
+
+                initialized: true,
             })),
         );
 
@@ -2147,6 +2715,8 @@ impl Runtime {
             Rc::new(RefCell::new(Binding {
                 value: Value::HostObject(object),
                 constant: true,
+
+                initialized: true,
             })),
         );
 
@@ -2179,7 +2749,11 @@ impl Runtime {
 
         target.insert(
             name.to_owned(),
-            Rc::new(RefCell::new(Binding { value, constant })),
+            Rc::new(RefCell::new(Binding {
+                value,
+                constant,
+                initialized: true,
+            })),
         );
 
         Ok(())
@@ -2390,6 +2964,8 @@ impl Runtime {
                     Rc::new(RefCell::new(Binding {
                         value,
                         constant: false,
+
+                        initialized: true,
                     })),
                 );
             }
@@ -2973,6 +3549,286 @@ mod tests {
                 ))),
             }
         }
+    }
+
+    #[test]
+    fn module_linker_enforces_initialization_and_const_rules() {
+        let entry = "https://example.test/main.js";
+        let resolver = MapModuleResolver::new(
+            &[(entry, "export let mutable = 1; export const fixed = 2;")],
+            &[],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let linked = graph.link().unwrap();
+        let environment = linked.module(entry).unwrap();
+
+        let mutable = environment.local_binding("mutable").unwrap();
+        let fixed = environment.local_binding("fixed").unwrap();
+        let exported_fixed = environment.exported_binding("fixed").unwrap();
+
+        assert!(!mutable.is_constant());
+        assert!(fixed.is_constant());
+
+        assert!(matches!(mutable.read(), Err(JsError::Reference(_))));
+        assert!(matches!(fixed.read(), Err(JsError::Reference(_))));
+
+        mutable.initialize(Value::Number(1.0)).unwrap();
+        fixed.initialize(Value::Number(2.0)).unwrap();
+
+        assert!(matches!(
+            mutable.initialize(Value::Number(8.0)),
+            Err(JsError::Type(_))
+        ));
+        assert!(matches!(
+            fixed.write(Value::Number(8.0)),
+            Err(JsError::Type(_))
+        ));
+        assert!(matches!(
+            exported_fixed.initialize(Value::Number(8.0)),
+            Err(JsError::Type(_))
+        ));
+
+        mutable.write(Value::Number(3.0)).unwrap();
+        assert_eq!(mutable.read().unwrap(), Value::Number(3.0));
+        assert_eq!(fixed.read().unwrap(), Value::Number(2.0));
+    }
+
+    #[test]
+    fn module_linker_shares_live_bindings_and_rejects_import_writes() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import { value as imported } from "./dep.js";
+                        export { imported as forwarded };
+                    "#,
+                ),
+                (dependency, "export let value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let linked = graph.link().unwrap();
+
+        let importer = linked.module(entry).unwrap();
+        let exporter = linked.module(dependency).unwrap();
+
+        let local = exporter.local_binding("value").unwrap();
+        let imported = importer.imported_binding("imported").unwrap();
+        let exported = exporter.exported_binding("value").unwrap();
+        let forwarded = importer.exported_binding("forwarded").unwrap();
+
+        assert!(local.same_cell_as(imported));
+        assert!(local.same_cell_as(exported));
+        assert!(local.same_cell_as(forwarded));
+
+        local.initialize(Value::Number(1.0)).unwrap();
+        assert_eq!(imported.read().unwrap(), Value::Number(1.0));
+
+        local.write(Value::Number(2.0)).unwrap();
+        assert_eq!(imported.read().unwrap(), Value::Number(2.0));
+        assert_eq!(forwarded.read().unwrap(), Value::Number(2.0));
+
+        assert!(imported.is_read_only());
+        assert!(matches!(
+            imported.write(Value::Number(3.0)),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn module_linker_resolves_reexport_chains_and_default_exports() {
+        let entry = "https://example.test/main.js";
+        let barrel = "https://example.test/barrel.js";
+        let middle = "https://example.test/middle.js";
+        let source = "https://example.test/source.js";
+        let default_module = "https://example.test/default.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    entry,
+                    r#"
+                        import { value as observed, defaultValue } from "./barrel.js";
+                        export { observed, defaultValue };
+                    "#,
+                ),
+                (
+                    barrel,
+                    r#"
+                        export { value } from "./middle.js";
+                        export { default as defaultValue } from "./default.js";
+                    "#,
+                ),
+                (middle, r#"export { value } from "./source.js";"#),
+                (source, "export const value = 17;"),
+                (default_module, "export default 23;"),
+            ],
+            &[
+                (entry, "./barrel.js", barrel),
+                (barrel, "./middle.js", middle),
+                (barrel, "./default.js", default_module),
+                (middle, "./source.js", source),
+            ],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+        let linked = graph.link().unwrap();
+
+        let source_env = linked.module(source).unwrap();
+        let default_env = linked.module(default_module).unwrap();
+        let importer = linked.module(entry).unwrap();
+
+        let source_local = source_env.local_binding("value").unwrap();
+        let default_local = default_env.default_export_local_binding().unwrap();
+        let imported_value = importer.imported_binding("observed").unwrap();
+        let imported_default = importer.imported_binding("defaultValue").unwrap();
+
+        assert!(source_local.same_cell_as(imported_value));
+        assert!(default_local.same_cell_as(imported_default));
+
+        source_local.initialize(Value::Number(17.0)).unwrap();
+        default_local.initialize(Value::Number(23.0)).unwrap();
+
+        assert_eq!(imported_value.read().unwrap(), Value::Number(17.0));
+        assert_eq!(imported_default.read().unwrap(), Value::Number(23.0));
+
+        assert!(
+            importer
+                .exported_binding("observed")
+                .unwrap()
+                .same_cell_as(source_local)
+        );
+        assert!(
+            importer
+                .exported_binding("defaultValue")
+                .unwrap()
+                .same_cell_as(default_local)
+        );
+    }
+
+    #[test]
+    fn module_linker_supports_circular_import_graphs() {
+        let first = "https://example.test/first.js";
+        let second = "https://example.test/second.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (
+                    first,
+                    r#"
+                        import { secondValue } from "./second.js";
+                        export let firstValue = 1;
+                    "#,
+                ),
+                (
+                    second,
+                    r#"
+                        import { firstValue } from "./first.js";
+                        export let secondValue = 2;
+                    "#,
+                ),
+            ],
+            &[
+                (first, "./second.js", second),
+                (second, "./first.js", first),
+            ],
+        );
+
+        let graph = ModuleGraph::build(first, &resolver).unwrap();
+        let linked = graph.link().unwrap();
+
+        let first_env = linked.module(first).unwrap();
+        let second_env = linked.module(second).unwrap();
+
+        let first_local = first_env.local_binding("firstValue").unwrap();
+        let second_local = second_env.local_binding("secondValue").unwrap();
+
+        assert!(first_local.same_cell_as(second_env.imported_binding("firstValue").unwrap()));
+        assert!(second_local.same_cell_as(first_env.imported_binding("secondValue").unwrap()));
+
+        first_local.initialize(Value::Number(1.0)).unwrap();
+        second_local.initialize(Value::Number(2.0)).unwrap();
+
+        assert_eq!(
+            second_env
+                .imported_binding("firstValue")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            first_env
+                .imported_binding("secondValue")
+                .unwrap()
+                .read()
+                .unwrap(),
+            Value::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn module_linker_rejects_imports_of_missing_exports() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (entry, r#"import { absent } from "./dep.js";"#),
+                (dependency, "export const present = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+
+        assert!(matches!(graph.link(), Err(JsError::Reference(_))));
+    }
+
+    #[test]
+    fn module_linker_rejects_unresolvable_circular_reexports() {
+        let first = "https://example.test/first.js";
+        let second = "https://example.test/second.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (first, r#"export { value } from "./second.js";"#),
+                (second, r#"export { value } from "./first.js";"#),
+            ],
+            &[
+                (first, "./second.js", second),
+                (second, "./first.js", first),
+            ],
+        );
+
+        let graph = ModuleGraph::build(first, &resolver).unwrap();
+
+        assert!(matches!(graph.link(), Err(JsError::Reference(_))));
+    }
+
+    #[test]
+    fn module_linker_reports_namespace_imports_as_unsupported() {
+        let entry = "https://example.test/main.js";
+        let dependency = "https://example.test/dep.js";
+
+        let resolver = MapModuleResolver::new(
+            &[
+                (entry, r#"import * as namespace from "./dep.js";"#),
+                (dependency, "export const value = 1;"),
+            ],
+            &[(entry, "./dep.js", dependency)],
+        );
+
+        let graph = ModuleGraph::build(entry, &resolver).unwrap();
+
+        assert!(matches!(graph.link(), Err(JsError::Unsupported(_))));
     }
 
     #[test]
