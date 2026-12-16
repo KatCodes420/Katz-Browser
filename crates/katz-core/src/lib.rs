@@ -1230,6 +1230,7 @@ impl KatzEngine {
 
         let mut runtime = JsRuntime::new();
         runtime.register_host_object("document", document_host)?;
+        runtime.register_host_object("navigator", Rc::new(NavigatorHost))?;
 
         Ok(KatzDomRuntime {
             runtime,
@@ -2415,6 +2416,308 @@ struct DomNode {
     id: NodeId,
 }
 
+/// Clone a parsed node into another Document. NodeIds are document-local,
+/// so nodes from fragment parsing must never be inserted directly.
+fn clone_node_into_document(
+    source: &Document,
+    destination: &mut Document,
+    source_id: NodeId,
+) -> Result<Option<NodeId>, JsError> {
+    let source_node = source
+        .get(source_id)
+        .ok_or_else(|| JsError::Type("Invalid parsed fragment node".into()))?;
+
+    let kind = source_node.kind().clone();
+    let children = source_node.children().to_vec();
+    let template_contents = source_node.template_contents();
+
+    let clone_id = match kind {
+        NodeKind::Document | NodeKind::DocumentType { .. } => return Ok(None),
+
+        NodeKind::DocumentFragment => destination.create_document_fragment(),
+
+        NodeKind::Element(element) => destination.create_element_in_namespace(
+            element.namespace,
+            element.tag_name,
+            element.attributes,
+        ),
+
+        NodeKind::Text(value) => destination.create_text(value),
+        NodeKind::Comment(value) => destination.create_comment(value),
+
+        NodeKind::ProcessingInstruction { target, data } => {
+            destination.create_processing_instruction(target, data)
+        }
+    };
+
+    for child_id in children {
+        if let Some(cloned_child) = clone_node_into_document(source, destination, child_id)? {
+            destination
+                .insert_node_before(clone_id, cloned_child, None)
+                .map_err(dom_error)?;
+        }
+    }
+
+    // HTML template children belong to a separate contents fragment.
+    if let Some(source_contents) = template_contents {
+        let source_children = source
+            .get(source_contents)
+            .ok_or_else(|| JsError::Type("Invalid template contents".into()))?
+            .children()
+            .to_vec();
+
+        let destination_contents = destination
+            .get(clone_id)
+            .and_then(|node| node.template_contents())
+            .ok_or_else(|| JsError::Type("Cloned template has no contents".into()))?;
+
+        for source_child in source_children {
+            if let Some(cloned_child) = clone_node_into_document(source, destination, source_child)?
+            {
+                destination
+                    .insert_node_before(destination_contents, cloned_child, None)
+                    .map_err(dom_error)?;
+            }
+        }
+    }
+
+    Ok(Some(clone_id))
+}
+
+/// Implements Element.insertAdjacentHTML(). Fragment-parsed scripts are
+/// marked as already started: insertAdjacentHTML must not execute them.
+fn insert_adjacent_html(
+    environment: &Rc<DomEnvironment>,
+    target_id: NodeId,
+    position: &str,
+    markup: &str,
+) -> Result<(), JsError> {
+    let position = position.trim().to_ascii_lowercase();
+
+    let (parent_id, reference_id, namespace, context_tag) = {
+        let document = borrow_document(environment)?;
+
+        let target = document
+            .get(target_id)
+            .ok_or_else(|| JsError::Type("Invalid insertAdjacentHTML target".into()))?;
+
+        let target_element = target
+            .element()
+            .ok_or_else(|| JsError::Type("insertAdjacentHTML requires an Element".into()))?;
+
+        match position.as_str() {
+            "afterbegin" => (
+                target_id,
+                target.children().first().copied(),
+                target_element.namespace,
+                target_element.tag_name.clone(),
+            ),
+
+            "beforeend" => (
+                target_id,
+                None,
+                target_element.namespace,
+                target_element.tag_name.clone(),
+            ),
+
+            "beforebegin" | "afterend" => {
+                let Some(parent_id) = target.parent() else {
+                    // Outer positions on a detached element do nothing.
+                    return Ok(());
+                };
+
+                let parent = document
+                    .get(parent_id)
+                    .ok_or_else(|| JsError::Type("Invalid insertion parent".into()))?;
+
+                let reference = if position == "beforebegin" {
+                    Some(target_id)
+                } else {
+                    let siblings = parent.children();
+                    let index =
+                        siblings
+                            .iter()
+                            .position(|id| *id == target_id)
+                            .ok_or_else(|| {
+                                JsError::Type("Target is detached from its parent".into())
+                            })?;
+
+                    siblings.get(index + 1).copied()
+                };
+
+                let (namespace, context_tag) = match parent.element() {
+                    Some(element) => (element.namespace, element.tag_name.clone()),
+                    None => (ElementNamespace::Html, "body".to_owned()),
+                };
+
+                (parent_id, reference, namespace, context_tag)
+            }
+
+            _ => {
+                return Err(JsError::Type(
+                    "insertAdjacentHTML position must be beforebegin, afterbegin, beforeend, or afterend"
+                        .into(),
+                ));
+            }
+        }
+    };
+
+    let parsed = katz_html::parse_fragment_in_namespace_with_scripting(
+        markup,
+        namespace,
+        &context_tag,
+        environment.scripting_enabled,
+    );
+
+    let parsed_root = parsed.root();
+    let parsed_children = parsed
+        .get(parsed_root)
+        .ok_or_else(|| JsError::Type("Invalid parsed fragment root".into()))?
+        .children()
+        .to_vec();
+
+    // Clone the fragment into the active page's document. The fragment
+    // parser owns a separate Document and its NodeIds cannot be reused.
+    let cloned_children = {
+        let mut destination = borrow_document_mut(environment)?;
+        let mut clones = Vec::new();
+
+        for source_id in parsed_children {
+            if let Some(clone_id) = clone_node_into_document(&parsed, &mut destination, source_id)?
+            {
+                clones.push(clone_id);
+            }
+        }
+
+        clones
+    };
+
+    // Scripts introduced by an HTML fragment insertion are inert, including
+    // if those same nodes are moved elsewhere later.
+    let inert_script_ids = {
+        let document = borrow_document(environment)?;
+
+        cloned_children
+            .iter()
+            .flat_map(|id| collect_html_script_nodes_in_subtree(&document, *id))
+            .collect::<Vec<_>>()
+    };
+
+    environment
+        .attempted_scripts
+        .borrow_mut()
+        .extend(inert_script_ids);
+
+    // Reusing the same reference preserves the source fragment's node order.
+    for child_id in cloned_children {
+        borrow_document_mut(environment)?
+            .insert_node_before(parent_id, child_id, reference_id)
+            .map_err(dom_error)?;
+    }
+
+    Ok(())
+}
+
+/// Implements ParentNode.prepend(). Non-Node arguments are converted to
+/// Text nodes; inserted script nodes use the normal dynamic-script path.
+fn prepend_dom_nodes(
+    environment: &Rc<DomEnvironment>,
+    parent_id: NodeId,
+    arguments: &[JsValue],
+    context: &mut CallContext<'_>,
+) -> Result<(), JsError> {
+    if arguments.is_empty() {
+        return Ok(());
+    }
+
+    let mut nodes = Vec::with_capacity(arguments.len());
+
+    for value in arguments {
+        let child_id = match value {
+            JsValue::HostObject(_) => node_id_from_value(value, environment)?,
+            _ => borrow_document_mut(environment)?.create_text(value.to_js_string()),
+        };
+
+        nodes.push(child_id);
+    }
+
+    let mut reference_id = {
+        let document = borrow_document(environment)?;
+        let parent = document
+            .get(parent_id)
+            .ok_or_else(|| JsError::Type("Invalid prepend parent".into()))?;
+
+        if !matches!(
+            parent.kind(),
+            NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+        ) {
+            return Err(JsError::Type(
+                "prepend parent cannot contain children".into(),
+            ));
+        }
+
+        parent.children().first().copied()
+    };
+
+    let script_ids = {
+        let document = borrow_document(environment)?;
+
+        nodes
+            .iter()
+            .flat_map(|id| collect_html_script_nodes_in_subtree(&document, *id))
+            .collect::<Vec<_>>()
+    };
+
+    for child_id in nodes {
+        // A DocumentFragment expands into its children during insertion.
+        // Snapshot those identities first because the fragment becomes empty.
+        let inserted_ids = {
+            let document = borrow_document(environment)?;
+            let child = document
+                .get(child_id)
+                .ok_or_else(|| JsError::Type("Invalid prepend child".into()))?;
+
+            if matches!(child.kind(), NodeKind::DocumentFragment) {
+                child.children().to_vec()
+            } else {
+                vec![child_id]
+            }
+        };
+
+        {
+            let mut document = borrow_document_mut(environment)?;
+            document
+                .insert_node_before(parent_id, child_id, reference_id)
+                .map_err(dom_error)?;
+        }
+
+        // Text insertion may merge a newly created Text node into its
+        // previous sibling. Find the last inserted node that still exists.
+        // If every inserted text node merged, keep the current reference.
+        let next_reference = {
+            let document = borrow_document(environment)?;
+            let parent = document
+                .get(parent_id)
+                .ok_or_else(|| JsError::Type("Invalid prepend parent".into()))?;
+
+            let children = parent.children();
+
+            inserted_ids
+                .iter()
+                .rev()
+                .find_map(|inserted_id| children.iter().position(|id| id == inserted_id))
+                .map(|index| children.get(index + 1).copied())
+        };
+
+        if let Some(next_reference) = next_reference {
+            reference_id = next_reference;
+        }
+    }
+
+    execute_dynamic_scripts(environment, &script_ids, context)?;
+    Ok(())
+}
+
 impl HostObject for DomNode {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -2463,6 +2766,14 @@ impl HostObject for DomNode {
             },
             "childNodes" => {
                 wrap_collection(&self.environment, self.id, CollectionQuery::ChildNodes)
+            }
+            "children"
+                if matches!(
+                    &kind,
+                    NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+                ) =>
+            {
+                wrap_collection(&self.environment, self.id, CollectionQuery::Children)
             }
             "nextSibling" => match sibling_id(&self.environment, self.id, true)? {
                 Some(id) => wrap_node(&self.environment, id),
@@ -2541,8 +2852,33 @@ impl HostObject for DomNode {
                 ))
             }
 
-            "id" | "className" if matches!(&kind, NodeKind::Element(_)) => {
-                let name = if property == "id" { "id" } else { "class" };
+            "querySelectorAll"
+                if matches!(
+                    &kind,
+                    NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+                ) =>
+            {
+                let environment = self.environment.clone();
+                let root = self.id;
+                Ok(JsValue::native_function(
+                    "querySelectorAll",
+                    move |arguments| {
+                        let selector = argument_string(arguments, 0, "querySelectorAll")?;
+                        let nodes = query_selector_node_ids(&environment, root, &selector)?;
+                        Ok(JsValue::HostObject(Rc::new(StaticDomNodeList {
+                            environment: environment.clone(),
+                            nodes,
+                        })))
+                    },
+                ))
+            }
+
+            "id" | "className" | "lang" if matches!(&kind, NodeKind::Element(_)) => {
+                let name = match property {
+                    "id" => "id",
+                    "className" => "class",
+                    _ => "lang",
+                };
                 Ok(JsValue::String(
                     read_attribute(&self.environment, self.id, name)?.unwrap_or_default(),
                 ))
@@ -2888,6 +3224,38 @@ impl HostObject for DomNode {
                     Ok(JsValue::Boolean(false))
                 }))
             }
+            "prepend"
+                if matches!(
+                    &kind,
+                    NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Element(_)
+                ) =>
+            {
+                let parent = (*self).clone();
+
+                Ok(JsValue::native_function_with_context(
+                    "prepend",
+                    move |arguments, context| {
+                        prepend_dom_nodes(&parent.environment, parent.id, arguments, context)?;
+
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "insertAdjacentHTML" if matches!(&kind, NodeKind::Element(_)) => {
+                let element = (*self).clone();
+
+                Ok(JsValue::native_function(
+                    "insertAdjacentHTML",
+                    move |arguments| {
+                        let position = argument_string(arguments, 0, "insertAdjacentHTML")?;
+                        let markup = argument_string(arguments, 1, "insertAdjacentHTML")?;
+
+                        insert_adjacent_html(&element.environment, element.id, &position, &markup)?;
+
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
             "appendChild" => {
                 let parent = (*self).clone();
                 Ok(JsValue::native_function_with_context(
@@ -3081,8 +3449,12 @@ impl HostObject for DomNode {
                     ))
                 }
             }
-            "id" | "className" => {
-                let name = if property == "id" { "id" } else { "class" };
+            "id" | "className" | "lang" => {
+                let name = match property {
+                    "id" => "id",
+                    "className" => "class",
+                    _ => "lang",
+                };
                 let mut document = borrow_document_mut(&self.environment)?;
                 let name = normalize_attribute_name(&document, self.id, name)?;
                 document
@@ -3093,6 +3465,33 @@ impl HostObject for DomNode {
                 "DOM property '{property}' is read-only or unavailable"
             ))),
         }
+    }
+}
+
+#[derive(Debug)]
+struct NavigatorHost;
+
+impl HostObject for NavigatorHost {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn get(&self, property: &str) -> Result<JsValue, JsError> {
+        match property {
+            "language" => Ok(JsValue::String("en-US".into())),
+            "languages" => JsValue::array(vec![
+                JsValue::String("en-US".into()),
+                JsValue::String("en".into()),
+            ]),
+            "onLine" => Ok(JsValue::Boolean(true)),
+            _ => Ok(JsValue::Undefined),
+        }
+    }
+
+    fn set(&self, property: &str, _value: JsValue) -> Result<(), JsError> {
+        Err(JsError::Type(format!(
+            "Navigator property '{property}' is read-only or unavailable"
+        )))
     }
 }
 
@@ -3517,6 +3916,7 @@ fn invoke_event_listeners(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CollectionQuery {
     ChildNodes,
+    Children,
     TagName(String),
     ClassName(Vec<String>),
 }
@@ -3582,6 +3982,266 @@ impl HostObject for DomCollection {
             "DOM collection property '{property}' is read-only"
         )))
     }
+
+    fn iterable_values(&self) -> Result<Option<Vec<JsValue>>, JsError> {
+        let ids = collection_node_ids(&self.environment, self.root, &self.query)?;
+        let values = ids
+            .into_iter()
+            .map(|id| wrap_node(&self.environment, id))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Some(values))
+    }
+}
+
+/// A querySelectorAll result is a snapshot, not a live DOM collection.
+#[derive(Debug, Clone)]
+struct StaticDomNodeList {
+    environment: Rc<DomEnvironment>,
+    nodes: Vec<NodeId>,
+}
+
+impl HostObject for StaticDomNodeList {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn get(&self, property: &str) -> Result<JsValue, JsError> {
+        match property {
+            "length" => Ok(JsValue::Number(self.nodes.len() as f64)),
+            "item" => {
+                let list = self.clone();
+                Ok(JsValue::native_function("item", move |arguments| {
+                    let Some(index) = optional_index_argument(arguments)? else {
+                        return Ok(JsValue::Null);
+                    };
+
+                    match list.nodes.get(index).copied() {
+                        Some(id) => wrap_node(&list.environment, id),
+                        None => Ok(JsValue::Null),
+                    }
+                }))
+            }
+            _ => {
+                let Ok(index) = property.parse::<usize>() else {
+                    return Ok(JsValue::Undefined);
+                };
+
+                if index.to_string() != property {
+                    return Ok(JsValue::Undefined);
+                }
+
+                match self.nodes.get(index).copied() {
+                    Some(id) => wrap_node(&self.environment, id),
+                    None => Ok(JsValue::Undefined),
+                }
+            }
+        }
+    }
+
+    fn set(&self, property: &str, _value: JsValue) -> Result<(), JsError> {
+        Err(JsError::Type(format!(
+            "NodeList property '{property}' is read-only"
+        )))
+    }
+
+    fn iterable_values(&self) -> Result<Option<Vec<JsValue>>, JsError> {
+        let values = self
+            .nodes
+            .iter()
+            .copied()
+            .map(|id| wrap_node(&self.environment, id))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Some(values))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SimpleSelector {
+    tag_name: Option<String>,
+    ids: Vec<String>,
+    classes: Vec<String>,
+}
+
+fn selector_name_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'-')
+}
+
+fn selector_name_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn consume_selector_name(bytes: &[u8], position: &mut usize) -> Option<String> {
+    let start = *position;
+    let first = *bytes.get(*position)?;
+
+    if !selector_name_start(first) {
+        return None;
+    }
+
+    *position += 1;
+
+    while bytes
+        .get(*position)
+        .copied()
+        .is_some_and(selector_name_continue)
+    {
+        *position += 1;
+    }
+
+    String::from_utf8(bytes[start..*position].to_vec()).ok()
+}
+
+/// Supports simple type, universal, ID, and class selectors, including
+/// compounds and comma-separated lists. Combinators and pseudo-selectors
+/// are rejected rather than being interpreted incorrectly.
+fn parse_simple_selector_list(selector: &str) -> Result<Vec<SimpleSelector>, JsError> {
+    let invalid = || JsError::Type(format!("Invalid or unsupported CSS selector: '{selector}'"));
+
+    if selector.trim().is_empty() {
+        return Err(invalid());
+    }
+
+    let mut selectors = Vec::new();
+
+    for part in selector.split(',') {
+        let part = part.trim();
+        let bytes = part.as_bytes();
+
+        if bytes.is_empty() {
+            return Err(invalid());
+        }
+
+        let mut position = 0;
+        let tag_name = if bytes[0] == b'*' {
+            position = 1;
+            Some("*".to_owned())
+        } else if selector_name_start(bytes[0]) {
+            Some(consume_selector_name(bytes, &mut position).ok_or_else(invalid)?)
+        } else {
+            None
+        };
+
+        let mut ids = Vec::new();
+        let mut classes = Vec::new();
+
+        while position < bytes.len() {
+            let marker = bytes[position];
+            position += 1;
+
+            let name = consume_selector_name(bytes, &mut position).ok_or_else(invalid)?;
+
+            match marker {
+                b'#' => ids.push(name),
+                b'.' => classes.push(name),
+                _ => return Err(invalid()),
+            }
+        }
+
+        if tag_name.is_none() && ids.is_empty() && classes.is_empty() {
+            return Err(invalid());
+        }
+
+        selectors.push(SimpleSelector {
+            tag_name,
+            ids,
+            classes,
+        });
+    }
+
+    Ok(selectors)
+}
+
+fn matches_simple_selector(
+    document: &Document,
+    id: NodeId,
+    selector: &SimpleSelector,
+) -> Result<bool, JsError> {
+    let Some(element) = document.get(id).and_then(|node| node.element()) else {
+        return Ok(false);
+    };
+
+    if let Some(tag_name) = &selector.tag_name {
+        if tag_name != "*" {
+            let matches_tag = if element.namespace == ElementNamespace::Html {
+                element.tag_name.eq_ignore_ascii_case(tag_name)
+            } else {
+                element.tag_name == *tag_name
+            };
+
+            if !matches_tag {
+                return Ok(false);
+            }
+        }
+    }
+
+    for expected_id in &selector.ids {
+        let actual_id = document.get_attribute(id, "id").map_err(dom_error)?;
+
+        if actual_id != Some(expected_id.as_str()) {
+            return Ok(false);
+        }
+    }
+
+    if !selector.classes.is_empty() {
+        let class_attribute = document
+            .get_attribute(id, "class")
+            .map_err(dom_error)?
+            .unwrap_or("");
+        let actual_classes = class_tokens(class_attribute);
+
+        if !selector
+            .classes
+            .iter()
+            .all(|expected| actual_classes.iter().any(|actual| actual == expected))
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+fn query_selector_node_ids(
+    environment: &Rc<DomEnvironment>,
+    root: NodeId,
+    selector: &str,
+) -> Result<Vec<NodeId>, JsError> {
+    let selectors = parse_simple_selector_list(selector)?;
+    let document = borrow_document(environment)?;
+
+    let root_node = document
+        .get(root)
+        .ok_or_else(|| JsError::Type("Invalid querySelectorAll root".into()))?;
+
+    // querySelectorAll searches descendants, not the root element itself.
+    let mut pending = root_node
+        .children()
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>();
+    let mut matches = Vec::new();
+
+    while let Some(id) = pending.pop() {
+        let node = document
+            .get(id)
+            .ok_or_else(|| JsError::Type("Invalid DOM descendant".into()))?;
+
+        if node.element().is_some() {
+            for candidate in &selectors {
+                if matches_simple_selector(&document, id, candidate)? {
+                    matches.push(id);
+                    break;
+                }
+            }
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    Ok(matches)
 }
 
 fn wrap_collection(
@@ -3654,8 +4314,21 @@ fn collection_node_ids(
         .get(root)
         .ok_or_else(|| JsError::Type("Invalid DOM collection root".into()))?;
 
-    if matches!(query, CollectionQuery::ChildNodes) {
-        return Ok(root_node.children().to_vec());
+    match query {
+        CollectionQuery::ChildNodes => return Ok(root_node.children().to_vec()),
+        CollectionQuery::Children => {
+            return Ok(root_node
+                .children()
+                .iter()
+                .copied()
+                .filter(|id| {
+                    document
+                        .get(*id)
+                        .is_some_and(|node| node.element().is_some())
+                })
+                .collect());
+        }
+        CollectionQuery::TagName(_) | CollectionQuery::ClassName(_) => {}
     }
 
     let mut pending = root_node
@@ -3672,7 +4345,7 @@ fn collection_node_ids(
             .ok_or_else(|| JsError::Type("Invalid DOM collection child".into()))?;
 
         let matched = match query {
-            CollectionQuery::ChildNodes => false,
+            CollectionQuery::ChildNodes | CollectionQuery::Children => false,
             CollectionQuery::TagName(wanted) => node.element().is_some_and(|element| {
                 wanted == "*"
                     || if element.namespace == ElementNamespace::Html {
@@ -7335,6 +8008,159 @@ mod tests {
             document.get_attribute(paragraph, "class").unwrap(),
             Some("welcome")
         );
+    }
+
+    #[test]
+    fn query_selector_all_returns_static_iterable_results_and_lang_reflects_attribute() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><main>\
+                 <p id='welcome' class='welcome featured'>Hello</p>\
+                 <p id='other'>Other</p>\
+                 </main></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let matches = document.querySelectorAll("p.welcome, p#other");
+                let first = matches[0];
+                first.lang = "en";
+                document.body.appendChild(document.createElement("p"));
+                let copied = [...matches];
+
+                matches.length == 2
+                    && matches.item(0) == first
+                    && copied.length == 2
+                    && copied[1].id == "other"
+                    && first.lang == "en"
+                    && first.getAttribute("lang") == "en";
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn query_selector_all_rejects_unsupported_combinators() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        assert!(matches!(
+            browser.evaluate(r#"document.querySelectorAll("main > p")"#),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn prepend_expands_document_fragments_and_preserves_text_argument_order() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime("<html><body></body></html>")
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.createElement("main");
+                let existing = document.createElement("u");
+                host.appendChild(existing);
+                document.body.appendChild(host);
+
+                let fragment = document.createDocumentFragment();
+                let first = document.createElement("i");
+                let second = document.createElement("b");
+                fragment.appendChild(first);
+                fragment.appendChild(second);
+
+                host.prepend(fragment, "x", "y");
+
+                host.childNodes.length == 5
+                    && host.childNodes[0] == first
+                    && host.childNodes[1] == second
+                    && host.childNodes[2].nodeType == 3
+                    && host.childNodes[2].textContent == "x"
+                    && host.childNodes[3].nodeType == 3
+                    && host.childNodes[3].textContent == "y"
+                    && host.childNodes[4] == existing
+                    && fragment.childNodes.length == 0;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn insert_adjacent_html_supports_all_positions_and_prepend_preserves_order() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime(
+                "<html><body><div id='box'><i id='first'>one</i></div></body></html>",
+            )
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let box = document.getElementById("box");
+
+                box.insertAdjacentHTML("afterbegin", "<b id='top'>top</b>");
+                box.insertAdjacentHTML("beforeend", "<b id='bottom'>bottom</b>");
+
+                let top = document.getElementById("top");
+                top.insertAdjacentHTML("beforebegin", "<em id='before'>before</em>");
+                top.insertAdjacentHTML("afterend", "<em id='after'>after</em>");
+
+                let strong = document.createElement("strong");
+                strong.textContent = "strong";
+                box.prepend("start", strong);
+
+                box.children.length == 6
+                    && box.firstChild.textContent == "start"
+                    && box.childNodes[1] == strong
+                    && box.children[0] == strong
+                    && box.children[1].id == "before"
+                    && box.children[2].id == "top"
+                    && box.children[3].id == "after"
+                    && box.children[4].id == "first"
+                    && box.children[5].id == "bottom"
+                    && box.textContent == "startstrongbeforetopafteronebottom";
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn insert_adjacent_html_scripts_remain_inert_after_being_moved() {
+        let engine = KatzEngine::new();
+        let mut browser = engine
+            .parse_html_runtime("<html><body><div id='host'></div></body></html>")
+            .unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let host = document.getElementById("host");
+                host.insertAdjacentHTML(
+                    "beforeend",
+                    "<script>document.body.setAttribute('inert-ran', 'yes')</script>"
+                );
+
+                let insertedScript = host.firstChild;
+                document.body.appendChild(insertedScript);
+
+                document.body.getAttribute("inert-ran") == null;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
     }
 
     #[test]

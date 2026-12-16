@@ -20,6 +20,9 @@ type ContextHostCallback = dyn for<'a> Fn(&[Value], &mut CallContext<'a>) -> Res
 enum NativeFunctionKind {
     ArrayPush(Rc<ArrayValue>),
     ArrayPop(Rc<ArrayValue>),
+    ArraySome(Rc<ArrayValue>),
+    ArrayFind(Rc<ArrayValue>),
+    StringSplit(String),
     Host(Rc<HostCallback>),
     HostWithContext(Rc<ContextHostCallback>),
 }
@@ -68,6 +71,11 @@ pub trait HostObject: std::fmt::Debug + std::any::Any {
     fn as_any(&self) -> &dyn std::any::Any;
     fn get(&self, property: &str) -> Result<Value, JsError>;
     fn set(&self, property: &str, value: Value) -> Result<(), JsError>;
+
+    /// Return values exposed by this object to array spread, if iterable.
+    fn iterable_values(&self) -> Result<Option<Vec<Value>>, JsError> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +113,18 @@ impl PartialEq for Value {
 }
 
 impl Value {
+    /// Construct a JavaScript array from host-provided values.
+    pub fn array(elements: Vec<Value>) -> Result<Self, JsError> {
+        if elements.len() > MAX_ARRAY_LENGTH {
+            return Err(JsError::LimitExceeded("array length"));
+        }
+
+        Ok(Self::Array(Rc::new(ArrayValue {
+            elements: RefCell::new(elements),
+            properties: RefCell::new(HashMap::new()),
+        })))
+    }
+
     /// Creates a native function backed by trusted embedding code.
     pub fn native_function<F>(name: impl Into<String>, callback: F) -> Self
     where
@@ -271,6 +291,7 @@ enum Token {
     Identifier(String),
     Let,
     Const,
+    Var,
     True,
     False,
     Null,
@@ -289,6 +310,8 @@ enum Token {
     RightBrace,
     Colon,
     Dot,
+    Ellipsis,
+    Arrow,
     Plus,
     Minus,
     Star,
@@ -430,6 +453,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, JsError> {
             tokens.push(match name.as_str() {
                 "let" => Token::Let,
                 "const" => Token::Const,
+                "var" => Token::Var,
                 "true" => Token::True,
                 "false" => Token::False,
                 "null" => Token::Null,
@@ -446,7 +470,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, JsError> {
 
         let remaining = &chars[index..];
 
-        let (token, width) = if remaining.starts_with(&['=', '=', '=']) {
+        let (token, width) = if remaining.starts_with(&['.', '.', '.']) {
+            (Token::Ellipsis, 3)
+        } else if remaining.starts_with(&['=', '>']) {
+            (Token::Arrow, 2)
+        } else if remaining.starts_with(&['=', '=', '=']) {
             (Token::StrictEqual, 3)
         } else if remaining.starts_with(&['!', '=', '=']) {
             (Token::StrictNotEqual, 3)
@@ -504,6 +532,7 @@ enum Expr {
     Variable(String),
     Object(Vec<(String, Expr)>),
     Array(Vec<Expr>),
+    Spread(Box<Expr>),
     Function(Option<String>, Vec<String>, Vec<Stmt>),
     Member(Box<Expr>, String),
     ComputedMember(Box<Expr>, Box<Expr>),
@@ -517,6 +546,7 @@ enum Expr {
 enum Stmt {
     Expression(Expr),
     Declaration(String, Expr, bool),
+    VarDeclaration(Vec<(String, Option<Expr>)>),
     Block(Vec<Stmt>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
@@ -741,6 +771,7 @@ impl Parser {
             }
             Token::String(name) => Ok((name, false)),
             Token::Let => Ok(("let".into(), false)),
+            Token::Var => Ok(("var".into(), false)),
             Token::Const => Ok(("const".into(), false)),
             Token::True => Ok(("true".into(), false)),
             Token::False => Ok(("false".into(), false)),
@@ -825,6 +856,18 @@ impl Parser {
                             name,
                             *constant,
                         )?;
+                    }
+                    Stmt::VarDeclaration(declarations) => {
+                        for (name, _) in declarations {
+                            if !local_bindings.iter().any(|existing| existing == name) {
+                                register_module_local_binding(
+                                    &mut local_bindings,
+                                    &mut local_binding_metadata,
+                                    name,
+                                    false,
+                                )?;
+                            }
+                        }
                     }
                     Stmt::FunctionDeclaration(name, _, _) => {
                         register_module_local_binding(
@@ -1176,6 +1219,46 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Stmt, JsError> {
         match self.current() {
+            Token::Var => {
+                self.advance();
+                let mut declarations = Vec::new();
+
+                loop {
+                    let name = match self.advance() {
+                        Token::Identifier(name) => name,
+                        other => {
+                            return Err(JsError::Syntax(format!(
+                                "Expected variable name after 'var', found {other:?}"
+                            )));
+                        }
+                    };
+
+                    let initializer = if *self.current() == Token::Assign {
+                        self.advance();
+                        Some(self.expression()?)
+                    } else {
+                        None
+                    };
+
+                    declarations.push((name, initializer));
+
+                    if declarations.len() > 255 {
+                        return Err(JsError::LimitExceeded("variable declarations"));
+                    }
+
+                    if *self.current() != Token::Comma {
+                        break;
+                    }
+                    self.advance();
+                }
+
+                if *self.current() == Token::Semicolon {
+                    self.advance();
+                }
+
+                Ok(Stmt::VarDeclaration(declarations))
+            }
+
             Token::Let | Token::Const => {
                 let constant = self.advance() == Token::Const;
 
@@ -1497,6 +1580,7 @@ impl Parser {
                 Token::Undefined => "undefined".into(),
                 Token::Let => "let".into(),
                 Token::Const => "const".into(),
+                Token::Var => "var".into(),
                 Token::If => "if".into(),
                 Token::Else => "else".into(),
                 Token::While => "while".into(),
@@ -1540,7 +1624,14 @@ impl Parser {
                 return Err(JsError::Syntax("Unterminated array literal".into()));
             }
 
-            elements.push(self.expression()?);
+            let element = if *self.current() == Token::Ellipsis {
+                self.advance();
+                Expr::Spread(Box::new(self.expression()?))
+            } else {
+                self.expression()?
+            };
+
+            elements.push(element);
 
             if elements.len() > MAX_ARRAY_LENGTH {
                 return Err(JsError::LimitExceeded("array length"));
@@ -1612,6 +1703,82 @@ impl Parser {
         Ok(Expr::Function(name, parameters, body))
     }
 
+    fn is_parenthesized_arrow(&self) -> bool {
+        let mut cursor = self.position;
+
+        if self.tokens.get(cursor) == Some(&Token::RightParen) {
+            cursor += 1;
+        } else {
+            loop {
+                if !matches!(self.tokens.get(cursor), Some(Token::Identifier(_))) {
+                    return false;
+                }
+
+                cursor += 1;
+
+                match self.tokens.get(cursor) {
+                    Some(Token::Comma) => cursor += 1,
+                    Some(Token::RightParen) => {
+                        cursor += 1;
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        self.tokens.get(cursor) == Some(&Token::Arrow)
+    }
+
+    fn arrow_parameters(&mut self) -> Result<Vec<String>, JsError> {
+        let mut parameters = Vec::new();
+
+        if *self.current() != Token::RightParen {
+            loop {
+                let parameter = match self.advance() {
+                    Token::Identifier(name) => name,
+                    other => {
+                        return Err(JsError::Syntax(format!(
+                            "Expected arrow parameter, found {other:?}"
+                        )));
+                    }
+                };
+
+                if parameters.contains(&parameter) {
+                    return Err(JsError::Syntax(format!(
+                        "Duplicate arrow parameter: {parameter}"
+                    )));
+                }
+
+                parameters.push(parameter);
+
+                if parameters.len() > 255 {
+                    return Err(JsError::LimitExceeded("function parameters"));
+                }
+
+                if *self.current() != Token::Comma {
+                    break;
+                }
+                self.advance();
+            }
+        }
+
+        self.consume(Token::RightParen)?;
+        Ok(parameters)
+    }
+
+    fn arrow_function(&mut self, parameters: Vec<String>) -> Result<Expr, JsError> {
+        self.consume(Token::Arrow)?;
+
+        let body = if *self.current() == Token::LeftBrace {
+            self.block_contents()?
+        } else {
+            vec![Stmt::Return(Some(self.assignment()?))]
+        };
+
+        Ok(Expr::Function(None, parameters, body))
+    }
+
     fn primary(&mut self) -> Result<Expr, JsError> {
         match self.advance() {
             Token::Number(value) => Ok(Expr::Literal(Value::Number(value))),
@@ -1620,13 +1787,24 @@ impl Parser {
             Token::False => Ok(Expr::Literal(Value::Boolean(false))),
             Token::Null => Ok(Expr::Literal(Value::Null)),
             Token::Undefined => Ok(Expr::Literal(Value::Undefined)),
-            Token::Identifier(name) => Ok(Expr::Variable(name)),
+            Token::Identifier(name) => {
+                if *self.current() == Token::Arrow {
+                    self.arrow_function(vec![name])
+                } else {
+                    Ok(Expr::Variable(name))
+                }
+            }
             Token::Function => self.function_expression(),
 
             Token::LeftParen => {
-                let expression = self.expression()?;
-                self.consume(Token::RightParen)?;
-                Ok(expression)
+                if self.is_parenthesized_arrow() {
+                    let parameters = self.arrow_parameters()?;
+                    self.arrow_function(parameters)
+                } else {
+                    let expression = self.expression()?;
+                    self.consume(Token::RightParen)?;
+                    Ok(expression)
+                }
             }
 
             Token::LeftBrace => self.object_literal(),
@@ -1730,7 +1908,7 @@ fn contains_module_level_return(statement: &Stmt) -> bool {
         // A function declaration establishes a new function boundary.
         Stmt::FunctionDeclaration(_, _, _) => false,
         // Return statements inside function expressions are also separate.
-        Stmt::Expression(_) | Stmt::Declaration(_, _, _) => false,
+        Stmt::Expression(_) | Stmt::Declaration(_, _, _) | Stmt::VarDeclaration(_) => false,
     }
 }
 
@@ -3111,6 +3289,44 @@ impl Runtime {
         Ok(())
     }
 
+    fn declare_var(&mut self, name: &str, value: Option<Value>) -> Result<(), JsError> {
+        // Initial implementation: reuse a binding in the current scope.
+        // Function-wide hoisting across nested blocks is not implemented yet.
+        let existing = if let Some(scope) = self.scopes.last() {
+            scope.get(name).cloned()
+        } else {
+            self.globals.get(name).map(|cell| BindingView {
+                cell: cell.clone(),
+                read_only: false,
+            })
+        };
+
+        if let Some(view) = existing {
+            if view.read_only {
+                return Err(JsError::Type(
+                    "Cannot redeclare an imported binding with var".into(),
+                ));
+            }
+
+            let mut binding = view.cell.borrow_mut();
+
+            if binding.constant {
+                return Err(JsError::Syntax(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
+
+            if let Some(value) = value {
+                binding.value = value;
+                binding.initialized = true;
+            }
+
+            return Ok(());
+        }
+
+        self.declare(name, value.unwrap_or(Value::Undefined), false)
+    }
+
     fn find_binding(&self, name: &str) -> Option<BindingView> {
         self.scopes
             .iter()
@@ -3432,6 +3648,19 @@ impl Runtime {
                 Ok(Completion::Normal(value))
             }
 
+            Stmt::VarDeclaration(declarations) => {
+                for (name, initializer) in declarations {
+                    let value = match initializer {
+                        Some(expression) => Some(self.eval(expression, budget)?),
+                        None => None,
+                    };
+
+                    self.declare_var(name, value)?;
+                }
+
+                Ok(Completion::Normal(Value::Undefined))
+            }
+
             Stmt::Block(statements) => {
                 if self.scopes.len() >= self.scope_depth_limit {
                     return Err(JsError::LimitExceeded("scope depth"));
@@ -3621,7 +3850,60 @@ impl Runtime {
                 let mut values = Vec::with_capacity(elements.len());
 
                 for expression in elements {
-                    values.push(self.eval(expression, budget)?);
+                    match expression {
+                        Expr::Spread(spread_expression) => {
+                            match self.eval(spread_expression, budget)? {
+                                Value::Array(array) => {
+                                    let spread_values = array.elements.borrow();
+                                    if values.len().saturating_add(spread_values.len())
+                                        > MAX_ARRAY_LENGTH
+                                    {
+                                        return Err(JsError::LimitExceeded("array length"));
+                                    }
+                                    values.extend(spread_values.iter().cloned());
+                                }
+                                Value::String(string) => {
+                                    let remaining = MAX_ARRAY_LENGTH.saturating_sub(values.len());
+                                    if string.chars().count() > remaining {
+                                        return Err(JsError::LimitExceeded("array length"));
+                                    }
+                                    values.extend(
+                                        string
+                                            .chars()
+                                            .map(|character| Value::String(character.to_string())),
+                                    );
+                                }
+                                Value::HostObject(host) => {
+                                    let Some(spread_values) = host.iterable_values()? else {
+                                        return Err(JsError::Type(
+                                            "Host object is not iterable".into(),
+                                        ));
+                                    };
+
+                                    if values.len().saturating_add(spread_values.len())
+                                        > MAX_ARRAY_LENGTH
+                                    {
+                                        return Err(JsError::LimitExceeded("array length"));
+                                    }
+
+                                    values.extend(spread_values);
+                                }
+                                other => {
+                                    return Err(JsError::Type(format!(
+                                        "Value is not iterable: {}",
+                                        other.to_js_string()
+                                    )));
+                                }
+                            }
+                        }
+                        other => {
+                            values.push(self.eval(other, budget)?);
+                        }
+                    }
+
+                    if values.len() > MAX_ARRAY_LENGTH {
+                        return Err(JsError::LimitExceeded("array length"));
+                    }
                 }
 
                 Ok(Value::Array(Rc::new(ArrayValue {
@@ -3629,6 +3911,10 @@ impl Runtime {
                     properties: RefCell::new(HashMap::new()),
                 })))
             }
+
+            Expr::Spread(_) => Err(JsError::Syntax(
+                "Spread is only valid in array literals".into(),
+            )),
 
             Expr::Function(name, parameters, body) => Ok(Value::Function(Rc::new(FunctionValue {
                 name: name.clone().unwrap_or_default(),
@@ -3842,6 +4128,18 @@ fn get_property(object: &Value, property: &str) -> Result<Value, JsError> {
                         kind: NativeFunctionKind::ArrayPop(array.clone()),
                     })));
                 }
+                "some" => {
+                    return Ok(Value::NativeFunction(Rc::new(NativeFunctionValue {
+                        name: "some".into(),
+                        kind: NativeFunctionKind::ArraySome(array.clone()),
+                    })));
+                }
+                "find" => {
+                    return Ok(Value::NativeFunction(Rc::new(NativeFunctionValue {
+                        name: "find".into(),
+                        kind: NativeFunctionKind::ArrayFind(array.clone()),
+                    })));
+                }
                 _ => {}
             }
 
@@ -3860,6 +4158,13 @@ fn get_property(object: &Value, property: &str) -> Result<Value, JsError> {
         Value::HostObject(host) => host.get(property),
 
         Value::String(value) => {
+            if property == "split" {
+                return Ok(Value::NativeFunction(Rc::new(NativeFunctionValue {
+                    name: "split".into(),
+                    kind: NativeFunctionKind::StringSplit(value.clone()),
+                })));
+            }
+
             if property == "length" {
                 return Ok(Value::Number(value.chars().count() as f64));
             }
@@ -3993,6 +4298,46 @@ impl<'a> CallContext<'a> {
     }
 }
 
+fn call_array_predicate(
+    array: &Rc<ArrayValue>,
+    callback: &Value,
+    runtime: &mut Runtime,
+    budget: &mut usize,
+    find_value: bool,
+) -> Result<Value, JsError> {
+    let elements = array.elements.borrow().clone();
+
+    for (index, value) in elements.into_iter().enumerate() {
+        let arguments = vec![
+            value.clone(),
+            Value::Number(index as f64),
+            Value::Array(array.clone()),
+        ];
+
+        let result = match callback.clone() {
+            Value::Function(function) => runtime.call_function(function, arguments, budget)?,
+            Value::NativeFunction(function) => {
+                call_native_function(function, arguments, runtime, budget)?
+            }
+            _ => return Err(JsError::Type("Array callback is not callable".into())),
+        };
+
+        if result.is_truthy() {
+            return if find_value {
+                Ok(value)
+            } else {
+                Ok(Value::Boolean(true))
+            };
+        }
+    }
+
+    if find_value {
+        Ok(Value::Undefined)
+    } else {
+        Ok(Value::Boolean(false))
+    }
+}
+
 fn call_native_function(
     function: Rc<NativeFunctionValue>,
     arguments: Vec<Value>,
@@ -4016,6 +4361,40 @@ fn call_native_function(
             .borrow_mut()
             .pop()
             .unwrap_or(Value::Undefined)),
+        NativeFunctionKind::ArraySome(array) => {
+            let callback = arguments
+                .first()
+                .ok_or_else(|| JsError::Type("Array.some requires a callback".into()))?;
+            call_array_predicate(array, callback, runtime, budget, false)
+        }
+        NativeFunctionKind::ArrayFind(array) => {
+            let callback = arguments
+                .first()
+                .ok_or_else(|| JsError::Type("Array.find requires a callback".into()))?;
+            call_array_predicate(array, callback, runtime, budget, true)
+        }
+        NativeFunctionKind::StringSplit(string) => {
+            let parts = match arguments.first() {
+                None | Some(Value::Undefined) => vec![string.clone()],
+                Some(Value::String(separator)) if separator.is_empty() => string
+                    .chars()
+                    .map(|character| character.to_string())
+                    .collect(),
+                Some(separator) => string
+                    .split(&separator.to_js_string())
+                    .map(str::to_owned)
+                    .collect(),
+            };
+
+            if parts.len() > MAX_ARRAY_LENGTH {
+                return Err(JsError::LimitExceeded("array length"));
+            }
+
+            Ok(Value::Array(Rc::new(ArrayValue {
+                elements: RefCell::new(parts.into_iter().map(Value::String).collect()),
+                properties: RefCell::new(HashMap::new()),
+            })))
+        }
         NativeFunctionKind::Host(callback) => callback(&arguments),
         NativeFunctionKind::HostWithContext(callback) => {
             let mut context = CallContext { runtime, budget };
@@ -6427,5 +6806,109 @@ mod tests {
             ),
             Err(JsError::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn var_declarations_parse_multiple_bindings_and_optional_initializers() {
+        let tokens = super::tokenize("var B = document.body, P, p = 3;").unwrap();
+        let mut parser = super::Parser {
+            tokens,
+            position: 0,
+        };
+
+        let statements = parser.parse_program().unwrap();
+        assert_eq!(statements.len(), 1);
+
+        match &statements[0] {
+            super::Stmt::VarDeclaration(declarations) => {
+                assert_eq!(declarations.len(), 3);
+                assert_eq!(declarations[0].0, "B");
+                assert!(declarations[0].1.is_some());
+                assert_eq!(declarations[1].0, "P");
+                assert!(declarations[1].1.is_none());
+                assert_eq!(declarations[2].0, "p");
+                assert!(declarations[2].1.is_some());
+            }
+            other => panic!("Expected var declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrow_functions_support_identifier_and_parenthesized_parameters() {
+        let mut runtime = Runtime::new();
+
+        let value = runtime
+            .evaluate("var offset = 4; var add = (x, y) => x + y + offset; add(2, 3);")
+            .unwrap();
+        assert_eq!(value, Value::Number(9.0));
+
+        let value = runtime
+            .evaluate("var twice = x => { return x * 2; }; twice(5);")
+            .unwrap();
+        assert_eq!(value, Value::Number(10.0));
+
+        let value = runtime.evaluate("var empty = () => 7; empty();").unwrap();
+        assert_eq!(value, Value::Number(7.0));
+    }
+
+    #[test]
+    fn array_spread_expands_arrays_and_strings() {
+        let mut runtime = Runtime::new();
+
+        let value = runtime
+            .evaluate(
+                "var source = [1, 2, 3]; var copy = [0, ...source, 4];                  copy.length === 5 && copy[0] === 0 && copy[3] === 3 && copy[4] === 4;",
+            )
+            .unwrap();
+        assert_eq!(value, Value::Boolean(true));
+
+        let value = runtime
+            .evaluate("var letters = [...\"cat\"]; letters[1] === \"a\";")
+            .unwrap();
+        assert_eq!(value, Value::Boolean(true));
+    }
+
+    #[test]
+    fn array_some_and_find_execute_arrow_callbacks() {
+        let mut runtime = Runtime::new();
+
+        let value = runtime
+            .evaluate(
+                "var values = [1, 2, 3, 4];                  values.some(x => x === 3) && values.find(x => x > 2) === 3;",
+            )
+            .unwrap();
+        assert_eq!(value, Value::Boolean(true));
+    }
+
+    #[test]
+    fn array_callback_methods_reject_non_callable_arguments() {
+        let mut runtime = Runtime::new();
+
+        assert!(runtime.evaluate("[1, 2].some(3);").is_err());
+        assert!(runtime.evaluate("[1, 2].find();").is_err());
+    }
+
+    #[test]
+    fn string_split_supports_separators_and_empty_separator() {
+        let mut runtime = Runtime::new();
+
+        let value = runtime
+            .evaluate(
+                r#"var parts = "alpha-beta-gamma".split("-");                    parts.length === 3 && parts[1] === "beta" && parts[2] === "gamma";"#,
+            )
+            .unwrap();
+        assert_eq!(value, Value::Boolean(true));
+
+        let value = runtime
+            .evaluate(
+                r#"var letters = "cat".split("");                    letters.length === 3 && letters[0] === "c" && letters[2] === "t";"#,
+            )
+            .unwrap();
+        assert_eq!(value, Value::Boolean(true));
+
+        let value = runtime
+            .evaluate(r#"var whole = "cat".split(); whole.length === 1 && whole[0] === "cat";"#)
+            .unwrap();
+        assert_eq!(value, Value::Boolean(true));
     }
 }
