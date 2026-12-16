@@ -1236,10 +1236,15 @@ fn effective_document_base_url(
                     .iter()
                     .find(|attribute| attribute.name == "href")
                 {
-                    return Ok(fallback
+                    let resolved = fallback
                         .join(href.value.trim())
-                        .unwrap_or_else(|_| fallback.clone())
-                        .to_string());
+                        .unwrap_or_else(|_| fallback.clone());
+
+                    if matches!(resolved.scheme(), "data" | "javascript") {
+                        return Ok(fallback.to_string());
+                    }
+
+                    return Ok(resolved.to_string());
                 }
             }
         }
@@ -1328,7 +1333,7 @@ impl ImportMap {
         for record in resolved_module_set {
             other
                 .imports
-                .retain(|key, _| !scope_entry_matches_record(key, record));
+                .retain(|key, _| !key.starts_with(&record.specifier));
         }
 
         // Earlier mappings win when maps contain the same key.
@@ -4623,6 +4628,7 @@ mod tests {
                     "pkg/": "/new-pkg/",
                     "pkg-extra": "/pkg-extra.js",
                     "https://example.test/already/": "/would-change/",
+                    "https://example.test/already/file.js/child": "/would-change-child.js",
                     "lodash": "/new-lodash.js",
                     "unrelated": "/unrelated.js"
                 },
@@ -4655,12 +4661,17 @@ mod tests {
         existing.merge(later, &resolved);
 
         assert!(!existing.imports.contains_key("pkg"));
-        assert!(existing.imports.contains_key("pkg/"));
-        assert!(existing.imports.contains_key("pkg-extra"));
+        assert!(!existing.imports.contains_key("pkg/"));
+        assert!(!existing.imports.contains_key("pkg-extra"));
+        assert!(
+            existing
+                .imports
+                .contains_key("https://example.test/already/")
+        );
         assert!(
             !existing
                 .imports
-                .contains_key("https://example.test/already/")
+                .contains_key("https://example.test/already/file.js/child")
         );
         assert_eq!(
             existing.imports.get("lodash"),
@@ -4821,6 +4832,50 @@ mod tests {
             Some("https://example.test/assets/")
         );
         assert_eq!(requests[1].src, "https://example.test/assets/vendor/pkg.js");
+    }
+
+    #[test]
+    fn parser_external_module_rejects_invalid_first_base_href() {
+        for href in ["http://[", "data:text/html,unsafe", "javascript:alert(1)"] {
+            let engine = KatzEngine::new();
+            let (loader, requests) = fake_resource_loader([(
+                "./main.js".to_owned(),
+                fake_script_response("export const loaded = true;", "text/javascript"),
+            )]);
+
+            let html = format!(
+                r#"
+                <html><head>
+                    <base href="{href}">
+                    <base href="/ignored/">
+                </head><body>
+                    <script type="module" src="./main.js"></script>
+                </body></html>
+                "#
+            );
+
+            let mut browser = engine
+                .parse_html_runtime_with_resource_loader(
+                    &html,
+                    Some("https://example.test/index.html".to_owned()),
+                    loader,
+                )
+                .unwrap();
+
+            let report = browser.execute_inline_scripts().unwrap();
+
+            assert_eq!(report.discovered, 1, "href={href}");
+            assert_eq!(report.executed, 1, "href={href}");
+            assert!(report.errors.is_empty(), "href={href}: {:?}", report.errors);
+
+            let requests = requests.borrow();
+            assert_eq!(requests.len(), 1, "href={href}");
+            assert_eq!(
+                requests[0].base_url.as_deref(),
+                Some("https://example.test/index.html"),
+                "href={href}"
+            );
+        }
     }
 
     #[test]
