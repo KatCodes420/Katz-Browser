@@ -1,0 +1,23 @@
+[package]
+name = "katz-gui-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "main"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+katz-gui = { path = "../katz-gui" }
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+jni = "0.22.5"
+rustls-platform-verifier = "0.7.1"
+
+[lints]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

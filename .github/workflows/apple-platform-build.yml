@@ -1,0 +1,45 @@
+name: Apple platform builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apple-builds:
+    name: macOS and iOS target builds
+    runs-on: macos-26
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust and Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Build macOS Apple Silicon
+        run: cargo build --locked --release -p katz-gui --target aarch64-apple-darwin
+
+      - name: Build macOS Intel
+        run: cargo build --locked --release -p katz-gui --target x86_64-apple-darwin
+
+      - name: Build iOS device library
+        run: cargo build --locked --release -p katz-gui-ios --target aarch64-apple-ios
+
+      - name: Build iOS simulator library
+        run: cargo build --locked --release -p katz-gui-ios --target aarch64-apple-ios-sim
+
+      - name: Verify iOS static libraries and entry point
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            library="target/$target/release/libkatz_gui_ios.a"
+            test -f "$library"
+            xcrun nm -gU "$library" | grep -q 'start_winit_app'
+            echo "Verified $target: $library"
+          done

@@ -83,6 +83,21 @@ pub struct KeyboardEventData {
     pub meta_key: bool,
 }
 
+/// Mouse-specific data attached to a host-dispatched mouse event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseEventData {
+    pub client_x: f64,
+    pub client_y: f64,
+    /// Standard DOM button value; -1 means no changed button.
+    pub button: i16,
+    /// Standard DOM buttons bitmask.
+    pub buttons: u16,
+    pub shift_key: bool,
+    pub ctrl_key: bool,
+    pub alt_key: bool,
+    pub meta_key: bool,
+}
+
 #[derive(Debug)]
 struct DomEventState {
     event_type: String,
@@ -90,6 +105,7 @@ struct DomEventState {
     cancelable: bool,
     default_prevented: bool,
     keyboard: Option<KeyboardEventData>,
+    mouse: Option<MouseEventData>,
     initialized: bool,
     dispatching: bool,
     target: Option<NodeId>,
@@ -1102,7 +1118,7 @@ impl KatzDomRuntime {
         bubbles: bool,
         cancelable: bool,
     ) -> Result<bool, JsError> {
-        self.dispatch_event_with_keyboard(target, event_type, bubbles, cancelable, None)
+        self.dispatch_event_with_data(target, event_type, bubbles, cancelable, None, None)
     }
 
     /// Dispatch a trusted keyboard event with keyboard-specific properties.
@@ -1121,16 +1137,45 @@ impl KatzDomRuntime {
             ));
         }
 
-        self.dispatch_event_with_keyboard(target, event_type, true, true, Some(keyboard))
+        self.dispatch_event_with_data(target, event_type, true, true, Some(keyboard), None)
     }
 
-    fn dispatch_event_with_keyboard(
+    /// Dispatch a trusted mouse event with mouse-specific properties.
+    ///
+    /// Mouse events bubble and are cancelable. Returns false when a
+    /// listener calls preventDefault().
+    pub fn dispatch_mouse_event(
+        &mut self,
+        target: NodeId,
+        event_type: &str,
+        mouse: MouseEventData,
+    ) -> Result<bool, JsError> {
+        if !matches!(
+            event_type,
+            "mousedown"
+                | "mouseup"
+                | "mousemove"
+                | "click"
+                | "auxclick"
+                | "dblclick"
+                | "contextmenu"
+        ) {
+            return Err(JsError::Type(
+                "dispatch_mouse_event requires a supported mouse event type".into(),
+            ));
+        }
+
+        self.dispatch_event_with_data(target, event_type, true, true, None, Some(mouse))
+    }
+
+    fn dispatch_event_with_data(
         &mut self,
         target: NodeId,
         event_type: &str,
         bubbles: bool,
         cancelable: bool,
         keyboard: Option<KeyboardEventData>,
+        mouse: Option<MouseEventData>,
     ) -> Result<bool, JsError> {
         if event_type.is_empty() {
             return Err(JsError::Type(
@@ -1164,6 +1209,7 @@ impl KatzDomRuntime {
                     cancelable,
                     default_prevented: false,
                     keyboard: keyboard.clone(),
+                    mouse,
                     initialized: true,
                     dispatching: false,
                     target: None,
@@ -3184,6 +3230,7 @@ impl HostObject for DomNode {
                         cancelable: false,
                         default_prevented: false,
                         keyboard: None,
+                        mouse: None,
                         initialized: false,
                         dispatching: false,
                         target: None,
@@ -3691,12 +3738,56 @@ impl DomEvent {
             "key" => JsValue::String(keyboard.key.clone()),
             "code" => JsValue::String(keyboard.code.clone()),
             "repeat" => JsValue::Boolean(keyboard.repeat),
-            "shiftKey" => JsValue::Boolean(keyboard.shift_key),
-            "ctrlKey" => JsValue::Boolean(keyboard.ctrl_key),
-            "altKey" => JsValue::Boolean(keyboard.alt_key),
-            "metaKey" => JsValue::Boolean(keyboard.meta_key),
             _ => JsValue::Undefined,
         })
+    }
+
+    fn mouse_property(&self, property: &str) -> Result<JsValue, JsError> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+
+        let Some(mouse) = state.mouse.as_ref() else {
+            return Ok(JsValue::Undefined);
+        };
+
+        Ok(match property {
+            "clientX" => JsValue::Number(mouse.client_x),
+            "clientY" => JsValue::Number(mouse.client_y),
+            "button" => JsValue::Number(mouse.button as f64),
+            "buttons" => JsValue::Number(mouse.buttons as f64),
+            _ => JsValue::Undefined,
+        })
+    }
+
+    fn modifier_property(&self, property: &str) -> Result<JsValue, JsError> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+
+        let value = if let Some(keyboard) = state.keyboard.as_ref() {
+            match property {
+                "shiftKey" => keyboard.shift_key,
+                "ctrlKey" => keyboard.ctrl_key,
+                "altKey" => keyboard.alt_key,
+                "metaKey" => keyboard.meta_key,
+                _ => return Ok(JsValue::Undefined),
+            }
+        } else if let Some(mouse) = state.mouse.as_ref() {
+            match property {
+                "shiftKey" => mouse.shift_key,
+                "ctrlKey" => mouse.ctrl_key,
+                "altKey" => mouse.alt_key,
+                "metaKey" => mouse.meta_key,
+                _ => return Ok(JsValue::Undefined),
+            }
+        } else {
+            return Ok(JsValue::Undefined);
+        };
+
+        Ok(JsValue::Boolean(value))
     }
 }
 
@@ -3756,9 +3847,9 @@ impl HostObject for DomEvent {
                     None => Ok(JsValue::Null),
                 }
             }
-            "key" | "code" | "repeat" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" => {
-                self.keyboard_property(property)
-            }
+            "key" | "code" | "repeat" => self.keyboard_property(property),
+            "clientX" | "clientY" | "button" | "buttons" => self.mouse_property(property),
+            "shiftKey" | "ctrlKey" | "altKey" | "metaKey" => self.modifier_property(property),
             "preventDefault" => {
                 let state = self.state.clone();
                 Ok(JsValue::native_function(
@@ -3873,6 +3964,7 @@ fn dispatch_simple_dom_event(
         cancelable: false,
         default_prevented: false,
         keyboard: None,
+        mouse: None,
         initialized: true,
         dispatching: false,
         target: None,
@@ -5454,6 +5546,158 @@ mod tests {
         assert!(
             !browser.dispatch_event(target, "click", true, true).unwrap(),
             "preventDefault must suppress the default action"
+        );
+    }
+
+    #[test]
+    fn host_dispatched_mouse_events_expose_properties_and_cancel_defaults() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        browser
+            .evaluate(
+                r#"
+                let target = document.createElement("button");
+                document.appendChild(target);
+
+                let mousePropertiesValid = false;
+                let ordinaryHasNoMouseProperties = false;
+
+                target.addEventListener("mousedown", function(event) {
+                    mousePropertiesValid =
+                        event.type === "mousedown" &&
+                        event.clientX === 123.5 &&
+                        event.clientY === 45.25 &&
+                        event.button === 2 &&
+                        event.buttons === 2 &&
+                        event.shiftKey === true &&
+                        event.ctrlKey === false &&
+                        event.altKey === true &&
+                        event.metaKey === false &&
+                        event.bubbles === true &&
+                        event.cancelable === true;
+
+                    event.preventDefault();
+                });
+
+                target.addEventListener("ordinary", function(event) {
+                    ordinaryHasNoMouseProperties =
+                        event.clientX === undefined &&
+                        event.clientY === undefined &&
+                        event.button === undefined &&
+                        event.buttons === undefined &&
+                        event.shiftKey === undefined &&
+                        event.ctrlKey === undefined &&
+                        event.altKey === undefined &&
+                        event.metaKey === undefined;
+                });
+                "#,
+            )
+            .unwrap();
+
+        let target = {
+            let document = browser.document();
+            let mut pending = vec![document.root()];
+            let mut found = None;
+
+            while let Some(id) = pending.pop() {
+                let Some(node) = document.get(id) else {
+                    continue;
+                };
+
+                if node
+                    .element()
+                    .is_some_and(|element| element.tag_name.eq_ignore_ascii_case("button"))
+                {
+                    found = Some(id);
+                    break;
+                }
+
+                pending.extend(node.children().iter().copied());
+            }
+
+            found.expect("button target")
+        };
+
+        let not_cancelled = browser
+            .dispatch_mouse_event(
+                target,
+                "mousedown",
+                MouseEventData {
+                    client_x: 123.5,
+                    client_y: 45.25,
+                    button: 2,
+                    buttons: 2,
+                    shift_key: true,
+                    ctrl_key: false,
+                    alt_key: true,
+                    meta_key: false,
+                },
+            )
+            .unwrap();
+
+        assert!(
+            !not_cancelled,
+            "preventDefault must cancel the host mouse event"
+        );
+
+        assert_eq!(
+            browser.evaluate("mousePropertiesValid").unwrap(),
+            JsValue::Boolean(true),
+            "JavaScript must receive the exact mouse properties"
+        );
+
+        assert!(
+            browser
+                .dispatch_event(target, "ordinary", true, true)
+                .unwrap(),
+            "ordinary event should remain uncanceled"
+        );
+
+        assert_eq!(
+            browser.evaluate("ordinaryHasNoMouseProperties").unwrap(),
+            JsValue::Boolean(true),
+            "ordinary events must not expose mouse-only properties"
+        );
+
+        assert!(
+            browser
+                .dispatch_mouse_event(
+                    target,
+                    "mousemove",
+                    MouseEventData {
+                        client_x: 7.0,
+                        client_y: 9.0,
+                        button: -1,
+                        buttons: 0,
+                        shift_key: false,
+                        ctrl_key: false,
+                        alt_key: false,
+                        meta_key: false,
+                    },
+                )
+                .unwrap(),
+            "uncanceled mousemove should report success"
+        );
+
+        assert!(
+            browser
+                .dispatch_mouse_event(
+                    target,
+                    "mouseup",
+                    MouseEventData {
+                        client_x: 7.0,
+                        client_y: 9.0,
+                        button: 2,
+                        buttons: 0,
+                        shift_key: false,
+                        ctrl_key: false,
+                        alt_key: false,
+                        meta_key: false,
+                    },
+                )
+                .unwrap(),
+            "uncanceled mouseup should report success"
         );
     }
 

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "katz_gui"
+path = "src/lib.rs"
+
 [dependencies]
 katz-dom = { path = "../katz-dom" }
 katz-browser = { path = "../katz-browser" }

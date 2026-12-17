@@ -1180,6 +1180,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "katz-gui-android"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "katz-gui",
+ "rustls-platform-verifier",
+ "winit",
+]
+
+[[package]]
+name = "katz-gui-ios"
+version = "0.1.0"
+dependencies = [
+ "katz-gui",
+]
+
+[[package]]
 name = "katz-html"
 version = "0.1.0"
 dependencies = [

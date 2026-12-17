@@ -1,0 +1,20 @@
+[package]
+name = "katz-gui-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "katz_gui_ios"
+crate-type = ["staticlib"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+katz-gui = { path = "../katz-gui" }
+
+[lints]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

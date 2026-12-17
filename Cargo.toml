@@ -11,6 +11,8 @@ members = [
     "crates/katz-net",
     "crates/katz-render",
     "crates/katz-gui",
+    "crates/katz-gui-android",
+    "crates/katz-gui-ios",
 ]
 
 [workspace.package]
