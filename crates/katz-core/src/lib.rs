@@ -71,12 +71,25 @@ struct DomEventListener {
     once: bool,
 }
 
+/// Keyboard-specific data attached to a host-dispatched keyboard event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardEventData {
+    pub key: String,
+    pub code: String,
+    pub repeat: bool,
+    pub shift_key: bool,
+    pub ctrl_key: bool,
+    pub alt_key: bool,
+    pub meta_key: bool,
+}
+
 #[derive(Debug)]
 struct DomEventState {
     event_type: String,
     bubbles: bool,
     cancelable: bool,
     default_prevented: bool,
+    keyboard: Option<KeyboardEventData>,
     initialized: bool,
     dispatching: bool,
     target: Option<NodeId>,
@@ -1089,6 +1102,36 @@ impl KatzDomRuntime {
         bubbles: bool,
         cancelable: bool,
     ) -> Result<bool, JsError> {
+        self.dispatch_event_with_keyboard(target, event_type, bubbles, cancelable, None)
+    }
+
+    /// Dispatch a trusted keyboard event with keyboard-specific properties.
+    ///
+    /// Keyboard events bubble and are cancelable. Returns false when a
+    /// listener calls preventDefault().
+    pub fn dispatch_keyboard_event(
+        &mut self,
+        target: NodeId,
+        event_type: &str,
+        keyboard: KeyboardEventData,
+    ) -> Result<bool, JsError> {
+        if !matches!(event_type, "keydown" | "keyup") {
+            return Err(JsError::Type(
+                "dispatch_keyboard_event supports keydown and keyup".into(),
+            ));
+        }
+
+        self.dispatch_event_with_keyboard(target, event_type, true, true, Some(keyboard))
+    }
+
+    fn dispatch_event_with_keyboard(
+        &mut self,
+        target: NodeId,
+        event_type: &str,
+        bubbles: bool,
+        cancelable: bool,
+        keyboard: Option<KeyboardEventData>,
+    ) -> Result<bool, JsError> {
         if event_type.is_empty() {
             return Err(JsError::Type(
                 "dispatch_event requires a non-empty event type".into(),
@@ -1120,6 +1163,7 @@ impl KatzDomRuntime {
                     bubbles,
                     cancelable,
                     default_prevented: false,
+                    keyboard: keyboard.clone(),
                     initialized: true,
                     dispatching: false,
                     target: None,
@@ -3139,6 +3183,7 @@ impl HostObject for DomNode {
                         bubbles: false,
                         cancelable: false,
                         default_prevented: false,
+                        keyboard: None,
                         initialized: false,
                         dispatching: false,
                         target: None,
@@ -3631,6 +3676,30 @@ impl HostObject for NavigatorHost {
     }
 }
 
+impl DomEvent {
+    fn keyboard_property(&self, property: &str) -> Result<JsValue, JsError> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| JsError::Type("Event is already borrowed".into()))?;
+
+        let Some(keyboard) = state.keyboard.as_ref() else {
+            return Ok(JsValue::Undefined);
+        };
+
+        Ok(match property {
+            "key" => JsValue::String(keyboard.key.clone()),
+            "code" => JsValue::String(keyboard.code.clone()),
+            "repeat" => JsValue::Boolean(keyboard.repeat),
+            "shiftKey" => JsValue::Boolean(keyboard.shift_key),
+            "ctrlKey" => JsValue::Boolean(keyboard.ctrl_key),
+            "altKey" => JsValue::Boolean(keyboard.alt_key),
+            "metaKey" => JsValue::Boolean(keyboard.meta_key),
+            _ => JsValue::Undefined,
+        })
+    }
+}
+
 impl HostObject for DomEvent {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -3686,6 +3755,9 @@ impl HostObject for DomEvent {
                     Some(id) => wrap_node(&self.environment, id),
                     None => Ok(JsValue::Null),
                 }
+            }
+            "key" | "code" | "repeat" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" => {
+                self.keyboard_property(property)
             }
             "preventDefault" => {
                 let state = self.state.clone();
@@ -3800,6 +3872,7 @@ fn dispatch_simple_dom_event(
         bubbles: false,
         cancelable: false,
         default_prevented: false,
+        keyboard: None,
         initialized: true,
         dispatching: false,
         target: None,
@@ -5381,6 +5454,134 @@ mod tests {
         assert!(
             !browser.dispatch_event(target, "click", true, true).unwrap(),
             "preventDefault must suppress the default action"
+        );
+    }
+
+    #[test]
+    fn host_dispatched_keyboard_events_expose_properties_and_cancel_defaults() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        browser
+            .evaluate(
+                r#"
+                let target = document.createElement("button");
+                document.appendChild(target);
+
+                let keyboardSnapshot = "";
+                let ordinaryHasNoKeyboardProperties = false;
+
+                target.addEventListener("keydown", function(event) {
+                    keyboardSnapshot =
+                        event.type + "|" +
+                        event.key + "|" +
+                        event.code + "|" +
+                        event.repeat + "|" +
+                        event.shiftKey + "|" +
+                        event.ctrlKey + "|" +
+                        event.altKey + "|" +
+                        event.metaKey + "|" +
+                        event.bubbles + "|" +
+                        event.cancelable;
+
+                    event.preventDefault();
+                });
+
+                target.addEventListener("ordinary", function(event) {
+                    ordinaryHasNoKeyboardProperties =
+                        event.key === undefined &&
+                        event.code === undefined &&
+                        event.repeat === undefined &&
+                        event.shiftKey === undefined &&
+                        event.ctrlKey === undefined &&
+                        event.altKey === undefined &&
+                        event.metaKey === undefined;
+                });
+                "#,
+            )
+            .unwrap();
+
+        let target = {
+            let document = browser.document();
+            let mut pending = vec![document.root()];
+            let mut found = None;
+
+            while let Some(id) = pending.pop() {
+                let Some(node) = document.get(id) else {
+                    continue;
+                };
+
+                if node
+                    .element()
+                    .is_some_and(|element| element.tag_name.eq_ignore_ascii_case("button"))
+                {
+                    found = Some(id);
+                    break;
+                }
+
+                pending.extend(node.children().iter().copied());
+            }
+
+            found.expect("button target")
+        };
+
+        let not_cancelled = browser
+            .dispatch_keyboard_event(
+                target,
+                "keydown",
+                KeyboardEventData {
+                    key: " ".into(),
+                    code: "Space".into(),
+                    repeat: true,
+                    shift_key: true,
+                    ctrl_key: false,
+                    alt_key: true,
+                    meta_key: false,
+                },
+            )
+            .unwrap();
+
+        assert!(
+            !not_cancelled,
+            "preventDefault must cancel the host keyboard event"
+        );
+
+        assert_eq!(
+            browser.evaluate("keyboardSnapshot").unwrap(),
+            JsValue::String("keydown| |Space|true|true|false|true|false|true|true".into()),
+            "JavaScript must receive the exact keyboard properties"
+        );
+
+        assert!(
+            browser
+                .dispatch_event(target, "ordinary", true, true)
+                .unwrap(),
+            "ordinary event should remain uncanceled"
+        );
+
+        assert_eq!(
+            browser.evaluate("ordinaryHasNoKeyboardProperties").unwrap(),
+            JsValue::Boolean(true),
+            "ordinary events must not expose keyboard-only properties"
+        );
+
+        assert!(
+            browser
+                .dispatch_keyboard_event(
+                    target,
+                    "keyup",
+                    KeyboardEventData {
+                        key: " ".into(),
+                        code: "Space".into(),
+                        repeat: false,
+                        shift_key: false,
+                        ctrl_key: false,
+                        alt_key: false,
+                        meta_key: false,
+                    },
+                )
+                .unwrap(),
+            "uncanceled keyup should report success"
         );
     }
 

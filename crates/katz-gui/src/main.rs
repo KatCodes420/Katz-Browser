@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use katz_browser::KatzBrowserSession;
+use katz_browser::{KatzBrowserSession, KeyboardEventData};
 use katz_css::{ComputedStyles, MediaContext, MediaType};
 use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
 use katz_layout::{LayoutBox, LayoutOptions, LayoutTree, Rect};
@@ -18,7 +18,7 @@ use winit::{
     dpi::LogicalSize,
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
-    keyboard::{Key, ModifiersState, NamedKey},
+    keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
     window::{Window, WindowId},
 };
 
@@ -323,6 +323,88 @@ fn focused_element(session: &KatzBrowserSession) -> Option<NodeId> {
         .and_then(|runtime| runtime.document().active_element())
 }
 
+fn keyboard_event_data(
+    logical_key: &Key,
+    physical_key: &PhysicalKey,
+    repeat: bool,
+    modifiers: ModifiersState,
+) -> KeyboardEventData {
+    let key = match logical_key {
+        Key::Character(value) => value.to_string(),
+        Key::Named(NamedKey::Space) => " ".to_owned(),
+        Key::Named(named) => format!("{named:?}"),
+        Key::Dead(_) => "Dead".to_owned(),
+        Key::Unidentified(_) => "Unidentified".to_owned(),
+    };
+
+    let code = match physical_key {
+        PhysicalKey::Code(code) => format!("{code:?}"),
+        PhysicalKey::Unidentified(_) => "Unidentified".to_owned(),
+    };
+
+    KeyboardEventData {
+        key,
+        code,
+        repeat,
+        shift_key: modifiers.shift_key(),
+        ctrl_key: modifiers.control_key(),
+        alt_key: modifiers.alt_key(),
+        meta_key: modifiers.super_key(),
+    }
+}
+
+fn keyboard_event_target(session: &KatzBrowserSession) -> Option<NodeId> {
+    let runtime = session.runtime()?;
+    let document = runtime.document();
+
+    Some(document.active_element().unwrap_or_else(|| document.root()))
+}
+
+fn dispatch_host_keyboard_event(
+    session: &mut KatzBrowserSession,
+    target: NodeId,
+    event_type: &str,
+    keyboard: KeyboardEventData,
+) -> Result<bool, String> {
+    let runtime = session
+        .runtime_mut()
+        .ok_or_else(|| "No active document runtime".to_owned())?;
+
+    runtime
+        .dispatch_keyboard_event(target, event_type, keyboard)
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn dispatch_keyboard_event_for_current_target(
+    session: &mut KatzBrowserSession,
+    event_type: &str,
+    keyboard: KeyboardEventData,
+) -> Result<bool, String> {
+    let Some(target) = keyboard_event_target(session) else {
+        return Ok(true);
+    };
+
+    dispatch_host_keyboard_event(session, target, event_type, keyboard)
+}
+
+#[cfg(test)]
+fn default_keyboard_event_data(key: KeyboardActivationKey) -> KeyboardEventData {
+    let (key_value, code) = match key {
+        KeyboardActivationKey::Enter => ("Enter", "Enter"),
+        KeyboardActivationKey::Space => (" ", "Space"),
+    };
+
+    KeyboardEventData {
+        key: key_value.to_owned(),
+        code: code.to_owned(),
+        repeat: false,
+        shift_key: false,
+        ctrl_key: false,
+        alt_key: false,
+        meta_key: false,
+    }
+}
+
 fn keyboard_activation_target(
     session: &KatzBrowserSession,
     target: NodeId,
@@ -380,16 +462,32 @@ fn dispatch_keyboard_activation_click(
     }
 }
 
+#[cfg(test)]
 fn dispatch_keyboard_activation_key_down(
     session: &mut KatzBrowserSession,
     key: KeyboardActivationKey,
     pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
 ) -> Result<Option<String>, String> {
-    let Some(event_target) = focused_element(session) else {
+    dispatch_keyboard_activation_key_down_with_data(
+        session,
+        key,
+        pending,
+        default_keyboard_event_data(key),
+    )
+}
+
+fn dispatch_keyboard_activation_key_down_with_data(
+    session: &mut KatzBrowserSession,
+    key: KeyboardActivationKey,
+    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
+    keyboard: KeyboardEventData,
+) -> Result<Option<String>, String> {
+    let Some(event_target) = keyboard_event_target(session) else {
         return Ok(None);
     };
 
-    let keydown_allowed = dispatch_host_event(session, event_target, "keydown")?;
+    let focused_target = focused_element(session);
+    let keydown_allowed = dispatch_host_keyboard_event(session, event_target, "keydown", keyboard)?;
 
     if let Some(state) = pending.get_mut(&key) {
         // Repeated keydown events must not activate the control repeatedly.
@@ -399,7 +497,7 @@ fn dispatch_keyboard_activation_key_down(
     }
 
     let activation_target = if keydown_allowed {
-        keyboard_activation_target(session, event_target, key)
+        focused_target.and_then(|target| keyboard_activation_target(session, target, key))
     } else {
         None
     };
@@ -415,6 +513,7 @@ fn dispatch_keyboard_activation_key_down(
 
     if key == KeyboardActivationKey::Enter
         && keydown_allowed
+        && focused_target == Some(event_target)
         && focused_element(session) == Some(event_target)
     {
         if let Some(activation_target) = activation_target {
@@ -425,15 +524,30 @@ fn dispatch_keyboard_activation_key_down(
     Ok(None)
 }
 
+#[cfg(test)]
 fn dispatch_keyboard_activation_key_up(
     session: &mut KatzBrowserSession,
     key: KeyboardActivationKey,
     pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
 ) -> Result<Option<String>, String> {
-    let keyup_target = focused_element(session);
+    dispatch_keyboard_activation_key_up_with_data(
+        session,
+        key,
+        pending,
+        default_keyboard_event_data(key),
+    )
+}
+
+fn dispatch_keyboard_activation_key_up_with_data(
+    session: &mut KatzBrowserSession,
+    key: KeyboardActivationKey,
+    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
+    keyboard: KeyboardEventData,
+) -> Result<Option<String>, String> {
+    let keyup_target = keyboard_event_target(session);
 
     let keyup_allowed = if let Some(target) = keyup_target {
-        dispatch_host_event(session, target, "keyup")?
+        dispatch_host_keyboard_event(session, target, "keyup", keyboard)?
     } else {
         false
     };
@@ -1958,29 +2072,55 @@ impl KatzGui {
         }
     }
 
-    fn handle_key(&mut self, key: &Key, shift: bool) {
+    fn handle_key(&mut self, key: &Key, keyboard: KeyboardEventData, shift: bool) {
         match key {
-            Key::Named(NamedKey::Tab) => self.focus_next(shift),
             Key::Named(NamedKey::Enter) => {
-                match dispatch_keyboard_activation_key_down(
+                match dispatch_keyboard_activation_key_down_with_data(
                     &mut self.session,
                     KeyboardActivationKey::Enter,
                     &mut self.keyboard_activations,
+                    keyboard,
                 ) {
                     Ok(Some(destination)) => self.navigate_to(&destination),
                     Ok(None) => {}
                     Err(error) => eprintln!("Could not activate focused element: {error}"),
                 }
+                return;
             }
             Key::Named(NamedKey::Space) => {
-                if let Err(error) = dispatch_keyboard_activation_key_down(
+                if let Err(error) = dispatch_keyboard_activation_key_down_with_data(
                     &mut self.session,
                     KeyboardActivationKey::Space,
                     &mut self.keyboard_activations,
+                    keyboard,
                 ) {
                     eprintln!("Could not dispatch Space keydown: {error}");
                 }
+                return;
             }
+            _ => {}
+        }
+
+        let keydown_allowed = match dispatch_keyboard_event_for_current_target(
+            &mut self.session,
+            "keydown",
+            keyboard,
+        ) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                eprintln!("Could not dispatch keyboard event: {error}");
+                return;
+            }
+        };
+
+        // Canceled keydowns suppress browser defaults such as Tab traversal
+        // and the arrow/PageUp/PageDown/Home/End scrolling actions.
+        if !keydown_allowed {
+            return;
+        }
+
+        match key {
+            Key::Named(NamedKey::Tab) => self.focus_next(shift),
             Key::Named(NamedKey::ArrowLeft) => self.scroll_at_cursor(-48.0, 0.0),
             Key::Named(NamedKey::ArrowRight) => self.scroll_at_cursor(48.0, 0.0),
             Key::Named(NamedKey::ArrowDown) => self.scroll_at_cursor(0.0, 48.0),
@@ -2001,17 +2141,27 @@ impl KatzGui {
         }
     }
 
-    fn handle_key_release(&mut self, key: &Key) {
+    fn handle_key_release(&mut self, key: &Key, keyboard: KeyboardEventData) {
         let activation_key = match key {
-            Key::Named(NamedKey::Enter) => KeyboardActivationKey::Enter,
-            Key::Named(NamedKey::Space) => KeyboardActivationKey::Space,
-            _ => return,
+            Key::Named(NamedKey::Enter) => Some(KeyboardActivationKey::Enter),
+            Key::Named(NamedKey::Space) => Some(KeyboardActivationKey::Space),
+            _ => None,
         };
 
-        match dispatch_keyboard_activation_key_up(
+        let Some(activation_key) = activation_key else {
+            if let Err(error) =
+                dispatch_keyboard_event_for_current_target(&mut self.session, "keyup", keyboard)
+            {
+                eprintln!("Could not dispatch keyboard keyup: {error}");
+            }
+            return;
+        };
+
+        match dispatch_keyboard_activation_key_up_with_data(
             &mut self.session,
             activation_key,
             &mut self.keyboard_activations,
+            keyboard,
         ) {
             Ok(Some(destination)) => self.navigate_to(&destination),
             Ok(None) => {}
@@ -2119,14 +2269,23 @@ impl ApplicationHandler<()> for KatzGui {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event, .. } => match event.state {
-                ElementState::Pressed => {
-                    self.handle_key(&event.logical_key, self.modifiers.shift_key());
+            WindowEvent::KeyboardInput { event, .. } => {
+                let keyboard = keyboard_event_data(
+                    &event.logical_key,
+                    &event.physical_key,
+                    event.repeat,
+                    self.modifiers,
+                );
+
+                match event.state {
+                    ElementState::Pressed => {
+                        self.handle_key(&event.logical_key, keyboard, self.modifiers.shift_key());
+                    }
+                    ElementState::Released => {
+                        self.handle_key_release(&event.logical_key, keyboard);
+                    }
                 }
-                ElementState::Released => {
-                    self.handle_key_release(&event.logical_key);
-                }
-            },
+            }
             _ => {}
         }
     }
@@ -2207,6 +2366,7 @@ mod scrollbar_drag_tests {
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
+    use winit::keyboard::KeyCode;
 
     fn start_local_click_server(
         pages: Vec<(&'static str, &'static str)>,
@@ -2262,6 +2422,44 @@ mod scrollbar_drag_tests {
         let runtime = session.runtime().expect("active runtime");
         let document = runtime.document();
         find_element_by_id(&document, id).expect("fixture element")
+    }
+
+    #[test]
+    fn winit_keyboard_input_maps_to_dom_keyboard_event_data() {
+        let modifiers = ModifiersState::SHIFT
+            .union(ModifiersState::CONTROL)
+            .union(ModifiersState::ALT)
+            .union(ModifiersState::SUPER);
+
+        let space = keyboard_event_data(
+            &Key::Named(NamedKey::Space),
+            &PhysicalKey::Code(KeyCode::Space),
+            true,
+            modifiers,
+        );
+
+        assert_eq!(space.key, " ");
+        assert_eq!(space.code, "Space");
+        assert!(space.repeat);
+        assert!(space.shift_key);
+        assert!(space.ctrl_key);
+        assert!(space.alt_key);
+        assert!(space.meta_key);
+
+        let letter = keyboard_event_data(
+            &Key::Character("a".into()),
+            &PhysicalKey::Code(KeyCode::KeyA),
+            false,
+            ModifiersState::empty(),
+        );
+
+        assert_eq!(letter.key, "a");
+        assert_eq!(letter.code, "KeyA");
+        assert!(!letter.repeat);
+        assert!(!letter.shift_key);
+        assert!(!letter.ctrl_key);
+        assert!(!letter.alt_key);
+        assert!(!letter.meta_key);
     }
 
     #[test]

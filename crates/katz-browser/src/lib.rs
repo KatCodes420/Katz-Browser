@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use katz_core::KeyboardEventData;
+
 use katz_core::{
     JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
