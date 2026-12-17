@@ -504,7 +504,7 @@ impl LayoutBuilder<'_> {
         id: NodeId,
         cursor: &mut InlineCursor,
         depth: usize,
-    ) -> Vec<Rect> {
+    ) -> Vec<InlineFragment> {
         if depth >= 64 {
             return Vec::new();
         }
@@ -523,17 +523,24 @@ impl LayoutBuilder<'_> {
                     &mut self.fragments,
                 );
 
-                let rects = self.fragments[start..]
+                let inline_fragments = self.fragments[start..]
                     .iter()
                     .filter(|fragment| fragment.node_id == id)
-                    .map(|fragment| fragment.rect)
+                    .map(|fragment| InlineFragment {
+                        rect: fragment.rect,
+                        line_y: fragment.rect.y,
+                    })
                     .collect::<Vec<_>>();
 
-                if !rects.is_empty() {
-                    self.insert_inline_box(id, "inline", rects.clone());
+                if !inline_fragments.is_empty() {
+                    let rects = inline_fragments
+                        .iter()
+                        .map(|fragment| fragment.rect)
+                        .collect();
+                    self.insert_inline_box(id, "inline", rects);
                 }
 
-                rects
+                inline_fragments
             }
             NodeKind::Element(element) => {
                 let display = self.display(id);
@@ -542,14 +549,14 @@ impl LayoutBuilder<'_> {
                 }
 
                 if element.tag_name.eq_ignore_ascii_case("br") {
+                    let line_y = cursor.y;
                     let rect = cursor.hard_break(id, &mut self.fragments);
                     self.insert_inline_box(id, &display, vec![rect]);
-                    return vec![rect];
+                    return vec![InlineFragment { rect, line_y }];
                 }
 
-                // A block descendant terminates the current inline run,
-                // occupies its own block-flow position, and then resumes
-                // subsequent inline content below that block.
+                // Block descendants split the inline run and resume it
+                // below the block's own flow position.
                 if is_block_display(&display) {
                     let block_y = cursor.block_start_y();
                     let block_height = self.layout_block(id, cursor.start_x, block_y, cursor.width);
@@ -557,22 +564,40 @@ impl LayoutBuilder<'_> {
                     return Vec::new();
                 }
 
+                let style = self.style(id);
+                let margin = edges_from_style(&style, "margin", "margin", cursor.width, true);
+                let padding = edges_from_style(&style, "padding", "padding", cursor.width, false);
+                let border =
+                    edges_from_style(&style, "border-width", "border", cursor.width, false);
+
+                // Inline start edges consume horizontal space before the
+                // element's children are positioned.
+                cursor.advance_inline_start(margin.left + border.left + padding.left);
+
                 let children = self
                     .document
                     .get(id)
                     .map(|node| node.children().to_vec())
                     .unwrap_or_default();
 
-                let mut rects = Vec::new();
+                let mut child_fragments = Vec::new();
                 for child in children {
-                    rects.extend(self.layout_inline_node(child, cursor, depth + 1));
+                    child_fragments.extend(self.layout_inline_node(child, cursor, depth + 1));
                 }
 
-                if !rects.is_empty() {
-                    self.insert_inline_box(id, &display, rects.clone());
-                }
+                let border_fragments = self.insert_decorated_inline_box(
+                    id,
+                    &display,
+                    child_fragments,
+                    margin,
+                    padding,
+                    border,
+                );
 
-                rects
+                // Inline end edges consume space after the final child.
+                cursor.advance_inline_end(margin.right + border.right + padding.right);
+
+                border_fragments
             }
             NodeKind::DocumentFragment => {
                 let children = self
@@ -581,18 +606,127 @@ impl LayoutBuilder<'_> {
                     .map(|node| node.children().to_vec())
                     .unwrap_or_default();
 
-                let mut rects = Vec::new();
+                let mut fragments = Vec::new();
                 for child in children {
-                    rects.extend(self.layout_inline_node(child, cursor, depth + 1));
+                    fragments.extend(self.layout_inline_node(child, cursor, depth + 1));
                 }
 
-                rects
+                fragments
             }
             NodeKind::Document
             | NodeKind::DocumentType { .. }
             | NodeKind::Comment(_)
             | NodeKind::ProcessingInstruction { .. } => Vec::new(),
         }
+    }
+
+    fn insert_decorated_inline_box(
+        &mut self,
+        id: NodeId,
+        display: &str,
+        child_fragments: Vec<InlineFragment>,
+        margin: Edges,
+        padding: Edges,
+        border: Edges,
+    ) -> Vec<InlineFragment> {
+        let lines = group_inline_fragments_by_line(&child_fragments);
+        if lines.is_empty() {
+            return Vec::new();
+        }
+
+        let last_line = lines.len() - 1;
+        let mut content_rects = Vec::with_capacity(lines.len());
+        let mut padding_rects = Vec::with_capacity(lines.len());
+        let mut border_rects = Vec::with_capacity(lines.len());
+        let mut margin_rects = Vec::with_capacity(lines.len());
+        let mut output_fragments = Vec::with_capacity(lines.len());
+
+        for (index, (line_y, content)) in lines.iter().enumerate() {
+            let first_line = index == 0;
+            let final_line = index == last_line;
+
+            let padding_left = if first_line { padding.left } else { 0.0 };
+            let padding_right = if final_line { padding.right } else { 0.0 };
+
+            let padding_box = Rect {
+                x: content.x - padding_left,
+                y: content.y - padding.top,
+                width: content.width + padding_left + padding_right,
+                height: content.height + padding.vertical(),
+            };
+
+            let border_left = if first_line { border.left } else { 0.0 };
+            let border_right = if final_line { border.right } else { 0.0 };
+
+            let border_box = Rect {
+                x: padding_box.x - border_left,
+                y: padding_box.y - border.top,
+                width: padding_box.width + border_left + border_right,
+                height: padding_box.height + border.vertical(),
+            };
+
+            let margin_left = if first_line { margin.left } else { 0.0 };
+            let margin_right = if final_line { margin.right } else { 0.0 };
+            let margin_top = if first_line { margin.top } else { 0.0 };
+            let margin_bottom = if final_line { margin.bottom } else { 0.0 };
+
+            let margin_box = Rect {
+                x: border_box.x - margin_left,
+                y: border_box.y - margin_top,
+                width: border_box.width + margin_left + margin_right,
+                height: border_box.height + margin_top + margin_bottom,
+            };
+
+            content_rects.push(*content);
+            padding_rects.push(padding_box);
+            border_rects.push(border_box);
+            margin_rects.push(margin_box);
+            output_fragments.push(InlineFragment {
+                rect: border_box,
+                line_y: *line_y,
+            });
+        }
+
+        let Some(content_box) = union_rects(&content_rects) else {
+            return Vec::new();
+        };
+        let Some(padding_box) = union_rects(&padding_rects) else {
+            return Vec::new();
+        };
+        let Some(border_box) = union_rects(&border_rects) else {
+            return Vec::new();
+        };
+        let Some(margin_box) = union_rects(&margin_rects) else {
+            return Vec::new();
+        };
+
+        let visible = !matches!(
+            self.style(id)
+                .visibility()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "hidden" | "collapse"
+        );
+
+        self.boxes.insert(
+            id,
+            LayoutBox {
+                node_id: id,
+                display: display.to_owned(),
+                margin_box,
+                border_box,
+                padding_box,
+                content_box,
+                margin,
+                padding,
+                border,
+                visible,
+                fragments: border_rects,
+            },
+        );
+
+        output_fragments
     }
 
     fn insert_inline_box(&mut self, id: NodeId, display: &str, rects: Vec<Rect>) {
@@ -626,6 +760,14 @@ impl LayoutBuilder<'_> {
             },
         );
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InlineFragment {
+    rect: Rect,
+    /// The un-decorated line position, retained when child decorations
+    /// extend the visible fragment above or below the text line.
+    line_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -913,6 +1055,31 @@ impl InlineCursor {
         self.has_output = true;
     }
 
+    fn advance_inline_start(&mut self, amount: f32) {
+        let right = self.start_x + self.width;
+
+        // A collapsed space preceding an inline element belongs before its
+        // start decoration, not inside the decorated box.
+        if self.pending_space && self.line_has_content {
+            if self.x + self.character_width + amount > right {
+                self.next_line();
+            } else {
+                self.x += self.character_width;
+            }
+        }
+        self.pending_space = false;
+
+        if amount > 0.0 && self.line_has_content && self.x + amount > right {
+            self.next_line();
+        }
+
+        self.x += amount;
+    }
+
+    fn advance_inline_end(&mut self, amount: f32) {
+        self.x += amount;
+    }
+
     fn next_line(&mut self) {
         self.y += self.line_height;
         self.x = self.start_x;
@@ -1109,6 +1276,23 @@ fn edge_shorthand_value<'a>(value: &'a str, side: &str) -> Option<&'a str> {
     };
 
     tokens.get(index).copied()
+}
+
+fn group_inline_fragments_by_line(fragments: &[InlineFragment]) -> Vec<(f32, Rect)> {
+    let mut lines: Vec<(f32, Rect)> = Vec::new();
+
+    for fragment in fragments {
+        if let Some((line_y, rect)) = lines.last_mut() {
+            if (*line_y - fragment.line_y).abs() < 0.01 {
+                *rect = rect.union(fragment.rect);
+                continue;
+            }
+        }
+
+        lines.push((fragment.line_y, fragment.rect));
+    }
+
+    lines
 }
 
 fn union_rects(rects: &[Rect]) -> Option<Rect> {
@@ -1635,6 +1819,110 @@ mod tests {
 
         assert_eq!(tree.get(emphasis).unwrap().fragments.len(), 2);
         assert_eq!(tree.get(span).unwrap().fragments.len(), 2);
+    }
+
+    #[test]
+    fn inline_box_decorations_expand_geometry_and_advance_following_text() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let span = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new(
+                "style",
+                "margin:0 3px;padding:2px 4px;border-width:1px",
+            )],
+        );
+        append_text(&mut document, span, "hello");
+        let following = append_text(&mut document, paragraph, "tail");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+        let layout = tree.get(span).unwrap();
+
+        assert_eq!(layout.content_box.x, 8.0);
+        assert_eq!(layout.content_box.y, 0.0);
+        assert_eq!(layout.content_box.width, 40.0);
+        assert_eq!(layout.content_box.height, 20.0);
+
+        assert_eq!(layout.padding_box.x, 4.0);
+        assert_eq!(layout.padding_box.y, -2.0);
+        assert_eq!(layout.padding_box.width, 48.0);
+        assert_eq!(layout.padding_box.height, 24.0);
+
+        assert_eq!(layout.border_box.x, 3.0);
+        assert_eq!(layout.border_box.y, -3.0);
+        assert_eq!(layout.border_box.width, 50.0);
+        assert_eq!(layout.border_box.height, 26.0);
+
+        assert_eq!(layout.margin_box.x, 0.0);
+        assert_eq!(layout.margin_box.width, 56.0);
+
+        let following_fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == following)
+            .unwrap();
+        assert_eq!(following_fragment.rect.x, 56.0);
+        assert_eq!(following_fragment.rect.y, 0.0);
+
+        // Inline vertical decorations extend the box but do not change
+        // the approximate line height in this layout model.
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 20.0);
+    }
+
+    #[test]
+    fn wrapped_inline_box_applies_start_and_end_edges_to_outer_fragments() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "width:48px")],
+        );
+        let span = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new(
+                "style",
+                "margin:0 1px;padding:1px 2px;border-width:1px",
+            )],
+        );
+        append_text(&mut document, span, "aa bb cc dd");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(48.0).with_text_metrics(8.0, 20.0),
+        );
+        let layout = tree.get(span).unwrap();
+
+        assert_eq!(layout.fragments.len(), 2);
+
+        let first = layout.fragments[0];
+        let last = layout.fragments[1];
+
+        // Start-side padding, border, and margin appear on the first line.
+        assert_eq!(first.x, 1.0);
+        assert_eq!(first.y, -2.0);
+        assert_eq!(first.width, 43.0);
+        assert_eq!(first.height, 24.0);
+
+        // End-side padding and border appear on the final line.
+        assert_eq!(last.x, 0.0);
+        assert_eq!(last.y, 18.0);
+        assert_eq!(last.width, 43.0);
+        assert_eq!(last.height, 24.0);
+
+        assert_eq!(layout.padding.left, 2.0);
+        assert_eq!(layout.padding.right, 2.0);
+        assert_eq!(layout.border.left, 1.0);
+        assert_eq!(layout.border.right, 1.0);
+        assert_eq!(layout.margin.left, 1.0);
+        assert_eq!(layout.margin.right, 1.0);
     }
 
     #[test]

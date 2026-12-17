@@ -1372,4 +1372,109 @@ mod external_stylesheet_loading_tests {
             "expected one document request and one external stylesheet request"
         );
     }
+
+    #[test]
+    fn browser_session_applies_inline_box_decorations() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail</p></body></html>",
+                            ),
+                            "/inline.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; }",
+                            ),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let (layout, report) = session
+            .layout(katz_layout::LayoutOptions::new(200.0))
+            .unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        let runtime = session.runtime().unwrap();
+        let document = runtime.document();
+
+        let span_id = find_id(&document, document.root(), "decorated").unwrap();
+        let paragraph_id = find_id(&document, document.root(), "paragraph").unwrap();
+        let paragraph_children = document.get(paragraph_id).unwrap().children();
+
+        assert_eq!(paragraph_children.len(), 2);
+        let trailing_text_id = paragraph_children[1];
+
+        let span = layout.get(span_id).unwrap();
+
+        assert_eq!(span.content_box.x, 8.0);
+        assert_eq!(span.content_box.width, 40.0);
+        assert_eq!(span.padding_box.x, 4.0);
+        assert_eq!(span.padding_box.width, 48.0);
+        assert_eq!(span.border_box.x, 3.0);
+        assert_eq!(span.border_box.width, 50.0);
+        assert_eq!(span.border_box.height, 26.0);
+        assert_eq!(span.margin_box.x, 0.0);
+        assert_eq!(span.margin_box.width, 56.0);
+
+        let trailing_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == trailing_text_id)
+            .unwrap();
+
+        assert_eq!(trailing_fragment.rect.x, 56.0);
+        assert_eq!(trailing_fragment.rect.y, 0.0);
+
+        assert_eq!(layout.get(paragraph_id).unwrap().content_box.height, 20.0);
+
+        let requests = server.join().expect("HTTP test server panicked");
+        assert_eq!(
+            requests,
+            vec!["/index.html", "/inline.css"],
+            "expected one document request and one external stylesheet request"
+        );
+    }
 }
