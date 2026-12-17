@@ -89,6 +89,20 @@ struct StyleRule {
     declarations: Vec<Declaration>,
 }
 
+/// A parsed CSS @font-face rule.
+///
+/// The source descriptor is retained as CSS text. Resource selection and
+/// fetching are handled by the browser layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceRule {
+    pub font_family: String,
+    pub src: String,
+    pub font_weight: String,
+    pub font_style: String,
+    /// URL of the stylesheet containing this rule, when externally loaded.
+    pub base_url: Option<String>,
+}
+
 /// Media output target used when evaluating CSS media queries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MediaType {
@@ -109,6 +123,7 @@ pub struct MediaContext {
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
     rules: Vec<StyleRule>,
+    font_faces: Vec<FontFaceRule>,
 }
 
 impl Stylesheet {
@@ -118,6 +133,11 @@ impl Stylesheet {
 
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Parsed @font-face declarations in stylesheet order.
+    pub fn font_faces(&self) -> &[FontFaceRule] {
+        &self.font_faces
     }
 }
 
@@ -129,12 +149,33 @@ pub fn parse_stylesheet(source: &str) -> Stylesheet {
 /// Parse a stylesheet while evaluating @media rules against an explicit
 /// media environment. Nested matching @media blocks are supported.
 pub fn parse_stylesheet_with_media(source: &str, media_context: MediaContext) -> Stylesheet {
-    let source = strip_comments(source);
-    let rules = parse_stylesheet_rules(&source, &media_context);
-    Stylesheet { rules }
+    parse_stylesheet_with_media_and_base(source, media_context, None)
 }
 
-fn parse_stylesheet_rules(source: &str, media_context: &MediaContext) -> Vec<StyleRule> {
+/// Parse a stylesheet while preserving its URL as the base for relative
+/// resource references in descriptors such as @font-face src.
+pub fn parse_stylesheet_with_media_and_base(
+    source: &str,
+    media_context: MediaContext,
+    base_url: Option<String>,
+) -> Stylesheet {
+    let source = strip_comments(source);
+    let mut font_faces = Vec::new();
+    let rules = parse_stylesheet_rules(
+        &source,
+        &media_context,
+        &mut font_faces,
+        base_url.as_deref(),
+    );
+    Stylesheet { rules, font_faces }
+}
+
+fn parse_stylesheet_rules(
+    source: &str,
+    media_context: &MediaContext,
+    font_faces: &mut Vec<FontFaceRule>,
+    base_url: Option<&str>,
+) -> Vec<StyleRule> {
     let bytes = source.as_bytes();
     let mut cursor = 0;
     let mut rules = Vec::new();
@@ -165,13 +206,27 @@ fn parse_stylesheet_rules(source: &str, media_context: &MediaContext) -> Vec<Sty
 
         let block = &source[delimiter + 1..close];
 
-        if let Some(query) = media_rule_query(prelude) {
+        if prelude.eq_ignore_ascii_case("@font-face") {
+            if let Some(font_face) = parse_font_face_rule(block, base_url) {
+                font_faces.push(font_face);
+            }
+        } else if let Some(query) = media_rule_query(prelude) {
             if media_query_matches(query, media_context) {
-                rules.extend(parse_stylesheet_rules(block, media_context));
+                rules.extend(parse_stylesheet_rules(
+                    block,
+                    media_context,
+                    font_faces,
+                    base_url,
+                ));
             }
         } else if let Some(condition) = supports_rule_condition(prelude) {
             if supports_condition_matches(condition) {
-                rules.extend(parse_stylesheet_rules(block, media_context));
+                rules.extend(parse_stylesheet_rules(
+                    block,
+                    media_context,
+                    font_faces,
+                    base_url,
+                ));
             }
         } else if !prelude.starts_with('@') {
             let selectors = parse_selector_list(prelude);
@@ -189,6 +244,43 @@ fn parse_stylesheet_rules(source: &str, media_context: &MediaContext) -> Vec<Sty
     }
 
     rules
+}
+
+fn parse_font_face_rule(source: &str, base_url: Option<&str>) -> Option<FontFaceRule> {
+    let declarations = parse_declarations(source);
+
+    let descriptor = |name: &str| {
+        declarations
+            .iter()
+            .rev()
+            .find(|declaration| declaration.property.eq_ignore_ascii_case(name))
+            .map(|declaration| declaration.value.trim())
+    };
+
+    let family_value = descriptor("font-family")?;
+    let font_family = if family_value.starts_with('"') || family_value.starts_with('\'') {
+        let quote = family_value.chars().next()?;
+        if !family_value.ends_with(quote) || family_value.len() < 2 {
+            return None;
+        }
+        family_value[1..family_value.len() - 1].trim().to_owned()
+    } else {
+        family_value.to_owned()
+    };
+
+    let src = descriptor("src")?.to_owned();
+
+    if font_family.is_empty() || !src.to_ascii_lowercase().contains("url(") {
+        return None;
+    }
+
+    Some(FontFaceRule {
+        font_family,
+        src,
+        font_weight: descriptor("font-weight").unwrap_or("normal").to_owned(),
+        font_style: descriptor("font-style").unwrap_or("normal").to_owned(),
+        base_url: base_url.map(str::to_owned),
+    })
 }
 
 fn media_rule_query(prelude: &str) -> Option<&str> {
@@ -1604,11 +1696,17 @@ impl ComputedStyle {
 #[derive(Clone, Debug, Default)]
 pub struct ComputedStyles {
     entries: HashMap<NodeId, ComputedStyle>,
+    font_faces: Vec<FontFaceRule>,
 }
 
 impl ComputedStyles {
     pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
         self.entries.get(&id)
+    }
+
+    /// Font faces collected from the document's applicable stylesheets.
+    pub fn font_faces(&self) -> &[FontFaceRule] {
+        &self.font_faces
     }
 
     /// Check visibility on the node and all display:none ancestors.
@@ -1685,14 +1783,41 @@ pub fn compute_styles_with_external_stylesheets_and_media(
     external_stylesheets: &[(NodeId, String)],
     media_context: MediaContext,
 ) -> ComputedStyles {
+    let external_with_bases = external_stylesheets
+        .iter()
+        .map(|(node_id, source)| (*node_id, source.clone(), None))
+        .collect::<Vec<_>>();
+
+    compute_styles_with_external_stylesheets_and_media_and_bases(
+        document,
+        &external_with_bases,
+        media_context,
+    )
+}
+
+/// Compute styles using external sheets and their final response URLs.
+/// Those URLs become the bases for relative @font-face resource references.
+pub fn compute_styles_with_external_stylesheets_and_media_and_bases(
+    document: &Document,
+    external_stylesheets: &[(NodeId, String, Option<String>)],
+    media_context: MediaContext,
+) -> ComputedStyles {
     let stylesheets = collect_stylesheets(document, external_stylesheets, &media_context);
+
+    let font_faces = stylesheets
+        .iter()
+        .flat_map(|stylesheet| stylesheet.font_faces.iter().cloned())
+        .collect::<Vec<_>>();
 
     let rules = stylesheets
         .into_iter()
         .flat_map(|stylesheet| stylesheet.rules)
         .collect::<Vec<_>>();
 
-    let mut computed = ComputedStyles::default();
+    let mut computed = ComputedStyles {
+        font_faces,
+        ..ComputedStyles::default()
+    };
     compute_node(
         document,
         document.root(),
@@ -1707,7 +1832,7 @@ pub fn compute_styles_with_external_stylesheets_and_media(
 
 fn collect_stylesheets(
     document: &Document,
-    external_stylesheets: &[(NodeId, String)],
+    external_stylesheets: &[(NodeId, String, Option<String>)],
     media_context: &MediaContext,
 ) -> Vec<Stylesheet> {
     let mut sheets = Vec::new();
@@ -1752,11 +1877,15 @@ fn collect_stylesheets(
                             .any(|token| token.eq_ignore_ascii_case("stylesheet"));
 
                         if is_stylesheet {
-                            if let Some((_, source)) = external_stylesheets
+                            if let Some((_, source, base_url)) = external_stylesheets
                                 .iter()
-                                .find(|(stylesheet_id, _)| *stylesheet_id == id)
+                                .find(|(stylesheet_id, _, _)| *stylesheet_id == id)
                             {
-                                sheets.push(parse_stylesheet(source));
+                                sheets.push(parse_stylesheet_with_media_and_base(
+                                    source,
+                                    *media_context,
+                                    base_url.clone(),
+                                ));
                             }
                         }
                     }
@@ -1937,6 +2066,105 @@ mod tests {
         document
             .insert_node_before(style, text, None)
             .expect("style text should be inserted");
+    }
+
+    #[test]
+    fn font_face_rules_are_retained_with_descriptors_and_media() {
+        let source = r#"
+            @font-face {
+                font-family: "Katz Sans";
+                src: url("/fonts/katz-regular.ttf") format("truetype");
+                font-weight: 400;
+                font-style: normal;
+            }
+
+            @media screen {
+                @font-face {
+                    font-family: 'Katz Display';
+                    src: url("/fonts/katz-display.ttf");
+                    font-weight: 700;
+                    font-style: italic;
+                }
+            }
+
+            @media print {
+                @font-face {
+                    font-family: "Print Only";
+                    src: url("/fonts/print.ttf");
+                }
+            }
+        "#;
+
+        let stylesheet = parse_stylesheet_with_media(
+            source,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: Some(1024),
+            },
+        );
+
+        assert_eq!(stylesheet.font_faces().len(), 2);
+
+        let regular = &stylesheet.font_faces()[0];
+        assert_eq!(regular.font_family, "Katz Sans");
+        assert_eq!(
+            regular.src,
+            r#"url("/fonts/katz-regular.ttf") format("truetype")"#
+        );
+        assert_eq!(regular.font_weight, "400");
+        assert_eq!(regular.font_style, "normal");
+
+        let display = &stylesheet.font_faces()[1];
+        assert_eq!(display.font_family, "Katz Display");
+        assert_eq!(display.font_weight, "700");
+        assert_eq!(display.font_style, "italic");
+    }
+
+    #[test]
+    fn font_face_retains_external_stylesheet_base_url() {
+        let stylesheet = parse_stylesheet_with_media_and_base(
+            r#"
+                @media screen {
+                    @font-face {
+                        font-family: "Katz Remote";
+                        src: url("../fonts/remote.ttf");
+                    }
+                }
+            "#,
+            MediaContext::default(),
+            Some("https://example.test/css/site.css".to_owned()),
+        );
+
+        assert_eq!(stylesheet.font_faces().len(), 1);
+        assert_eq!(
+            stylesheet.font_faces()[0].base_url.as_deref(),
+            Some("https://example.test/css/site.css")
+        );
+    }
+
+    #[test]
+    fn computed_styles_expose_font_faces_from_style_elements() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                @font-face {
+                    font-family: "Katz UI";
+                    src: url("/assets/katz-ui.ttf");
+                }
+                p { font-family: "Katz UI"; }
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.font_faces().len(), 1);
+        assert_eq!(styles.font_faces()[0].font_family, "Katz UI");
+        assert_eq!(styles.font_faces()[0].font_weight, "normal");
+        assert_eq!(styles.font_faces()[0].font_style, "normal");
     }
 
     #[test]

@@ -156,6 +156,94 @@ impl FontFace {
     }
 }
 
+/// A successfully loaded font associated with its CSS @font-face descriptors.
+#[derive(Debug)]
+pub struct LoadedFontFace {
+    pub family: String,
+    pub weight: String,
+    pub style: String,
+    pub face: FontFace,
+}
+
+fn parse_font_family_list(source: &str) -> Vec<String> {
+    let mut families = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+
+    for character in source.chars() {
+        match (quote, character) {
+            (Some(active), value) if value == active => {
+                quote = None;
+                current.push(value);
+            }
+            (Some(_), value) => current.push(value),
+            (None, '"' | '\'') => {
+                quote = Some(character);
+                current.push(character);
+            }
+            (None, ',') => {
+                push_font_family(&mut families, &current);
+                current.clear();
+            }
+            (None, value) => current.push(value),
+        }
+    }
+
+    push_font_family(&mut families, &current);
+    families
+}
+
+fn push_font_family(families: &mut Vec<String>, source: &str) {
+    let family = source.trim();
+
+    if family.is_empty() {
+        return;
+    }
+
+    let unquoted = if family.len() >= 2 {
+        let first = family.chars().next().unwrap_or_default();
+        let last = family.chars().next_back().unwrap_or_default();
+
+        if (first == '"' || first == '\'') && first == last {
+            &family[first.len_utf8()..family.len() - last.len_utf8()]
+        } else {
+            family
+        }
+    } else {
+        family
+    };
+
+    let family = unquoted.trim();
+    if !family.is_empty() {
+        families.push(family.to_owned());
+    }
+}
+
+fn css_font_weight(value: &str) -> u16 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "normal" => 400,
+        "bold" => 700,
+        "bolder" => 700,
+        "lighter" => 300,
+        other => other.parse::<u16>().unwrap_or(400).clamp(1, 1000),
+    }
+}
+
+fn css_font_style(value: &str) -> &'static str {
+    match value
+        .trim()
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or("normal")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "italic" => "italic",
+        "oblique" => "oblique",
+        _ => "normal",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -351,7 +439,7 @@ pub fn layout_document(
     styles: &ComputedStyles,
     options: LayoutOptions,
 ) -> LayoutTree {
-    layout_document_internal(document, styles, options, None)
+    layout_document_internal(document, styles, options, None, &[])
 }
 
 /// Calculate layout using real font advances and vertical metrics.
@@ -361,7 +449,19 @@ pub fn layout_document_with_font(
     options: LayoutOptions,
     font: &FontFace,
 ) -> LayoutTree {
-    layout_document_internal(document, styles, options, Some(font))
+    layout_document_internal(document, styles, options, Some(font), &[])
+}
+
+/// Calculate layout using CSS family, weight, and style matching against
+/// loaded @font-face resources. The optional font is the final host fallback.
+pub fn layout_document_with_fonts(
+    document: &Document,
+    styles: &ComputedStyles,
+    options: LayoutOptions,
+    fonts: &[LoadedFontFace],
+    fallback: Option<&FontFace>,
+) -> LayoutTree {
+    layout_document_internal(document, styles, options, fallback, fonts)
 }
 
 fn layout_document_internal<'a>(
@@ -369,6 +469,7 @@ fn layout_document_internal<'a>(
     styles: &'a ComputedStyles,
     options: LayoutOptions,
     font: Option<&'a FontFace>,
+    font_faces: &'a [LoadedFontFace],
 ) -> LayoutTree {
     let width = finite_positive(options.viewport_width_px, 800.0);
     let height = options
@@ -388,6 +489,7 @@ fn layout_document_internal<'a>(
         document,
         styles,
         font,
+        font_faces,
         options: normalized,
         boxes: HashMap::new(),
         fragments: Vec::new(),
@@ -458,6 +560,7 @@ struct LayoutBuilder<'a> {
     document: &'a Document,
     styles: &'a ComputedStyles,
     font: Option<&'a FontFace>,
+    font_faces: &'a [LoadedFontFace],
     options: NormalizedOptions,
     boxes: HashMap<NodeId, LayoutBox>,
     fragments: Vec<LayoutFragment>,
@@ -467,9 +570,81 @@ struct LayoutBuilder<'a> {
     inline_box_lines: HashMap<NodeId, Vec<InlineBoxLineRects>>,
 }
 
-impl LayoutBuilder<'_> {
+impl<'a> LayoutBuilder<'a> {
     fn style(&self, id: NodeId) -> ComputedStyle {
         self.styles.get(id).cloned().unwrap_or_default()
+    }
+
+    fn inherited_font_property(&self, id: NodeId, property: &str) -> Option<String> {
+        let mut current = Some(id);
+
+        while let Some(node_id) = current {
+            let Some(node) = self.document.get(node_id) else {
+                break;
+            };
+            let parent = node.parent();
+
+            if node.element().is_some() {
+                if let Some(value) = self.style(node_id).get(property) {
+                    match value.trim().to_ascii_lowercase().as_str() {
+                        "inherit" | "unset" => {
+                            current = parent;
+                            continue;
+                        }
+                        "initial" => return None,
+                        _ => return Some(value.trim().to_owned()),
+                    }
+                }
+            }
+
+            current = parent;
+        }
+
+        None
+    }
+
+    fn font_for_node(&self, id: NodeId) -> Option<&'a FontFace> {
+        let Some(families) = self.inherited_font_property(id, "font-family") else {
+            return self.font;
+        };
+
+        let weight = self
+            .inherited_font_property(id, "font-weight")
+            .unwrap_or_else(|| "normal".to_owned());
+        let style = self
+            .inherited_font_property(id, "font-style")
+            .unwrap_or_else(|| "normal".to_owned());
+
+        let requested_weight = css_font_weight(&weight);
+        let requested_style = css_font_style(&style);
+
+        for family in parse_font_family_list(&families) {
+            let selected = self
+                .font_faces
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.family.eq_ignore_ascii_case(&family))
+                .min_by_key(|(index, candidate)| {
+                    let candidate_weight = css_font_weight(&candidate.weight);
+                    let candidate_style = css_font_style(&candidate.style);
+                    let style_penalty = if candidate_style == requested_style {
+                        0_u8
+                    } else if candidate_style == "normal" {
+                        1
+                    } else {
+                        2
+                    };
+                    let weight_distance = candidate_weight.abs_diff(requested_weight);
+
+                    (style_penalty, weight_distance, *index)
+                });
+
+            if let Some((_, selected)) = selected {
+                return Some(&selected.face);
+            }
+        }
+
+        self.font
     }
 
     fn font_size_for_node(&self, id: NodeId) -> f32 {
@@ -552,7 +727,9 @@ impl LayoutBuilder<'_> {
         let font_size = self.font_size_for_node(id);
         let font_scale = font_size / self.options.font_size;
 
-        let font_metrics = self.font.map(|font| font.metrics_at_size(font_size));
+        let font_metrics = self
+            .font_for_node(id)
+            .map(|font| font.metrics_at_size(font_size));
 
         let ascent = font_metrics
             .map(|metrics| metrics.ascent_px)
@@ -874,7 +1051,7 @@ impl LayoutBuilder<'_> {
             width,
             self.options.character_width,
             line_metrics,
-            self.font,
+            self.font_for_node(parent_id),
         );
 
         let mut inline_fragments = Vec::new();
@@ -892,7 +1069,7 @@ impl LayoutBuilder<'_> {
     fn layout_inline_node(
         &mut self,
         id: NodeId,
-        cursor: &mut InlineCursor,
+        cursor: &mut InlineCursor<'a>,
         depth: usize,
     ) -> Vec<InlineFragment> {
         if depth >= 64 {
@@ -907,6 +1084,7 @@ impl LayoutBuilder<'_> {
             NodeKind::Text(text) => {
                 let start = self.fragments.len();
                 let text_metrics = self.text_metrics_for_node(id);
+                cursor.set_font(self.font_for_node(id));
 
                 cursor.place_text(
                     id,
@@ -1514,6 +1692,10 @@ impl<'font> InlineCursor<'font> {
             pending_space: false,
             pending_space_width: 0.0,
         }
+    }
+
+    fn set_font(&mut self, font: Option<&'font FontFace>) {
+        self.font = font;
     }
 
     fn advance_for(&self, character: char, metrics: ResolvedTextMetrics) -> f32 {
@@ -2298,6 +2480,69 @@ mod tests {
     fn font_loader_rejects_invalid_font_data() {
         let result = FontFace::from_bytes(vec![0_u8; 64]);
         assert!(matches!(result, Err(FontError::InvalidFont)));
+    }
+
+    #[test]
+    fn css_font_family_selects_a_loaded_face_for_inherited_text() {
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        ];
+
+        let Some(font_path) = candidates
+            .iter()
+            .copied()
+            .find(|candidate| Path::new(candidate).exists())
+        else {
+            eprintln!("No installed test font; skipping named-font assertions.");
+            return;
+        };
+
+        let font = FontFace::from_path(font_path).expect("test font should parse");
+        let expected =
+            font.glyph_advance_px('i', 16.0).unwrap() + font.glyph_advance_px('W', 16.0).unwrap();
+
+        let (mut document, body) = basic_document();
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new(
+                "style",
+                "font-family: 'Katz Test', sans-serif",
+            )],
+        );
+        let span = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "font-size:16px")],
+        );
+        append_text(&mut document, span, "iW");
+
+        let styles = compute_styles(&document);
+        let fonts = [LoadedFontFace {
+            family: "Katz Test".to_owned(),
+            weight: "400".to_owned(),
+            style: "normal".to_owned(),
+            face: font,
+        }];
+
+        let tree =
+            layout_document_with_fonts(&document, &styles, LayoutOptions::new(300.0), &fonts, None);
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.text == "iW")
+            .expect("text fragment should be laid out");
+
+        assert!(
+            (fragment.rect.width - expected).abs() < 0.01,
+            "expected named font advance {expected}, got {}",
+            fragment.rect.width
+        );
     }
 
     #[test]

@@ -14,12 +14,12 @@ use katz_core::{
     ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode,
 };
 use katz_css::{
-    ComputedStyles, MediaContext, compute_styles_with_external_stylesheets_and_media,
+    ComputedStyles, MediaContext, compute_styles_with_external_stylesheets_and_media_and_bases,
     media_query_matches,
 };
 use katz_dom::{Document, ElementNamespace, NodeId};
 use katz_layout::{
-    FontFace, LayoutOptions, LayoutTree, layout_document, layout_document_with_font,
+    FontFace, LayoutOptions, LayoutTree, LoadedFontFace, layout_document_with_fonts,
 };
 use katz_net::KatzNetworkLoader;
 use url::Url;
@@ -92,16 +92,33 @@ pub struct NavigationReport {
 }
 
 /// Summary of external stylesheet loading performed for a document.
+/// Summary of CSS font resources discovered and loaded for a document.
 #[derive(Debug, Default)]
-pub struct StylesheetLoadReport {
+pub struct FontLoadReport {
     pub discovered: usize,
     pub loaded: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct StylesheetLoadReport {
+    pub discovered: usize,
+    pub loaded: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    /// Font resource results produced during layout.
+    pub fonts: FontLoadReport,
+}
+
 /// Maximum response body size accepted for one external stylesheet.
 const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum response body size accepted for one font.
+const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum total font data retained during one layout operation.
+const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of @font-face declarations processed per layout operation.
+const MAX_FONT_FACES: usize = 64;
 
 /// One browser page and its isolated network/storage context.
 ///
@@ -254,7 +271,11 @@ impl KatzBrowserSession {
                         continue;
                     }
 
-                    external_stylesheets.push((link.node_id, fetched.response.body));
+                    external_stylesheets.push((
+                        link.node_id,
+                        fetched.response.body,
+                        fetched.response.final_url,
+                    ));
                     report.loaded += 1;
                 }
                 Err(error) => {
@@ -264,13 +285,151 @@ impl KatzBrowserSession {
             }
         }
 
-        let styles = compute_styles_with_external_stylesheets_and_media(
+        let styles = compute_styles_with_external_stylesheets_and_media_and_bases(
             &document,
             &external_stylesheets,
             media_context,
         );
 
         Ok((styles, report))
+    }
+
+    /// Fetch and validate the applicable CSS @font-face resources.
+    ///
+    /// Font failures are recorded independently and never abort page layout.
+    fn load_font_faces(&self, styles: &ComputedStyles) -> (Vec<LoadedFontFace>, FontLoadReport) {
+        let declarations = styles.font_faces();
+        let mut report = FontLoadReport {
+            discovered: declarations.len(),
+            ..FontLoadReport::default()
+        };
+        let mut loaded_fonts = Vec::new();
+        let mut total_bytes = 0usize;
+
+        let Some(document_url) = self
+            .current_url
+            .as_deref()
+            .and_then(|value| Url::parse(value).ok())
+        else {
+            report.skipped = declarations.len();
+            report
+                .errors
+                .push("Font loading requires an active document URL.".to_owned());
+            return (loaded_fonts, report);
+        };
+
+        let Some(runtime) = self.runtime.as_ref() else {
+            report.skipped = declarations.len();
+            return (loaded_fonts, report);
+        };
+
+        let document = runtime.document();
+        let page_base_url = document_base_url(&document, &document_url);
+        let origin = document_url.origin().ascii_serialization();
+
+        for rule in declarations.iter().take(MAX_FONT_FACES) {
+            let candidates = font_source_urls(&rule.src);
+            if candidates.is_empty() {
+                report.skipped += 1;
+                report.errors.push(format!(
+                    "{}: no supported URL source in @font-face src",
+                    rule.font_family
+                ));
+                continue;
+            }
+
+            let base_url = rule
+                .base_url
+                .as_deref()
+                .and_then(|value| Url::parse(value).ok())
+                .unwrap_or_else(|| page_base_url.clone());
+
+            let mut loaded_face = None;
+            let mut last_error = "no usable font source".to_owned();
+
+            for source in candidates {
+                let font_url = match Url::parse(&source) {
+                    Ok(url) => url,
+                    Err(_) => match base_url.join(&source) {
+                        Ok(url) => url,
+                        Err(error) => {
+                            last_error = format!("invalid font URL: {error}");
+                            continue;
+                        }
+                    },
+                };
+
+                let request = ScriptResourceRequest {
+                    src: font_url.as_str().to_owned(),
+                    origin: origin.clone(),
+                    base_url: None,
+                    max_bytes: MAX_FONT_BYTES,
+                };
+
+                let options = ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::Cors,
+                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                };
+
+                let fetched = match self.network.load_binary_resource(&request, &options) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        last_error = format!("font request failed: {error:?}");
+                        continue;
+                    }
+                };
+
+                if let Err(reason) = validate_font_response(&fetched.response.content_type) {
+                    last_error = reason;
+                    continue;
+                }
+
+                let byte_count = fetched.response.body.len();
+                if total_bytes.saturating_add(byte_count) > MAX_TOTAL_FONT_BYTES {
+                    last_error = format!(
+                        "total font data would exceed the {}-byte page limit",
+                        MAX_TOTAL_FONT_BYTES
+                    );
+                    break;
+                }
+
+                match FontFace::from_bytes(fetched.response.body) {
+                    Ok(face) => {
+                        total_bytes += byte_count;
+                        loaded_face = Some(LoadedFontFace {
+                            family: rule.font_family.clone(),
+                            weight: rule.font_weight.clone(),
+                            style: rule.font_style.clone(),
+                            face,
+                        });
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = format!("font parsing failed: {error}");
+                    }
+                }
+            }
+
+            if let Some(face) = loaded_face {
+                loaded_fonts.push(face);
+                report.loaded += 1;
+            } else {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}: {last_error}", rule.font_family));
+            }
+        }
+
+        if declarations.len() > MAX_FONT_FACES {
+            let excess = declarations.len() - MAX_FONT_FACES;
+            report.skipped += excess;
+            report.errors.push(format!(
+                "{excess} @font-face declarations skipped because the per-page limit is {MAX_FONT_FACES}."
+            ));
+        }
+
+        (loaded_fonts, report)
     }
 
     /// Lay out the active document using the default screen media context.
@@ -287,10 +446,13 @@ impl KatzBrowserSession {
         options: LayoutOptions,
         media_context: MediaContext,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
-        let (styles, report) = self.computed_styles_for_media(media_context)?;
+        let (styles, mut report) = self.computed_styles_for_media(media_context)?;
+        let (fonts, font_report) = self.load_font_faces(&styles);
+        report.fonts = font_report;
+
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
-        let layout = layout_document(&document, &styles, options);
+        let layout = layout_document_with_fonts(&document, &styles, options, &fonts, None);
         Ok((layout, report))
     }
 
@@ -310,10 +472,13 @@ impl KatzBrowserSession {
         media_context: MediaContext,
         font: &FontFace,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
-        let (styles, report) = self.computed_styles_for_media(media_context)?;
+        let (styles, mut report) = self.computed_styles_for_media(media_context)?;
+        let (fonts, font_report) = self.load_font_faces(&styles);
+        report.fonts = font_report;
+
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
-        let layout = layout_document_with_font(&document, &styles, options, font);
+        let layout = layout_document_with_fonts(&document, &styles, options, &fonts, Some(font));
         Ok((layout, report))
     }
 
@@ -490,6 +655,156 @@ fn validate_css_response(content_type: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn validate_font_response(content_type: &str) -> Result<(), String> {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    match essence.as_str() {
+        "font/ttf"
+        | "font/otf"
+        | "font/sfnt"
+        | "application/font-sfnt"
+        | "application/x-font-ttf"
+        | "application/x-font-opentype"
+        | "application/octet-stream" => Ok(()),
+        _ => Err(format!("unsupported font Content-Type: {content_type}")),
+    }
+}
+
+/// Split a CSS source list at commas outside quotes and parentheses.
+fn split_css_source_list(source: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, character) in source.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(source[start..index].trim());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    parts.push(source[start..].trim());
+    parts
+}
+
+/// Extract URL candidates and skip explicitly unsupported format() entries.
+fn font_source_urls(source: &str) -> Vec<String> {
+    split_css_source_list(source)
+        .into_iter()
+        .filter_map(font_url_from_source_item)
+        .collect()
+}
+
+fn font_url_from_source_item(item: &str) -> Option<String> {
+    let item = item.trim();
+    let lower = item.to_ascii_lowercase();
+    let start = lower.find("url(")?;
+
+    if !item[..start].trim().is_empty() {
+        return None;
+    }
+
+    let content_start = start + 4;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut close = None;
+
+    for (offset, character) in item[content_start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            '"' | '\'' => quote = Some(character),
+            ')' => {
+                close = Some(content_start + offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let close = close?;
+    let raw_url = item[content_start..close].trim();
+    let url = if raw_url.len() >= 2 {
+        let first = raw_url.chars().next()?;
+        let last = raw_url.chars().next_back()?;
+        if (first == '"' || first == '\'') && first == last {
+            &raw_url[first.len_utf8()..raw_url.len() - last.len_utf8()]
+        } else {
+            raw_url
+        }
+    } else {
+        raw_url
+    };
+
+    if url.trim().is_empty() {
+        return None;
+    }
+
+    let trailing = &item[close + 1..];
+    let trailing_lower = trailing.to_ascii_lowercase();
+
+    if let Some(format_start) = trailing_lower.find("format(") {
+        let format_content = &trailing[format_start + 7..];
+        let format_end = format_content.find(')')?;
+        let format_value = format_content[..format_end]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_ascii_lowercase();
+
+        if !matches!(format_value.as_str(), "truetype" | "opentype") {
+            return None;
+        }
+    }
+
+    Some(url.trim().to_owned())
 }
 
 fn validate_html_response(content_type: &str) -> Result<(), BrowserError> {
@@ -864,6 +1179,16 @@ mod external_stylesheet_loading_tests {
         stream.write_all(response.as_bytes()).unwrap();
     }
 
+    fn respond_bytes(stream: &mut TcpStream, content_type: &str, body: &[u8]) {
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+    }
+
     fn find_id(document: &Document, id: NodeId, wanted: &str) -> Option<NodeId> {
         let node = document.get(id)?;
 
@@ -945,6 +1270,144 @@ mod external_stylesheet_loading_tests {
 
         assert_eq!(computed.display(), Some("block"));
         assert_eq!(computed.visibility(), "hidden");
+    }
+
+    #[test]
+    fn browser_loads_css_font_relative_to_external_stylesheet_and_uses_it() {
+        use std::path::Path;
+
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        ];
+
+        let Some(font_path) = candidates
+            .iter()
+            .copied()
+            .find(|candidate| Path::new(candidate).exists())
+        else {
+            eprintln!("No installed test font; skipping browser font assertions.");
+            return;
+        };
+
+        let font_bytes = std::fs::read(font_path).expect("test font should be readable");
+        let reference_font =
+            FontFace::from_bytes(font_bytes.clone()).expect("test font should parse");
+
+        let expected_width = reference_font.glyph_advance_px('i', 16.0).unwrap()
+            + reference_font.glyph_advance_px('W', 16.0).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 3 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/pages/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html>
+                                    <html><head>
+                                        <link rel="stylesheet" href="/assets/css/site.css">
+                                    </head><body>
+                                        <p id="font-target">iW</p>
+                                    </body></html>"#,
+                            ),
+                            "/assets/css/site.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                r#"
+                                    @font-face {
+                                        font-family: "Katz Remote";
+                                        src: url("../fonts/katz-test.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
+                                    #font-target {
+                                        font-family: "Katz Remote";
+                                        font-size: 16px;
+                                    }
+                                "#,
+                            ),
+                            "/assets/fonts/katz-test.ttf" => {
+                                respond_bytes(&mut stream, "font/ttf", &font_bytes)
+                            }
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Font test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/pages/index.html"))
+            .unwrap();
+
+        let (layout, report) = session.layout(LayoutOptions::new(400.0)).unwrap();
+
+        assert_eq!(report.discovered, 1, "one stylesheet should be discovered");
+        assert_eq!(report.loaded, 1, "the stylesheet should load");
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        assert_eq!(report.fonts.discovered, 1);
+        assert_eq!(report.fonts.loaded, 1, "the TTF should be accepted");
+        assert_eq!(report.fonts.skipped, 0);
+        assert!(report.fonts.errors.is_empty());
+
+        let document = session.runtime().unwrap().document();
+        let paragraph = find_id(&document, document.root(), "font-target").unwrap();
+        let text_id = document.get(paragraph).unwrap().children()[0];
+
+        let fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text_id && fragment.text == "iW")
+            .expect("font target text should have a layout fragment");
+
+        assert!(
+            (fragment.rect.width - expected_width).abs() < 0.01,
+            "CSS font should determine glyph advances: expected {expected_width}, got {}",
+            fragment.rect.width
+        );
+
+        let requests = server.join().expect("font test HTTP server panicked");
+        assert_eq!(
+            requests,
+            vec![
+                "/pages/index.html",
+                "/assets/css/site.css",
+                "/assets/fonts/katz-test.ttf",
+            ],
+            "the font URL must resolve relative to the external stylesheet"
+        );
     }
 
     #[test]

@@ -189,6 +189,22 @@ impl Drop for WorkerPool {
     }
 }
 
+/// A successfully loaded binary resource.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryResourceResponse {
+    /// Unmodified response bytes.
+    pub body: Vec<u8>,
+    pub content_type: String,
+    pub final_url: Option<String>,
+}
+
+/// A binary resource and the host's CORS validation result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BinaryResourceFetchResponse {
+    pub response: BinaryResourceResponse,
+    pub cors_validated: bool,
+}
+
 #[derive(Clone)]
 pub struct KatzNetworkLoader {
     client: Client,
@@ -243,6 +259,19 @@ impl KatzNetworkLoader {
         };
 
         self.fetch(&request, &options).map(|result| result.response)
+    }
+
+    /// Fetch a binary resource without decoding its body as UTF-8.
+    ///
+    /// URL resolution, redirects, HTTPS downgrade protection, credentials,
+    /// CORS validation, and response-size limits use the same policy as
+    /// script resources.
+    pub fn load_binary_resource(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+    ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
+        self.fetch_binary(request, options)
     }
 
     /// Create a loader with a caller-selected timeout and default worker limits.
@@ -300,6 +329,28 @@ impl KatzNetworkLoader {
         request: &ScriptResourceRequest,
         options: &ScriptResourceFetchOptions,
     ) -> Result<ScriptResourceFetchResponse, ScriptResourceError> {
+        let fetched = self.fetch_binary(request, options)?;
+        let response = fetched.response;
+
+        let body = String::from_utf8(response.body).map_err(|_| {
+            ScriptResourceError::Blocked("The script response body is not valid UTF-8".to_owned())
+        })?;
+
+        Ok(ScriptResourceFetchResponse {
+            response: ScriptResourceResponse {
+                body,
+                content_type: response.content_type,
+                final_url: response.final_url,
+            },
+            cors_validated: fetched.cors_validated,
+        })
+    }
+
+    fn fetch_binary(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+    ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
         validate_serialized_origin(&request.origin)?;
 
         let mut current = resolve_request_url(request)?;
@@ -423,7 +474,7 @@ impl KatzNetworkLoader {
         final_url: &Url,
         max_bytes: usize,
         cors_validated: bool,
-    ) -> Result<ScriptResourceFetchResponse, ScriptResourceError> {
+    ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
         let status = response.status();
         if !status.is_success() {
             return Err(ScriptResourceError::Failed(format!(
@@ -471,13 +522,9 @@ impl KatzNetworkLoader {
             return Err(ScriptResourceError::TooLarge { limit: max_bytes });
         }
 
-        let body = String::from_utf8(body_bytes).map_err(|_| {
-            ScriptResourceError::Blocked("The script response body is not valid UTF-8".to_owned())
-        })?;
-
-        Ok(ScriptResourceFetchResponse {
-            response: ScriptResourceResponse {
-                body,
+        Ok(BinaryResourceFetchResponse {
+            response: BinaryResourceResponse {
+                body: body_bytes,
                 content_type,
                 final_url: Some(final_url.as_str().to_owned()),
             },
@@ -1658,6 +1705,38 @@ mod tests {
             result,
             Err(ScriptResourceError::TooLarge { limit: 4 })
         ));
+    }
+
+    #[test]
+    fn binary_resource_preserves_non_utf8_font_bytes() {
+        let body = vec![0x00, 0xff, 0x80, 0x41, 0xfe, 0x7f];
+        let mut raw_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw_response.extend_from_slice(&body);
+
+        let (url, _, _, server) = spawn_server_raw(vec![raw_response]);
+        let loader = KatzNetworkLoader::new().unwrap();
+        let origin = url.origin().ascii_serialization();
+
+        let fetched = loader
+            .load_binary_resource(
+                &test_request(&url, &origin, 1024),
+                &ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::NoCors,
+                    credentials_mode: ScriptResourceCredentialsMode::Include,
+                },
+            )
+            .expect("binary font response should load");
+
+        server.join().unwrap();
+
+        assert_eq!(fetched.response.body, body);
+        assert_eq!(fetched.response.content_type, "font/ttf");
+        assert_eq!(fetched.response.final_url.as_deref(), Some(url.as_str()));
+        assert!(!fetched.cors_validated);
     }
 
     #[test]
