@@ -101,7 +101,7 @@ pub struct NavigationReport {
 
 /// Summary of external stylesheet loading performed for a document.
 /// Summary of CSS font resources discovered and loaded for a document.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FontLoadReport {
     pub discovered: usize,
     /// Faces available to layout, including faces reused from the cache.
@@ -142,9 +142,13 @@ pub struct FontCompletionReport {
     pub loaded: usize,
     pub failed: usize,
     pub errors: Vec<String>,
+    /// True when a newly loaded active-page font produced a replacement layout.
+    pub reflowed: bool,
+    /// Errors encountered while rebuilding the last layout.
+    pub reflow_errors: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StylesheetLoadReport {
     pub discovered: usize,
     pub loaded: usize,
@@ -152,6 +156,15 @@ pub struct StylesheetLoadReport {
     pub errors: Vec<String>,
     /// Font resource results produced during layout.
     pub fonts: FontLoadReport,
+}
+
+/// A replacement layout generated after an asynchronous font becomes usable.
+#[derive(Debug)]
+pub struct ReflowedLayout {
+    /// Updated geometry, text fragments, and document height.
+    pub layout: LayoutTree,
+    /// Stylesheet and font loading report associated with this layout.
+    pub report: StylesheetLoadReport,
 }
 
 /// Maximum response body size accepted for one external stylesheet.
@@ -368,6 +381,15 @@ impl FontCache {
 /// A session is intended to be owned by one application/runtime thread.
 /// Network workers may fetch resources concurrently, but DOM and JavaScript
 /// execution happen only when methods are called on this session.
+#[derive(Clone)]
+struct LastLayoutRequest {
+    generation: u64,
+    options: LayoutOptions,
+    styles: ComputedStyles,
+    stylesheet_report: StylesheetLoadReport,
+    fallback_font: Option<FontFace>,
+}
+
 pub struct KatzBrowserSession {
     engine: KatzEngine,
     network: KatzNetworkLoader,
@@ -381,6 +403,8 @@ pub struct KatzBrowserSession {
     expired_font_faces: RefCell<HashSet<FontDisplayUsageKey>>,
     page_generation: u64,
     font_page_budget: RefCell<FontPageBudget>,
+    last_layout_request: RefCell<Option<LastLayoutRequest>>,
+    reflowed_layout: RefCell<Option<ReflowedLayout>>,
 }
 
 impl KatzBrowserSession {
@@ -410,6 +434,8 @@ impl KatzBrowserSession {
             expired_font_faces: RefCell::new(HashSet::new()),
             page_generation: 0,
             font_page_budget: RefCell::new(FontPageBudget::default()),
+            last_layout_request: RefCell::new(None),
+            reflowed_layout: RefCell::new(None),
         }
     }
 
@@ -465,6 +491,8 @@ impl KatzBrowserSession {
         };
         self.failed_fonts.borrow_mut().clear();
         self.expired_font_faces.borrow_mut().clear();
+        self.last_layout_request.borrow_mut().take();
+        self.reflowed_layout.borrow_mut().take();
 
         Ok(NavigationReport {
             requested_url: requested_url.to_string(),
@@ -569,9 +597,16 @@ impl KatzBrowserSession {
     /// Consume completed font responses on the session-owning thread.
     ///
     /// Network workers only enqueue raw responses. MIME validation, font
-    /// decompression, parsing, and cache mutation all happen here.
+    /// decompression, parsing, and cache mutation all happen here. When a
+    /// newly loaded font is usable by the active page, this also rebuilds
+    /// the most recent layout; retrieve it with `take_reflowed_layout()`.
     pub fn process_async_font_completions(&self) -> FontCompletionReport {
+        self.process_async_font_completions_inner(true)
+    }
+
+    fn process_async_font_completions_inner(&self, rebuild_layout: bool) -> FontCompletionReport {
         let mut report = FontCompletionReport::default();
+        let mut should_reflow = false;
 
         loop {
             let completion = match self.font_completion_rx.borrow().try_recv() {
@@ -592,10 +627,18 @@ impl KatzBrowserSession {
             // Expiry is evaluated at completion time as well as during layout.
             // That prevents a late response from becoming usable merely because
             // the host did not request another layout while it was pending.
+            let mut has_eligible_active_usage = false;
+
             if active_page {
                 if let Some(pending) = pending_resource.as_ref() {
                     let expired = expired_font_display_usages(pending);
-                    self.expired_font_faces.borrow_mut().extend(expired);
+                    let mut expired_faces = self.expired_font_faces.borrow_mut();
+                    expired_faces.extend(expired);
+
+                    has_eligible_active_usage = pending
+                        .usages
+                        .keys()
+                        .any(|usage| !expired_faces.contains(usage));
                 }
             }
 
@@ -686,6 +729,25 @@ impl KatzBrowserSession {
                 .borrow_mut()
                 .insert(completion.key, face, decoded_byte_count);
             report.loaded += 1;
+
+            if active_page && has_eligible_active_usage {
+                should_reflow = true;
+            }
+        }
+
+        if should_reflow && rebuild_layout {
+            match self.reflow_last_layout() {
+                Ok(Some(reflowed)) => {
+                    *self.reflowed_layout.borrow_mut() = Some(reflowed);
+                    report.reflowed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    report
+                        .reflow_errors
+                        .push(format!("layout reflow failed: {error:?}"));
+                }
+            }
         }
 
         report
@@ -761,10 +823,6 @@ impl KatzBrowserSession {
         styles: &ComputedStyles,
         discovery_layout: &LayoutTree,
     ) -> (Vec<LoadedFontFace>, FontLoadReport) {
-        // Drain ready responses before looking at the cache or scheduling more
-        // work. This keeps all font decoding on the session owner thread.
-        let _ = self.process_async_font_completions();
-
         let declarations = styles.font_faces();
         let mut report = FontLoadReport {
             discovered: declarations.len(),
@@ -1022,6 +1080,71 @@ impl KatzBrowserSession {
         (loaded_fonts, report)
     }
 
+    /// Take a replacement layout produced by asynchronous font completion.
+    ///
+    /// Call this after `process_async_font_completions()` returns
+    /// `reflowed == true`. The result is one-shot; a second call returns None.
+    pub fn take_reflowed_layout(&self) -> Option<ReflowedLayout> {
+        self.reflowed_layout.borrow_mut().take()
+    }
+
+    fn remember_layout_request(
+        &self,
+        options: LayoutOptions,
+        styles: ComputedStyles,
+        stylesheet_report: StylesheetLoadReport,
+        fallback_font: Option<FontFace>,
+    ) {
+        *self.last_layout_request.borrow_mut() = Some(LastLayoutRequest {
+            generation: self.page_generation,
+            options,
+            styles,
+            stylesheet_report,
+            fallback_font,
+        });
+
+        self.reflowed_layout.borrow_mut().take();
+    }
+
+    fn reflow_last_layout(&self) -> Result<Option<ReflowedLayout>, BrowserError> {
+        let request = self.last_layout_request.borrow().clone();
+        let Some(request) = request else {
+            return Ok(None);
+        };
+
+        if request.generation != self.page_generation || self.runtime.is_none() {
+            return Ok(None);
+        }
+
+        // Reuse the style snapshot from the original layout. In particular,
+        // do not fetch external stylesheets again just because a font arrived.
+        let styles = request.styles;
+        let mut report = request.stylesheet_report;
+        let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
+        let document = runtime.document();
+
+        let discovery_layout = layout_document_with_fonts(
+            &document,
+            &styles,
+            request.options,
+            &[],
+            request.fallback_font.as_ref(),
+        );
+
+        let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
+        report.fonts = font_report;
+
+        let layout = layout_document_with_fonts(
+            &document,
+            &styles,
+            request.options,
+            &fonts,
+            request.fallback_font.as_ref(),
+        );
+
+        Ok(Some(ReflowedLayout { layout, report }))
+    }
+
     /// Lay out the active document using the default screen media context.
     pub fn layout(
         &self,
@@ -1036,6 +1159,7 @@ impl KatzBrowserSession {
         options: LayoutOptions,
         media_context: MediaContext,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        let _ = self.process_async_font_completions_inner(false);
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
@@ -1043,6 +1167,7 @@ impl KatzBrowserSession {
         let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
         report.fonts = font_report;
         let layout = layout_document_with_fonts(&document, &styles, options, &fonts, None);
+        self.remember_layout_request(options, styles.clone(), report.clone(), None);
         Ok((layout, report))
     }
 
@@ -1062,6 +1187,7 @@ impl KatzBrowserSession {
         media_context: MediaContext,
         font: &FontFace,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        let _ = self.process_async_font_completions_inner(false);
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
@@ -1070,6 +1196,7 @@ impl KatzBrowserSession {
         let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
         report.fonts = font_report;
         let layout = layout_document_with_fonts(&document, &styles, options, &fonts, Some(font));
+        self.remember_layout_request(options, styles.clone(), report.clone(), Some(font.clone()));
         Ok((layout, report))
     }
 
@@ -2284,7 +2411,7 @@ mod external_stylesheet_loading_tests {
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut requests = Vec::new();
 
-            while requests.len() < 7 && Instant::now() < deadline {
+            while requests.len() < 6 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let request = read_request(&mut stream);
@@ -2418,9 +2545,18 @@ mod external_stylesheet_loading_tests {
 
         wait_for_font(&mut session);
 
-        let (scrolled_layout, scrolled_report) = session.layout(scrolled_options).unwrap();
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("font completion should automatically rebuild the scrolled layout");
+        let scrolled_layout = reflowed.layout;
+        let scrolled_report = reflowed.report;
+
         assert!((scrolled_layout.viewport.y - scroll_y).abs() < 0.01);
-        assert_eq!(scrolled_report.fonts.cache_hits, 1);
+        assert_eq!(
+            scrolled_report.fonts.cache_hits, 1,
+            "unexpected stylesheet/font state during automatic reflow: {:#?}",
+            scrolled_report
+        );
         assert_eq!(scrolled_report.fonts.pending, 0);
         assert_eq!(scrolled_report.fonts.unused, 3);
 
@@ -2434,7 +2570,6 @@ mod external_stylesheet_loading_tests {
                 "/assets/css/site.css",
                 "/assets/css/site.css",
                 "/assets/fonts/far.ttf",
-                "/assets/css/site.css",
             ],
             "the far font should only be requested after scrolling near its text"
         );
@@ -2474,7 +2609,7 @@ mod external_stylesheet_loading_tests {
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut requests = Vec::new();
 
-            while requests.len() < 4 && Instant::now() < deadline {
+            while requests.len() < 3 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let request = read_request(&mut stream);
@@ -2585,8 +2720,22 @@ mod external_stylesheet_loading_tests {
         assert_eq!(completion_report.loaded, 1);
         assert_eq!(completion_report.failed, 0);
         assert!(completion_report.errors.is_empty());
+        assert!(
+            completion_report.reflowed,
+            "font completion should rebuild the last layout"
+        );
+        assert!(completion_report.reflow_errors.is_empty());
 
-        let (layout, report) = session.layout(LayoutOptions::new(400.0)).unwrap();
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("font completion should expose its replacement layout");
+        assert!(
+            session.take_reflowed_layout().is_none(),
+            "replacement layouts should be taken only once"
+        );
+
+        let layout = reflowed.layout;
+        let report = reflowed.report;
 
         assert_eq!(report.discovered, 1, "one stylesheet should be discovered");
         assert_eq!(report.loaded, 1, "the stylesheet should load");
@@ -2627,9 +2776,8 @@ mod external_stylesheet_loading_tests {
                 "/pages/index.html",
                 "/assets/css/site.css",
                 "/assets/fonts/katz-test.ttf",
-                "/assets/css/site.css",
             ],
-            "the stylesheet is reloaded, but the cached font is not requested again"
+            "the stylesheet is fetched once, and the cached font is not requested again"
         );
     }
 
