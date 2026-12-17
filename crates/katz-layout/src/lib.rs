@@ -225,6 +225,38 @@ impl LayoutBuilder<'_> {
         self.styles.get(id).cloned().unwrap_or_default()
     }
 
+    fn white_space_for_node(&self, id: NodeId) -> WhiteSpaceMode {
+        let mut current = Some(id);
+
+        while let Some(node_id) = current {
+            let Some(node) = self.document.get(node_id) else {
+                break;
+            };
+            let parent = node.parent();
+
+            if node.element().is_some() {
+                let style = self.style(node_id);
+                if let Some(value) = style.get("white-space") {
+                    match value.trim().to_ascii_lowercase().as_str() {
+                        "normal" => return WhiteSpaceMode::Normal,
+                        "nowrap" => return WhiteSpaceMode::NoWrap,
+                        "pre" => return WhiteSpaceMode::Pre,
+                        "pre-wrap" => return WhiteSpaceMode::PreWrap,
+                        "initial" => return WhiteSpaceMode::Normal,
+                        // white-space is inherited; unset and inherit both
+                        // continue the search through the ancestor chain.
+                        "inherit" | "unset" => {}
+                        _ => {}
+                    }
+                }
+            }
+
+            current = parent;
+        }
+
+        WhiteSpaceMode::Normal
+    }
+
     fn display(&self, id: NodeId) -> String {
         self.style(id)
             .get("display")
@@ -305,14 +337,14 @@ impl LayoutBuilder<'_> {
             return 0.0;
         }
 
-        let margin = edges_from_style(&style, "margin", "margin", available_width, true);
+        let mut margin = edges_from_style(&style, "margin", "margin", available_width, true);
+        let margin_left_auto = margin_side_is_auto(&style, "left", available_width);
+        let margin_right_auto = margin_side_is_auto(&style, "right", available_width);
         let padding = edges_from_style(&style, "padding", "padding", available_width, false);
         let border = edges_from_style(&style, "border-width", "border", available_width, false);
 
         let horizontal_decoration = padding.horizontal() + border.horizontal();
         let vertical_decoration = padding.vertical() + border.vertical();
-
-        let border_x = containing_x + margin.left;
         let border_y = flow_y + margin.top;
 
         let specified_width = style
@@ -323,13 +355,55 @@ impl LayoutBuilder<'_> {
             .get("box-sizing")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("border-box"));
 
-        let content_width = match specified_width {
+        let constraint_to_content_width = |value: f32| {
+            if border_sizing {
+                (value - horizontal_decoration).max(0.0)
+            } else {
+                value
+            }
+        };
+        let min_width = style
+            .get("min-width")
+            .and_then(|value| parse_length(value, available_width))
+            .map(constraint_to_content_width);
+        let max_width = style
+            .get("max-width")
+            .and_then(|value| parse_length(value, available_width))
+            .map(constraint_to_content_width);
+
+        let mut content_width = match specified_width {
             Some(value) if border_sizing => value - horizontal_decoration,
             Some(value) => value,
             None => available_width - margin.horizontal() - horizontal_decoration,
         }
         .max(0.0);
 
+        if let Some(max_width) = max_width {
+            content_width = content_width.min(max_width);
+        }
+        // CSS sizing gives min-width precedence when it exceeds max-width.
+        if let Some(min_width) = min_width {
+            content_width = content_width.max(min_width);
+        }
+
+        // Resolve auto horizontal margins after width constraints are applied.
+        // In this initial block-flow model, negative free space leaves auto
+        // margins at zero and the box overflows its containing block.
+        let free_space =
+            available_width - content_width - horizontal_decoration - margin.left - margin.right;
+        if free_space > 0.0 {
+            match (margin_left_auto, margin_right_auto) {
+                (true, true) => {
+                    margin.left = free_space / 2.0;
+                    margin.right = free_space / 2.0;
+                }
+                (true, false) => margin.left = free_space,
+                (false, true) => margin.right = free_space,
+                (false, false) => {}
+            }
+        }
+
+        let border_x = containing_x + margin.left;
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
 
@@ -437,7 +511,12 @@ impl LayoutBuilder<'_> {
         match kind {
             NodeKind::Text(text) => {
                 let start = self.fragments.len();
-                cursor.place_text(id, &text, &mut self.fragments);
+                cursor.place_text(
+                    id,
+                    &text,
+                    self.white_space_for_node(id),
+                    &mut self.fragments,
+                );
 
                 let rects = self.fragments[start..]
                     .iter()
@@ -449,9 +528,15 @@ impl LayoutBuilder<'_> {
                     self.insert_inline_box(id, "inline", rects);
                 }
             }
-            NodeKind::Element(_) => {
+            NodeKind::Element(element) => {
                 let display = self.display(id);
                 if display == "none" {
+                    return;
+                }
+
+                if element.tag_name.eq_ignore_ascii_case("br") {
+                    let rect = cursor.hard_break(id, &mut self.fragments);
+                    self.insert_inline_box(id, &display, vec![rect]);
                     return;
                 }
 
@@ -526,6 +611,14 @@ impl LayoutBuilder<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhiteSpaceMode {
+    Normal,
+    NoWrap,
+    Pre,
+    PreWrap,
+}
+
 struct InlineCursor {
     start_x: f32,
     start_y: f32,
@@ -535,6 +628,7 @@ struct InlineCursor {
     character_width: f32,
     line_height: f32,
     line_has_content: bool,
+    has_output: bool,
     pending_space: bool,
 }
 
@@ -549,29 +643,140 @@ impl InlineCursor {
             character_width,
             line_height,
             line_has_content: false,
+            has_output: false,
             pending_space: false,
         }
     }
 
-    fn place_text(&mut self, node_id: NodeId, text: &str, output: &mut Vec<LayoutFragment>) {
-        let words = text.split_whitespace().collect::<Vec<_>>();
+    fn place_text(
+        &mut self,
+        node_id: NodeId,
+        text: &str,
+        mode: WhiteSpaceMode,
+        output: &mut Vec<LayoutFragment>,
+    ) {
+        match mode {
+            WhiteSpaceMode::Normal | WhiteSpaceMode::NoWrap => {
+                let words = text.split_whitespace().collect::<Vec<_>>();
 
-        if words.is_empty() {
-            if text.chars().last().is_some_and(char::is_whitespace) {
-                self.pending_space = true;
+                if words.is_empty() {
+                    if text.chars().last().is_some_and(char::is_whitespace) {
+                        self.pending_space = true;
+                    }
+                    return;
+                }
+
+                let leading = text.chars().next().is_some_and(char::is_whitespace);
+
+                for (index, word) in words.iter().enumerate() {
+                    let separated = index > 0 || (index == 0 && (leading || self.pending_space));
+                    self.place_word(
+                        node_id,
+                        word,
+                        separated,
+                        mode == WhiteSpaceMode::Normal,
+                        output,
+                    );
+                    self.pending_space = false;
+                }
+
+                self.pending_space = text.chars().last().is_some_and(char::is_whitespace);
             }
+            WhiteSpaceMode::Pre | WhiteSpaceMode::PreWrap => {
+                self.pending_space = false;
+                let mut run = String::new();
+                let mut chars = text.chars().peekable();
+
+                while let Some(character) = chars.next() {
+                    if character == '\n' || character == '\r' {
+                        self.place_preserved_run(node_id, &run, mode, output);
+                        run.clear();
+
+                        if character == '\r' && chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+
+                        self.hard_break(node_id, output);
+                    } else {
+                        run.push(character);
+                    }
+                }
+
+                self.place_preserved_run(node_id, &run, mode, output);
+                self.pending_space = false;
+            }
+        }
+    }
+
+    fn place_preserved_run(
+        &mut self,
+        node_id: NodeId,
+        run: &str,
+        mode: WhiteSpaceMode,
+        output: &mut Vec<LayoutFragment>,
+    ) {
+        if run.is_empty() {
             return;
         }
 
-        let leading = text.chars().next().is_some_and(char::is_whitespace);
+        if mode == WhiteSpaceMode::Pre {
+            let width = run
+                .chars()
+                .map(|character| {
+                    if character == '\t' {
+                        self.character_width * 8.0
+                    } else {
+                        self.character_width
+                    }
+                })
+                .sum::<f32>();
 
-        for (index, word) in words.iter().enumerate() {
-            let separated = index > 0 || (index == 0 && (leading || self.pending_space));
-            self.place_word(node_id, word, separated, output);
-            self.pending_space = false;
+            output.push(LayoutFragment {
+                node_id,
+                rect: Rect {
+                    x: self.x,
+                    y: self.y,
+                    width,
+                    height: self.line_height,
+                },
+                text: run.to_owned(),
+            });
+
+            self.x += width;
+            self.line_has_content = true;
+            self.has_output = true;
+            return;
         }
 
-        self.pending_space = text.chars().last().is_some_and(char::is_whitespace);
+        // pre-wrap preserves every character, including leading and repeated
+        // spaces. Tabs use an approximate default eight-character advance.
+        let right = self.start_x + self.width;
+        for character in run.chars() {
+            let width = if character == '\t' {
+                self.character_width * 8.0
+            } else {
+                self.character_width
+            };
+
+            if self.line_has_content && self.x + width > right {
+                self.next_line();
+            }
+
+            output.push(LayoutFragment {
+                node_id,
+                rect: Rect {
+                    x: self.x,
+                    y: self.y,
+                    width,
+                    height: self.line_height,
+                },
+                text: character.to_string(),
+            });
+
+            self.x += width;
+            self.line_has_content = true;
+            self.has_output = true;
+        }
     }
 
     fn place_word(
@@ -579,6 +784,7 @@ impl InlineCursor {
         node_id: NodeId,
         word: &str,
         separated: bool,
+        wrap: bool,
         output: &mut Vec<LayoutFragment>,
     ) {
         if word.is_empty() {
@@ -589,14 +795,29 @@ impl InlineCursor {
         let right = self.start_x + self.width;
 
         if self.line_has_content && separated {
-            if self.x + self.character_width + word_width > right {
+            if wrap && self.x + self.character_width + word_width > right {
                 self.next_line();
             } else {
                 self.x += self.character_width;
             }
         }
 
-        if word_width <= self.width {
+        if !wrap {
+            output.push(LayoutFragment {
+                node_id,
+                rect: Rect {
+                    x: self.x,
+                    y: self.y,
+                    width: word_width,
+                    height: self.line_height,
+                },
+                text: word.to_owned(),
+            });
+
+            self.x += word_width;
+            self.line_has_content = true;
+            self.has_output = true;
+        } else if word_width <= self.width {
             if self.line_has_content && self.x + word_width > right {
                 self.next_line();
             }
@@ -614,6 +835,7 @@ impl InlineCursor {
 
             self.x += word_width;
             self.line_has_content = true;
+            self.has_output = true;
         } else {
             for character in word.chars() {
                 if self.line_has_content && self.x + self.character_width > right {
@@ -633,8 +855,29 @@ impl InlineCursor {
 
                 self.x += self.character_width;
                 self.line_has_content = true;
+                self.has_output = true;
             }
         }
+    }
+
+    fn hard_break(&mut self, node_id: NodeId, output: &mut Vec<LayoutFragment>) -> Rect {
+        let rect = Rect {
+            x: self.x,
+            y: self.y,
+            width: 0.0,
+            height: self.line_height,
+        };
+
+        output.push(LayoutFragment {
+            node_id,
+            rect,
+            text: String::new(),
+        });
+
+        self.has_output = true;
+        self.pending_space = false;
+        self.next_line();
+        rect
     }
 
     fn next_line(&mut self) {
@@ -646,6 +889,8 @@ impl InlineCursor {
     fn height(&self) -> f32 {
         if self.line_has_content {
             self.y - self.start_y + self.line_height
+        } else if self.has_output {
+            self.y - self.start_y
         } else {
             0.0
         }
@@ -786,6 +1031,51 @@ fn edges_from_style(
         bottom: side("bottom", defaults.bottom),
         left: side("left", defaults.left),
     }
+}
+
+fn margin_side_is_auto(style: &ComputedStyle, side: &str, reference: f32) -> bool {
+    let property = format!("margin-{side}");
+    if let Some(value) = style.get(&property) {
+        if value.trim().eq_ignore_ascii_case("auto") {
+            return true;
+        }
+        if parse_edge_value(value, reference, true).is_some() {
+            return false;
+        }
+    }
+
+    style
+        .get("margin")
+        .and_then(|value| edge_shorthand_value(value, side))
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("auto"))
+}
+
+fn edge_shorthand_value<'a>(value: &'a str, side: &str) -> Option<&'a str> {
+    let tokens = value.split_ascii_whitespace().collect::<Vec<_>>();
+    let index = match tokens.len() {
+        1 => 0,
+        2 => match side {
+            "top" | "bottom" => 0,
+            "right" | "left" => 1,
+            _ => return None,
+        },
+        3 => match side {
+            "top" => 0,
+            "right" | "left" => 1,
+            "bottom" => 2,
+            _ => return None,
+        },
+        4 => match side {
+            "top" => 0,
+            "right" => 1,
+            "bottom" => 2,
+            "left" => 3,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    tokens.get(index).copied()
 }
 
 fn union_rects(rects: &[Rect]) -> Option<Rect> {
@@ -946,6 +1236,292 @@ mod tests {
         assert!(!tree.get(hidden).unwrap().visible);
         assert_eq!(tree.get(hidden).unwrap().border_box.height, 20.0);
         assert_eq!(tree.get(following).unwrap().border_box.y, 20.0);
+    }
+
+    #[test]
+    fn max_width_centers_auto_width_block() {
+        let (mut document, body) = basic_document();
+        let node = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "max-width:200px;margin:0 auto;height:10px",
+            )],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(400.0));
+        let layout = tree.get(node).unwrap();
+
+        assert_eq!(layout.content_box.width, 200.0);
+        assert_eq!(layout.border_box.x, 100.0);
+        assert_eq!(layout.margin.left, 100.0);
+        assert_eq!(layout.margin.right, 100.0);
+    }
+
+    #[test]
+    fn min_width_wins_when_it_exceeds_max_width() {
+        let (mut document, body) = basic_document();
+        let node = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "width:100px;min-width:180px;max-width:150px;margin:0 auto;height:10px",
+            )],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(400.0));
+        let layout = tree.get(node).unwrap();
+
+        assert_eq!(layout.content_box.width, 180.0);
+        assert_eq!(layout.border_box.x, 110.0);
+        assert_eq!(layout.margin.left, 110.0);
+        assert_eq!(layout.margin.right, 110.0);
+    }
+
+    #[test]
+    fn width_constraints_respect_border_box_sizing() {
+        let (mut document, body) = basic_document();
+        let node = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "box-sizing:border-box;width:300px;max-width:180px;padding:10px;border-width:2px;margin:0 auto;height:10px",
+            )],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(400.0));
+        let layout = tree.get(node).unwrap();
+
+        assert_eq!(layout.border_box.width, 180.0);
+        assert_eq!(layout.content_box.width, 156.0);
+        assert_eq!(layout.border_box.x, 110.0);
+    }
+
+    #[test]
+    fn auto_margins_are_zero_when_fixed_width_block_overflows() {
+        let (mut document, body) = basic_document();
+        let node = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "width:450px;margin:auto;height:10px",
+            )],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(400.0));
+        let layout = tree.get(node).unwrap();
+
+        assert_eq!(layout.border_box.width, 450.0);
+        assert_eq!(layout.border_box.x, 0.0);
+        assert_eq!(layout.margin.left, 0.0);
+        assert_eq!(layout.margin.right, 0.0);
+    }
+
+    #[test]
+    fn single_auto_horizontal_margin_absorbs_remaining_space() {
+        let (mut document, body) = basic_document();
+        let node = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "width:100px;margin-left:auto;margin-right:20px;height:10px",
+            )],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(400.0));
+        let layout = tree.get(node).unwrap();
+
+        assert_eq!(layout.border_box.x, 280.0);
+        assert_eq!(layout.margin.left, 280.0);
+        assert_eq!(layout.margin.right, 20.0);
+    }
+
+    #[test]
+    fn br_forces_a_new_inline_line() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let first = append_text(&mut document, paragraph, "alpha");
+        let br = append(&mut document, paragraph, "br", vec![]);
+        let second = append_text(&mut document, paragraph, "beta");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        assert!(tree.get(br).is_some());
+        assert_eq!(
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == second)
+                .unwrap()
+                .rect
+                .y,
+            20.0
+        );
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 40.0);
+        assert_eq!(
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == first)
+                .unwrap()
+                .rect
+                .y,
+            0.0
+        );
+    }
+
+    #[test]
+    fn normal_white_space_collapses_spaces_and_newlines() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let text = append_text(&mut document, paragraph, "a \n  b");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(100.0));
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].text, "a");
+        assert_eq!(fragments[1].text, "b");
+        assert_eq!(fragments[1].rect.x, 16.0);
+        assert_eq!(fragments[1].rect.y, 0.0);
+    }
+
+    #[test]
+    fn pre_white_space_preserves_spaces_and_explicit_newlines() {
+        let (mut document, body) = basic_document();
+        let pre = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("style", "white-space:pre")],
+        );
+        let text = append_text(&mut document, pre, "a  b\nc");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(40.0));
+        let layout = tree.get(pre).unwrap();
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(layout.content_box.height, 40.0);
+        assert_eq!(fragments.len(), 3);
+        assert_eq!(fragments[0].text, "a  b");
+        assert_eq!(fragments[1].text, "");
+        assert_eq!(fragments[2].text, "c");
+        assert_eq!(fragments[2].rect.y, 20.0);
+    }
+
+    #[test]
+    fn pre_wrap_preserves_spaces_and_wraps_at_character_boundaries() {
+        let (mut document, body) = basic_document();
+        let pre = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("style", "white-space:pre-wrap")],
+        );
+        let text = append_text(&mut document, pre, "a  bc");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(24.0).with_text_metrics(8.0, 20.0),
+        );
+        let layout = tree.get(pre).unwrap();
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(fragments.len(), 5);
+        assert_eq!(fragments[1].text, " ");
+        assert_eq!(fragments[2].text, " ");
+        assert_eq!(fragments[3].text, "b");
+        assert_eq!(fragments[3].rect.y, 20.0);
+        assert_eq!(layout.content_box.height, 40.0);
+    }
+
+    #[test]
+    fn nowrap_collapses_whitespace_without_wrapping() {
+        let (mut document, body) = basic_document();
+        let container = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("style", "white-space:nowrap")],
+        );
+        let text = append_text(&mut document, container, "a bcde f");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(24.0).with_text_metrics(8.0, 20.0),
+        );
+        let layout = tree.get(container).unwrap();
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(fragments.len(), 3);
+        assert_eq!(fragments[0].text, "a");
+        assert_eq!(fragments[1].text, "bcde");
+        assert_eq!(fragments[2].text, "f");
+        assert!(fragments.iter().all(|fragment| fragment.rect.y == 0.0));
+        assert_eq!(layout.content_box.height, 20.0);
+    }
+
+    #[test]
+    fn white_space_inherits_through_inline_elements() {
+        let (mut document, body) = basic_document();
+        let parent = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("style", "white-space:pre")],
+        );
+        let span = append(&mut document, parent, "span", vec![]);
+        let text = append_text(&mut document, span, "one\ntwo");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(100.0));
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(fragments.len(), 3);
+        assert_eq!(fragments[0].text, "one");
+        assert_eq!(fragments[2].text, "two");
+        assert_eq!(fragments[2].rect.y, 20.0);
+        assert_eq!(tree.get(parent).unwrap().content_box.height, 40.0);
     }
 
     #[test]

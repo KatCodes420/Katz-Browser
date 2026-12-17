@@ -1118,4 +1118,141 @@ mod external_stylesheet_loading_tests {
             "expected one document request and one stylesheet request"
         );
     }
+
+    #[test]
+    fn browser_session_lays_out_line_breaks_and_inherited_white_space() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><main id=\"container\"><p id=\"line\">alpha<br id=\"line-break\"><span id=\"after-break\">beta</span></p><div id=\"preserved\"><span id=\"preserved-span\">alpha\n  beta</span></div></main></body></html>",
+                            ),
+                            "/inline.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#container { max-width: 240px; margin: 0 auto; } #preserved { white-space: pre; }",
+                            ),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let (layout, report) = session
+            .layout(katz_layout::LayoutOptions::new(400.0))
+            .unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        let runtime = session.runtime().unwrap();
+        let document = runtime.document();
+
+        let container_id = find_id(&document, document.root(), "container").unwrap();
+        let line_id = find_id(&document, document.root(), "line").unwrap();
+        let break_id = find_id(&document, document.root(), "line-break").unwrap();
+        let after_break_id = find_id(&document, document.root(), "after-break").unwrap();
+        let preserved_id = find_id(&document, document.root(), "preserved").unwrap();
+        let preserved_span_id = find_id(&document, document.root(), "preserved-span").unwrap();
+
+        let first_text_id = document.get(line_id).unwrap().children()[0];
+        let after_break_text_id = document.get(after_break_id).unwrap().children()[0];
+        let preserved_text_id = document.get(preserved_span_id).unwrap().children()[0];
+
+        // External CSS constrains and centers the container.
+        let container = layout.get(container_id).unwrap();
+        assert_eq!(container.border_box.x, 80.0);
+        assert_eq!(container.border_box.width, 240.0);
+
+        // A real <br> moves following inline content to the next line.
+        let line = layout.get(line_id).unwrap();
+        assert_eq!(line.content_box.height, 40.0);
+
+        let break_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == break_id)
+            .unwrap();
+        assert_eq!(break_fragment.rect.y, 0.0);
+
+        let first_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == first_text_id)
+            .unwrap();
+        let after_break_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == after_break_text_id)
+            .unwrap();
+
+        assert_eq!(first_fragment.rect.y, 0.0);
+        assert_eq!(after_break_fragment.rect.y, 20.0);
+
+        // white-space: pre on the parent is inherited by the nested span.
+        let preserved = layout.get(preserved_id).unwrap();
+        assert_eq!(preserved.border_box.y, 40.0);
+        assert_eq!(preserved.content_box.height, 40.0);
+
+        let preserved_fragments = layout
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == preserved_text_id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            preserved_fragments
+                .iter()
+                .map(|fragment| fragment.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "", "  beta"]
+        );
+        assert_eq!(preserved_fragments[0].rect.y, 40.0);
+        assert_eq!(preserved_fragments[2].rect.y, 60.0);
+
+        let requests = server.join().expect("HTTP test server panicked");
+        assert_eq!(
+            requests,
+            vec!["/index.html", "/inline.css"],
+            "expected one document request and one external stylesheet request"
+        );
+    }
 }
