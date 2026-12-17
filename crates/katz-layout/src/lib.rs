@@ -15,10 +15,146 @@
 //! floats, positioning, full inline decorations, and font shaping are not
 //! implemented.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, error::Error, fmt, fs, path::Path, sync::Mutex};
 
 use katz_css::{ComputedStyle, ComputedStyles};
 use katz_dom::{Document, NodeId, NodeKind};
+
+/// Errors returned when loading a font.
+#[derive(Debug)]
+pub enum FontError {
+    Io(std::io::Error),
+    InvalidFont,
+}
+
+impl fmt::Display for FontError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "could not read font: {error}"),
+            Self::InvalidFont => write!(formatter, "invalid or unsupported font file"),
+        }
+    }
+}
+
+impl Error for FontError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::InvalidFont => None,
+        }
+    }
+}
+
+/// Font metrics scaled into CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontMetrics {
+    pub ascent_px: f32,
+    pub descent_px: f32,
+    pub line_gap_px: f32,
+}
+
+/// An owned TrueType/OpenType font face.
+///
+/// Katz owns the font bytes. Parsed faces borrow those bytes temporarily.
+#[derive(Debug)]
+pub struct FontFace {
+    data: Vec<u8>,
+    units_per_em: u16,
+    ascender: i16,
+    descender: i16,
+    line_gap: i16,
+    glyph_advances: Mutex<HashMap<char, Option<u16>>>,
+}
+
+impl FontFace {
+    /// Load and validate the first face in a font file.
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, FontError> {
+        Self::from_bytes(fs::read(path).map_err(FontError::Io)?)
+    }
+
+    /// Load and validate font data from memory.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self, FontError> {
+        let (units_per_em, ascender, descender, line_gap) = {
+            let face = ttf_parser::Face::parse(&data, 0).map_err(|_| FontError::InvalidFont)?;
+
+            (
+                face.units_per_em(),
+                face.ascender(),
+                face.descender(),
+                face.line_gap(),
+            )
+        };
+
+        Ok(Self {
+            data,
+            units_per_em,
+            ascender,
+            descender,
+            line_gap,
+            glyph_advances: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn units_per_em(&self) -> u16 {
+        self.units_per_em
+    }
+
+    /// Return vertical metrics at the requested CSS font size.
+    pub fn metrics_at_size(&self, font_size_px: f32) -> FontMetrics {
+        let size = if font_size_px.is_finite() && font_size_px > 0.0 {
+            font_size_px
+        } else {
+            0.0
+        };
+
+        let scale = size / self.units_per_em as f32;
+
+        FontMetrics {
+            ascent_px: self.ascender.max(0) as f32 * scale,
+            descent_px: self.descender.unsigned_abs() as f32 * scale,
+            line_gap_px: self.line_gap as f32 * scale,
+        }
+    }
+
+    /// Return a character's real horizontal advance in CSS pixels.
+    /// Returns None when the font does not contain the character.
+    pub fn glyph_advance_px(&self, character: char, font_size_px: f32) -> Option<f32> {
+        if !font_size_px.is_finite() || font_size_px <= 0.0 {
+            return None;
+        }
+
+        let units = self.glyph_advance_units(character)?;
+
+        Some(units as f32 * font_size_px / self.units_per_em as f32)
+    }
+
+    fn glyph_advance_units(&self, character: char) -> Option<u16> {
+        {
+            let cache = self
+                .glyph_advances
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            if let Some(cached) = cache.get(&character) {
+                return *cached;
+            }
+        }
+
+        let advance = ttf_parser::Face::parse(&self.data, 0)
+            .ok()
+            .and_then(|face| {
+                let glyph = face.glyph_index(character)?;
+                face.glyph_hor_advance(glyph)
+            });
+
+        let mut cache = self
+            .glyph_advances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        *cache.entry(character).or_insert(advance)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -215,6 +351,25 @@ pub fn layout_document(
     styles: &ComputedStyles,
     options: LayoutOptions,
 ) -> LayoutTree {
+    layout_document_internal(document, styles, options, None)
+}
+
+/// Calculate layout using real font advances and vertical metrics.
+pub fn layout_document_with_font(
+    document: &Document,
+    styles: &ComputedStyles,
+    options: LayoutOptions,
+    font: &FontFace,
+) -> LayoutTree {
+    layout_document_internal(document, styles, options, Some(font))
+}
+
+fn layout_document_internal<'a>(
+    document: &'a Document,
+    styles: &'a ComputedStyles,
+    options: LayoutOptions,
+    font: Option<&'a FontFace>,
+) -> LayoutTree {
     let width = finite_positive(options.viewport_width_px, 800.0);
     let height = options
         .viewport_height_px
@@ -232,6 +387,7 @@ pub fn layout_document(
     let mut builder = LayoutBuilder {
         document,
         styles,
+        font,
         options: normalized,
         boxes: HashMap::new(),
         fragments: Vec::new(),
@@ -271,10 +427,11 @@ struct ResolvedTextMetrics {
     descent: f32,
     baseline_offset: f32,
     font_scale: f32,
+    font_size: f32,
 }
 
 impl ResolvedTextMetrics {
-    fn new(line_height: f32, ascent: f32, descent: f32, font_scale: f32) -> Self {
+    fn new(line_height: f32, ascent: f32, descent: f32, font_scale: f32, font_size: f32) -> Self {
         let leading = line_height - ascent - descent;
 
         Self {
@@ -283,6 +440,7 @@ impl ResolvedTextMetrics {
             descent,
             baseline_offset: ascent + leading * 0.5,
             font_scale,
+            font_size,
         }
     }
 }
@@ -299,6 +457,7 @@ struct InlineBoxLineRects {
 struct LayoutBuilder<'a> {
     document: &'a Document,
     styles: &'a ComputedStyles,
+    font: Option<&'a FontFace>,
     options: NormalizedOptions,
     boxes: HashMap<NodeId, LayoutBox>,
     fragments: Vec<LayoutFragment>,
@@ -393,10 +552,27 @@ impl LayoutBuilder<'_> {
         let font_size = self.font_size_for_node(id);
         let font_scale = font_size / self.options.font_size;
 
-        let ascent = self.options.font_ascent * font_scale;
-        let descent = self.options.font_descent * font_scale;
+        let font_metrics = self.font.map(|font| font.metrics_at_size(font_size));
 
-        let normal_line_height = (self.options.line_height * font_scale).max(ascent + descent);
+        let ascent = font_metrics
+            .map(|metrics| metrics.ascent_px)
+            .unwrap_or(self.options.font_ascent * font_scale);
+
+        let descent = font_metrics
+            .map(|metrics| metrics.descent_px)
+            .unwrap_or(self.options.font_descent * font_scale);
+
+        let line_gap = font_metrics
+            .map(|metrics| metrics.line_gap_px)
+            .unwrap_or(0.0);
+
+        let font_line_height = (ascent + descent + line_gap).max(ascent + descent);
+
+        let normal_line_height = if font_metrics.is_some() {
+            font_line_height
+        } else {
+            (self.options.line_height * font_scale).max(ascent + descent)
+        };
 
         let (specified, owner) = self.line_height_value_for_node(id);
         let normalized = specified.trim().to_ascii_lowercase();
@@ -420,7 +596,7 @@ impl LayoutBuilder<'_> {
                 .unwrap_or(normal_line_height)
         };
 
-        ResolvedTextMetrics::new(line_height, ascent, descent, font_scale)
+        ResolvedTextMetrics::new(line_height, ascent, descent, font_scale, font_size)
     }
 
     fn white_space_for_node(&self, id: NodeId) -> WhiteSpaceMode {
@@ -692,7 +868,14 @@ impl LayoutBuilder<'_> {
 
         let line_metrics = self.text_metrics_for_node(parent_id);
 
-        let mut cursor = InlineCursor::new(x, y, width, self.options.character_width, line_metrics);
+        let mut cursor = InlineCursor::new(
+            x,
+            y,
+            width,
+            self.options.character_width,
+            line_metrics,
+            self.font,
+        );
 
         let mut inline_fragments = Vec::new();
 
@@ -1291,7 +1474,8 @@ enum WhiteSpaceMode {
     PreWrap,
 }
 
-struct InlineCursor {
+struct InlineCursor<'font> {
+    font: Option<&'font FontFace>,
     start_x: f32,
     start_y: f32,
     x: f32,
@@ -1306,9 +1490,17 @@ struct InlineCursor {
     pending_space_width: f32,
 }
 
-impl InlineCursor {
-    fn new(x: f32, y: f32, width: f32, character_width: f32, metrics: ResolvedTextMetrics) -> Self {
+impl<'font> InlineCursor<'font> {
+    fn new(
+        x: f32,
+        y: f32,
+        width: f32,
+        character_width: f32,
+        metrics: ResolvedTextMetrics,
+        font: Option<&'font FontFace>,
+    ) -> Self {
         Self {
+            font,
             start_x: x,
             start_y: y,
             x,
@@ -1322,6 +1514,13 @@ impl InlineCursor {
             pending_space: false,
             pending_space_width: 0.0,
         }
+    }
+
+    fn advance_for(&self, character: char, metrics: ResolvedTextMetrics) -> f32 {
+        self.font
+            .and_then(|font| font.glyph_advance_px(character, metrics.font_size))
+            .filter(|advance| advance.is_finite() && *advance >= 0.0)
+            .unwrap_or_else(|| glyph_advance(character, self.character_width, metrics.font_scale))
     }
 
     fn place_text(
@@ -1339,8 +1538,7 @@ impl InlineCursor {
                 if words.is_empty() {
                     if text.chars().last().is_some_and(char::is_whitespace) {
                         self.pending_space = true;
-                        self.pending_space_width =
-                            glyph_advance(' ', self.character_width, text_metrics.font_scale);
+                        self.pending_space_width = self.advance_for(' ', text_metrics);
                     }
                     return;
                 }
@@ -1362,7 +1560,7 @@ impl InlineCursor {
 
                 self.pending_space = text.chars().last().is_some_and(char::is_whitespace);
                 self.pending_space_width = if self.pending_space {
-                    glyph_advance(' ', self.character_width, text_metrics.font_scale)
+                    self.advance_for(' ', text_metrics)
                 } else {
                     0.0
                 };
@@ -1407,14 +1605,14 @@ impl InlineCursor {
         }
 
         if mode == WhiteSpaceMode::Pre {
-            let space_width = glyph_advance(' ', self.character_width, text_metrics.font_scale);
+            let space_width = self.advance_for(' ', text_metrics);
             let width = run
                 .chars()
                 .map(|character| {
                     if character == '\t' {
                         space_width * 8.0
                     } else {
-                        glyph_advance(character, self.character_width, text_metrics.font_scale)
+                        self.advance_for(character, text_metrics)
                     }
                 })
                 .sum::<f32>();
@@ -1441,9 +1639,9 @@ impl InlineCursor {
         let right = self.start_x + self.width;
         for character in run.chars() {
             let width = if character == '\t' {
-                glyph_advance(' ', self.character_width, text_metrics.font_scale) * 8.0
+                self.advance_for(' ', text_metrics) * 8.0
             } else {
-                glyph_advance(character, self.character_width, text_metrics.font_scale)
+                self.advance_for(character, text_metrics)
             };
 
             if self.line_has_content && self.x + width > right {
@@ -1480,11 +1678,14 @@ impl InlineCursor {
             return;
         }
 
-        let word_width = text_advance(word, self.character_width, text_metrics.font_scale);
+        let word_width = word
+            .chars()
+            .map(|character| self.advance_for(character, text_metrics))
+            .sum::<f32>();
         let space_width = if self.pending_space {
             self.pending_space_width
         } else {
-            glyph_advance(' ', self.character_width, text_metrics.font_scale)
+            self.advance_for(' ', text_metrics)
         };
         let right = self.start_x + self.width;
 
@@ -1532,8 +1733,7 @@ impl InlineCursor {
             self.has_output = true;
         } else {
             for character in word.chars() {
-                let character_width =
-                    glyph_advance(character, self.character_width, text_metrics.font_scale);
+                let character_width = self.advance_for(character, text_metrics);
 
                 if self.line_has_content && self.x + character_width > right {
                     self.next_line();
@@ -1674,12 +1874,6 @@ fn glyph_advance(character: char, average_width: f32, font_scale: f32) -> f32 {
     };
 
     average_width * font_scale * factor
-}
-
-fn text_advance(text: &str, average_width: f32, font_scale: f32) -> f32 {
-    text.chars()
-        .map(|character| glyph_advance(character, average_width, font_scale))
-        .sum()
 }
 
 fn is_block_display(display: &str) -> bool {
@@ -2098,6 +2292,78 @@ mod tests {
         let html = append(&mut document, root, "html", vec![]);
         let body = append(&mut document, html, "body", vec![]);
         (document, body)
+    }
+
+    #[test]
+    fn font_loader_rejects_invalid_font_data() {
+        let result = FontFace::from_bytes(vec![0_u8; 64]);
+        assert!(matches!(result, Err(FontError::InvalidFont)));
+    }
+
+    #[test]
+    fn real_font_metrics_and_glyph_advances_drive_layout() {
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        ];
+
+        let Some(font_path) = candidates
+            .iter()
+            .copied()
+            .find(|candidate| Path::new(candidate).exists())
+        else {
+            eprintln!("No installed test font; skipping font assertions.");
+            return;
+        };
+
+        let font = FontFace::from_path(font_path).expect("installed test font should parse");
+
+        assert!(font.units_per_em() >= 16);
+
+        let metrics = font.metrics_at_size(16.0);
+        assert!(metrics.ascent_px > 0.0);
+        assert!(metrics.descent_px > 0.0);
+
+        let narrow = font.glyph_advance_px('i', 16.0).unwrap();
+        let wide = font.glyph_advance_px('W', 16.0).unwrap();
+
+        assert!(narrow > 0.0);
+        assert!(wide > narrow);
+        assert_eq!(font.glyph_advance_px('i', 16.0), Some(narrow));
+
+        let cached_count = font
+            .glyph_advances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+
+        assert_eq!(cached_count, 2);
+
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let span = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "font-size:24px")],
+        );
+        let text = append_text(&mut document, span, "iW");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document_with_font(&document, &styles, LayoutOptions::new(300.0), &font);
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .unwrap();
+
+        let expected =
+            font.glyph_advance_px('i', 24.0).unwrap() + font.glyph_advance_px('W', 24.0).unwrap();
+
+        assert!((fragment.rect.width - expected).abs() < 0.01);
+        assert!(tree.get(paragraph).unwrap().content_box.height > 0.0);
     }
 
     #[test]

@@ -18,7 +18,9 @@ use katz_css::{
     media_query_matches,
 };
 use katz_dom::{Document, ElementNamespace, NodeId};
-use katz_layout::{LayoutOptions, LayoutTree, layout_document};
+use katz_layout::{
+    FontFace, LayoutOptions, LayoutTree, layout_document, layout_document_with_font,
+};
 use katz_net::KatzNetworkLoader;
 use url::Url;
 
@@ -289,6 +291,29 @@ impl KatzBrowserSession {
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
         let layout = layout_document(&document, &styles, options);
+        Ok((layout, report))
+    }
+
+    /// Lay out the active document with a supplied font using screen media.
+    pub fn layout_with_font(
+        &self,
+        options: LayoutOptions,
+        font: &FontFace,
+    ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        self.layout_for_media_with_font(options, MediaContext::default(), font)
+    }
+
+    /// Compute styles and layout using a supplied font and explicit media context.
+    pub fn layout_for_media_with_font(
+        &self,
+        options: LayoutOptions,
+        media_context: MediaContext,
+        font: &FontFace,
+    ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        let (styles, report) = self.computed_styles_for_media(media_context)?;
+        let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
+        let document = runtime.document();
+        let layout = layout_document_with_font(&document, &styles, options, font);
         Ok((layout, report))
     }
 
