@@ -1170,6 +1170,7 @@ name = "katz-gui"
 version = "0.1.0"
 dependencies = [
  "katz-browser",
+ "katz-core",
  "katz-css",
  "katz-layout",
  "katz-render",

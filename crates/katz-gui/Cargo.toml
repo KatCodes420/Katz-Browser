@@ -12,5 +12,8 @@ katz-render = { path = "../katz-render" }
 softbuffer = "0.4.8"
 winit = "0.30.13"
 
+[dev-dependencies]
+katz-core = { path = "../katz-core" }
+
 [lints]
 workspace = true

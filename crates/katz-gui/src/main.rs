@@ -190,6 +190,244 @@ fn consume_nested_scroll_deltas(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScrollbarDragHit {
+    depth: usize,
+    drag: ScrollbarDrag,
+    target: f32,
+}
+
+fn scrollbar_drag_hit_at(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+    page_scroll_y: f32,
+    x: f64,
+    y: f64,
+) -> Option<ScrollbarDragHit> {
+    if !x.is_finite() || !y.is_finite() || !page_scroll_y.is_finite() {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+
+    for container in layout.scroll_containers(styles) {
+        let vertical = container.max_scroll_y > 0.0;
+        let horizontal = container.max_scroll_x > 0.0;
+
+        if !vertical && !horizontal {
+            continue;
+        }
+
+        let Some(layout_box) = layout
+            .boxes()
+            .into_iter()
+            .find(|item| item.node_id.index() == container.node_index)
+        else {
+            continue;
+        };
+
+        let ancestors = layout.ancestor_boxes(layout_box.node_id);
+        let mut parent_scroll = ScrollOffset::default();
+
+        for ancestor in &ancestors {
+            if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
+                if offset.x.is_finite() {
+                    parent_scroll.x += offset.x.max(0.0);
+                }
+                if offset.y.is_finite() {
+                    parent_scroll.y += offset.y.max(0.0);
+                }
+            }
+        }
+
+        let current = scroll_offsets
+            .get(&container.node_index)
+            .copied()
+            .unwrap_or_default();
+
+        if vertical && container.scrollport.width >= 12.0 {
+            let track_x = container.scrollport.right() - 8.0 - parent_scroll.x;
+            let track_y = container.scrollport.y - page_scroll_y - parent_scroll.y;
+            let track_height =
+                (container.scrollport.height - if horizontal { 8.0 } else { 0.0 }).max(0.0);
+
+            let current_y = if current.y.is_finite() {
+                current.y.clamp(0.0, container.max_scroll_y)
+            } else {
+                0.0
+            };
+
+            if track_height > 0.0
+                && x >= track_x as f64
+                && x < (track_x + 6.0) as f64
+                && y >= track_y as f64
+                && y < (track_y + track_height) as f64
+            {
+                if let Some(thumb) = scrollbar_thumb_geometry(
+                    track_y,
+                    track_height,
+                    container.content_height,
+                    current_y,
+                    container.max_scroll_y,
+                ) {
+                    let on_thumb = y >= thumb.y as f64 && y < (thumb.y + thumb.height) as f64;
+
+                    let target = if on_thumb {
+                        current_y
+                    } else {
+                        scrollbar_track_click_offset(
+                            y as f32,
+                            track_y,
+                            thumb.height,
+                            thumb.travel,
+                            container.max_scroll_y,
+                        )
+                        .unwrap_or(current_y)
+                    };
+
+                    candidates.push(ScrollbarDragHit {
+                        depth: ancestors.len(),
+                        drag: ScrollbarDrag {
+                            node_index: container.node_index,
+                            axis: ScrollbarAxis::Vertical,
+                            pointer_start: y,
+                            initial_offset: target,
+                            max_scroll: container.max_scroll_y,
+                            thumb_travel: thumb.travel,
+                        },
+                        target,
+                    });
+                }
+            }
+        }
+
+        if horizontal && container.scrollport.height >= 12.0 {
+            let track_x = container.scrollport.x - parent_scroll.x;
+            let track_y = container.scrollport.bottom() - page_scroll_y - parent_scroll.y - 8.0;
+            let track_width =
+                (container.scrollport.width - if vertical { 8.0 } else { 0.0 }).max(0.0);
+
+            let current_x = if current.x.is_finite() {
+                current.x.clamp(0.0, container.max_scroll_x)
+            } else {
+                0.0
+            };
+
+            if track_width > 0.0
+                && x >= track_x as f64
+                && x < (track_x + track_width) as f64
+                && y >= track_y as f64
+                && y < (track_y + 6.0) as f64
+            {
+                if let Some(thumb) = scrollbar_thumb_geometry(
+                    track_x,
+                    track_width,
+                    container.content_width,
+                    current_x,
+                    container.max_scroll_x,
+                ) {
+                    let on_thumb = x >= thumb.y as f64 && x < (thumb.y + thumb.height) as f64;
+
+                    let target = if on_thumb {
+                        current_x
+                    } else {
+                        scrollbar_track_click_offset(
+                            x as f32,
+                            track_x,
+                            thumb.height,
+                            thumb.travel,
+                            container.max_scroll_x,
+                        )
+                        .unwrap_or(current_x)
+                    };
+
+                    candidates.push(ScrollbarDragHit {
+                        depth: ancestors.len(),
+                        drag: ScrollbarDrag {
+                            node_index: container.node_index,
+                            axis: ScrollbarAxis::Horizontal,
+                            pointer_start: x,
+                            initial_offset: target,
+                            max_scroll: container.max_scroll_x,
+                            thumb_travel: thumb.travel,
+                        },
+                        target,
+                    });
+                }
+            }
+        }
+    }
+
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.depth));
+    candidates.into_iter().next()
+}
+
+fn scroll_candidates_at_cursor(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+    page_scroll_y: f32,
+    cursor_x: f64,
+    cursor_y: f64,
+) -> Vec<ScrollCandidate> {
+    if !cursor_x.is_finite() || !cursor_y.is_finite() || !page_scroll_y.is_finite() {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+
+    for container in layout.scroll_containers(styles) {
+        if container.max_scroll_x <= 0.0 && container.max_scroll_y <= 0.0 {
+            continue;
+        }
+
+        let Some(layout_box) = layout
+            .boxes()
+            .into_iter()
+            .find(|item| item.node_id.index() == container.node_index)
+        else {
+            continue;
+        };
+
+        let ancestors = layout.ancestor_boxes(layout_box.node_id);
+        let mut parent_scroll = ScrollOffset::default();
+
+        for ancestor in &ancestors {
+            if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
+                if offset.x.is_finite() {
+                    parent_scroll.x += offset.x.max(0.0);
+                }
+                if offset.y.is_finite() {
+                    parent_scroll.y += offset.y.max(0.0);
+                }
+            }
+        }
+
+        let left = container.scrollport.x - parent_scroll.x;
+        let right = container.scrollport.right() - parent_scroll.x;
+        let top = container.scrollport.y - page_scroll_y - parent_scroll.y;
+        let bottom = top + container.scrollport.height;
+
+        if cursor_x < left as f64
+            || cursor_x >= right as f64
+            || cursor_y < top as f64
+            || cursor_y >= bottom as f64
+        {
+            continue;
+        }
+
+        candidates.push(ScrollCandidate {
+            depth: ancestors.len(),
+            node_index: container.node_index,
+            max_x: container.max_scroll_x,
+            max_y: container.max_scroll_y,
+        });
+    }
+
+    candidates
+}
+
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
@@ -391,173 +629,25 @@ impl KatzGui {
     }
 
     fn begin_scrollbar_drag(&mut self, x: f64, y: f64) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-
         let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
             return;
         };
 
-        let mut candidates = Vec::new();
+        let Some(hit) =
+            scrollbar_drag_hit_at(layout, styles, &self.scroll_offsets, self.scroll_y, x, y)
+        else {
+            return;
+        };
 
-        for container in layout.scroll_containers(styles) {
-            let vertical = container.max_scroll_y > 0.0;
-            let horizontal = container.max_scroll_x > 0.0;
-            if !vertical && !horizontal {
-                continue;
-            }
+        let offset = self.scroll_offsets.entry(hit.drag.node_index).or_default();
 
-            let Some(layout_box) = layout
-                .boxes()
-                .into_iter()
-                .find(|item| item.node_id.index() == container.node_index)
-            else {
-                continue;
-            };
-
-            let ancestors = layout.ancestor_boxes(layout_box.node_id);
-            let mut parent_scroll = ScrollOffset::default();
-
-            for ancestor in &ancestors {
-                if let Some(offset) = self.scroll_offsets.get(&ancestor.node_id.index()) {
-                    if offset.x.is_finite() {
-                        parent_scroll.x += offset.x.max(0.0);
-                    }
-                    if offset.y.is_finite() {
-                        parent_scroll.y += offset.y.max(0.0);
-                    }
-                }
-            }
-
-            let current = self
-                .scroll_offsets
-                .get(&container.node_index)
-                .copied()
-                .unwrap_or_default();
-
-            if vertical && container.scrollport.width >= 12.0 {
-                let track_x = container.scrollport.right() - 8.0 - parent_scroll.x;
-                let track_y = container.scrollport.y - self.scroll_y - parent_scroll.y;
-                let track_height =
-                    (container.scrollport.height - if horizontal { 8.0 } else { 0.0 }).max(0.0);
-
-                let current_y = if current.y.is_finite() {
-                    current.y.clamp(0.0, container.max_scroll_y)
-                } else {
-                    0.0
-                };
-
-                if track_height > 0.0
-                    && x >= track_x as f64
-                    && x < (track_x + 6.0) as f64
-                    && y >= track_y as f64
-                    && y < (track_y + track_height) as f64
-                {
-                    if let Some(thumb) = scrollbar_thumb_geometry(
-                        track_y,
-                        track_height,
-                        container.content_height,
-                        current_y,
-                        container.max_scroll_y,
-                    ) {
-                        let on_thumb = y >= thumb.y as f64 && y < (thumb.y + thumb.height) as f64;
-                        let target = if on_thumb {
-                            current_y
-                        } else {
-                            scrollbar_track_click_offset(
-                                y as f32,
-                                track_y,
-                                thumb.height,
-                                thumb.travel,
-                                container.max_scroll_y,
-                            )
-                            .unwrap_or(current_y)
-                        };
-
-                        candidates.push((
-                            ancestors.len(),
-                            ScrollbarDrag {
-                                node_index: container.node_index,
-                                axis: ScrollbarAxis::Vertical,
-                                pointer_start: y,
-                                initial_offset: target,
-                                max_scroll: container.max_scroll_y,
-                                thumb_travel: thumb.travel,
-                            },
-                            target,
-                        ));
-                    }
-                }
-            }
-
-            if horizontal && container.scrollport.height >= 12.0 {
-                let track_x = container.scrollport.x - parent_scroll.x;
-                let track_y = container.scrollport.bottom() - self.scroll_y - parent_scroll.y - 8.0;
-                let track_width =
-                    (container.scrollport.width - if vertical { 8.0 } else { 0.0 }).max(0.0);
-
-                let current_x = if current.x.is_finite() {
-                    current.x.clamp(0.0, container.max_scroll_x)
-                } else {
-                    0.0
-                };
-
-                if track_width > 0.0
-                    && x >= track_x as f64
-                    && x < (track_x + track_width) as f64
-                    && y >= track_y as f64
-                    && y < (track_y + 6.0) as f64
-                {
-                    if let Some(thumb) = scrollbar_thumb_geometry(
-                        track_x,
-                        track_width,
-                        container.content_width,
-                        current_x,
-                        container.max_scroll_x,
-                    ) {
-                        let on_thumb = x >= thumb.y as f64 && x < (thumb.y + thumb.height) as f64;
-                        let target = if on_thumb {
-                            current_x
-                        } else {
-                            scrollbar_track_click_offset(
-                                x as f32,
-                                track_x,
-                                thumb.height,
-                                thumb.travel,
-                                container.max_scroll_x,
-                            )
-                            .unwrap_or(current_x)
-                        };
-
-                        candidates.push((
-                            ancestors.len(),
-                            ScrollbarDrag {
-                                node_index: container.node_index,
-                                axis: ScrollbarAxis::Horizontal,
-                                pointer_start: x,
-                                initial_offset: target,
-                                max_scroll: container.max_scroll_x,
-                                thumb_travel: thumb.travel,
-                            },
-                            target,
-                        ));
-                    }
-                }
-            }
+        match hit.drag.axis {
+            ScrollbarAxis::Horizontal => offset.x = hit.target,
+            ScrollbarAxis::Vertical => offset.y = hit.target,
         }
 
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
-
-        if let Some((_, drag, target)) = candidates.into_iter().next() {
-            let offset = self.scroll_offsets.entry(drag.node_index).or_default();
-            match drag.axis {
-                ScrollbarAxis::Horizontal => offset.x = target,
-                ScrollbarAxis::Vertical => offset.y = target,
-            }
-            self.dragging_scrollbar = Some(drag);
-            self.request_redraw();
-        }
+        self.dragging_scrollbar = Some(hit.drag);
+        self.request_redraw();
     }
 
     fn update_scrollbar_drag(&mut self, x: f64, y: f64) {
@@ -625,57 +715,17 @@ impl KatzGui {
             return;
         }
 
-        let mut candidates = Vec::new();
-
-        if let (Some(layout), Some(styles)) = (self.layout.as_ref(), self.styles.as_ref()) {
-            for container in layout.scroll_containers(styles) {
-                if container.max_scroll_x <= 0.0 && container.max_scroll_y <= 0.0 {
-                    continue;
-                }
-
-                let Some(layout_box) = layout
-                    .boxes()
-                    .into_iter()
-                    .find(|item| item.node_id.index() == container.node_index)
-                else {
-                    continue;
-                };
-
-                let ancestors = layout.ancestor_boxes(layout_box.node_id);
-                let mut parent_scroll = ScrollOffset::default();
-
-                for ancestor in &ancestors {
-                    if let Some(offset) = self.scroll_offsets.get(&ancestor.node_id.index()) {
-                        if offset.x.is_finite() {
-                            parent_scroll.x += offset.x.max(0.0);
-                        }
-                        if offset.y.is_finite() {
-                            parent_scroll.y += offset.y.max(0.0);
-                        }
-                    }
-                }
-
-                let left = container.scrollport.x - parent_scroll.x;
-                let right = container.scrollport.right() - parent_scroll.x;
-                let top = container.scrollport.y - self.scroll_y - parent_scroll.y;
-                let bottom = top + container.scrollport.height;
-
-                if cursor_x < left as f64
-                    || cursor_x >= right as f64
-                    || cursor_y < top as f64
-                    || cursor_y >= bottom as f64
-                {
-                    continue;
-                }
-
-                candidates.push(ScrollCandidate {
-                    depth: ancestors.len(),
-                    node_index: container.node_index,
-                    max_x: container.max_scroll_x,
-                    max_y: container.max_scroll_y,
-                });
-            }
-        }
+        let candidates = match self.layout.as_ref().zip(self.styles.as_ref()) {
+            Some((layout, styles)) => scroll_candidates_at_cursor(
+                layout,
+                styles,
+                &self.scroll_offsets,
+                self.scroll_y,
+                cursor_x,
+                cursor_y,
+            ),
+            None => Vec::new(),
+        };
 
         let remaining =
             consume_nested_scroll_deltas(&mut self.scroll_offsets, candidates, amount_x, amount_y);
@@ -869,6 +919,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod scrollbar_drag_tests {
     use super::*;
+    use katz_core::KatzEngine;
+    use katz_css::compute_styles;
+    use katz_layout::layout_document;
 
     fn close(actual: f32, expected: f32) {
         assert!(
@@ -1013,5 +1066,174 @@ mod scrollbar_drag_tests {
 
         assert_eq!(offsets.get(&2), Some(&ScrollOffset { x: 50.0, y: 0.0 }),);
         assert_eq!(offsets.get(&1), Some(&ScrollOffset { x: 10.0, y: 30.0 }),);
+    }
+
+    fn nested_layout_fixture() -> (LayoutTree, ComputedStyles, usize, usize) {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #outer {
+                    width: 200px; height: 120px;
+                    margin: 0; padding: 0; overflow: auto;
+                  }
+                  #inner {
+                    width: 100px; height: 60px;
+                    margin: 0; padding: 0; overflow: auto;
+                  }
+                  #inner-content {
+                    width: 300px; height: 180px;
+                    margin: 0; padding: 0;
+                  }
+                  #outer-content {
+                    width: 300px; height: 180px;
+                    margin: 0; padding: 0;
+                  }
+                </style>
+              </head>
+              <body>
+                <div id="outer">
+                  <div id="inner"><div id="inner-content"></div></div>
+                  <div id="outer-content"></div>
+                </div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(400.0));
+        let containers = layout.scroll_containers(&styles);
+
+        let outer = containers
+            .iter()
+            .find(|item| (item.scrollport.width - 200.0).abs() < 0.1)
+            .expect("outer scroll container");
+        let inner = containers
+            .iter()
+            .find(|item| (item.scrollport.width - 100.0).abs() < 0.1)
+            .expect("inner scroll container");
+
+        assert!(outer.max_scroll_x > 0.0 && outer.max_scroll_y > 0.0);
+        assert!(inner.max_scroll_x > 0.0 && inner.max_scroll_y > 0.0);
+
+        (layout, styles, outer.node_index, inner.node_index)
+    }
+
+    #[test]
+    fn real_nested_layout_selects_inner_horizontal_and_vertical_scrollbars() {
+        let (layout, styles, outer_id, inner_id) = nested_layout_fixture();
+
+        let inner = layout
+            .scroll_containers(&styles)
+            .into_iter()
+            .find(|item| item.node_index == inner_id)
+            .unwrap();
+
+        let offsets = HashMap::from([(outer_id, ScrollOffset { x: 5.0, y: 10.0 })]);
+
+        let horizontal_hit = scrollbar_drag_hit_at(
+            &layout,
+            &styles,
+            &offsets,
+            0.0,
+            (inner.scrollport.x + 4.0 - 5.0) as f64,
+            (inner.scrollport.bottom() - 5.0 - 10.0) as f64,
+        )
+        .expect("inner horizontal scrollbar hit");
+
+        assert_eq!(horizontal_hit.drag.node_index, inner_id);
+        assert!(matches!(
+            horizontal_hit.drag.axis,
+            ScrollbarAxis::Horizontal
+        ));
+
+        let vertical_hit = scrollbar_drag_hit_at(
+            &layout,
+            &styles,
+            &offsets,
+            0.0,
+            (inner.scrollport.right() - 5.0 - 5.0) as f64,
+            (inner.scrollport.y + 4.0 - 10.0) as f64,
+        )
+        .expect("inner vertical scrollbar hit");
+
+        assert_eq!(vertical_hit.drag.node_index, inner_id);
+        assert!(matches!(vertical_hit.drag.axis, ScrollbarAxis::Vertical));
+    }
+
+    #[test]
+    fn real_nested_layout_routes_wheel_inner_first_and_hands_off_at_edges() {
+        let (layout, styles, outer_id, inner_id) = nested_layout_fixture();
+
+        let containers = layout.scroll_containers(&styles);
+        let outer = containers
+            .iter()
+            .find(|item| item.node_index == outer_id)
+            .unwrap();
+        let inner = containers
+            .iter()
+            .find(|item| item.node_index == inner_id)
+            .unwrap();
+
+        let cursor_x = inner.scrollport.x + 5.0;
+        let cursor_y = inner.scrollport.y + 5.0;
+
+        let candidates = scroll_candidates_at_cursor(
+            &layout,
+            &styles,
+            &HashMap::new(),
+            0.0,
+            cursor_x as f64,
+            cursor_y as f64,
+        );
+
+        assert_eq!(candidates.len(), 2);
+
+        let inner_candidate = candidates
+            .iter()
+            .find(|item| item.node_index == inner_id)
+            .unwrap();
+        let outer_candidate = candidates
+            .iter()
+            .find(|item| item.node_index == outer_id)
+            .unwrap();
+
+        assert!(inner_candidate.depth > outer_candidate.depth);
+
+        let mut offsets = HashMap::from([(
+            inner_id,
+            ScrollOffset {
+                x: inner.max_scroll_x - 10.0,
+                y: inner.max_scroll_y - 10.0,
+            },
+        )]);
+
+        let remainder = consume_nested_scroll_deltas(&mut offsets, candidates, 30.0, 40.0);
+
+        close(remainder.x, 0.0);
+        close(remainder.y, 0.0);
+
+        let inner_offset = offsets.get(&inner_id).unwrap();
+        close(inner_offset.x, inner.max_scroll_x);
+        close(inner_offset.y, inner.max_scroll_y);
+
+        let outer_offset = offsets.get(&outer_id).unwrap();
+        close(outer_offset.x, 20.0);
+        close(outer_offset.y, 30.0);
+
+        let outer_only = scroll_candidates_at_cursor(
+            &layout,
+            &styles,
+            &HashMap::new(),
+            0.0,
+            (outer.scrollport.x + 150.0) as f64,
+            (outer.scrollport.y + 90.0) as f64,
+        );
+
+        assert_eq!(outer_only.len(), 1);
+        assert_eq!(outer_only[0].node_index, outer_id);
     }
 }
