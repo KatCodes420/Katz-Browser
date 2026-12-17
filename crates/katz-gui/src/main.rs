@@ -282,8 +282,52 @@ fn point_inside_overflow_clips(
     true
 }
 
-/// Return the deepest focusable element hit by a pointer position.
-///
+fn dispatch_host_mouse_event(
+    session: &mut KatzBrowserSession,
+    target: NodeId,
+    event_type: &str,
+) -> Result<bool, String> {
+    let runtime = session
+        .runtime_mut()
+        .ok_or_else(|| "No active document runtime".to_owned())?;
+
+    runtime
+        .dispatch_event(target, event_type, true, true)
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// Dispatch mouseup and click using the same retargeting and cancellation
+/// logic used by the GUI. Returns a navigation destination only when the
+/// click was not cancelled and its target is an eligible same-window link.
+fn complete_mouse_click(
+    session: &mut KatzBrowserSession,
+    pressed_target: NodeId,
+    released_target: NodeId,
+) -> Result<Option<String>, String> {
+    dispatch_host_mouse_event(session, released_target, "mouseup")?;
+
+    let click_target = {
+        let runtime = session
+            .runtime()
+            .ok_or_else(|| "No active document runtime".to_owned())?;
+        let document = runtime.document();
+
+        common_inclusive_ancestor(&document, pressed_target, released_target)
+    };
+
+    let Some(click_target) = click_target else {
+        return Ok(None);
+    };
+
+    let not_cancelled = dispatch_host_mouse_event(session, click_target, "click")?;
+
+    if not_cancelled {
+        Ok(session.link_destination(click_target))
+    } else {
+        Ok(None)
+    }
+}
+
 fn common_inclusive_ancestor(document: &Document, left: NodeId, right: NodeId) -> Option<NodeId> {
     if !document.is_connected(left) || !document.is_connected(right) {
         return None;
@@ -1369,14 +1413,10 @@ impl KatzGui {
     }
 
     fn dispatch_pointer_event(&mut self, target: NodeId, event_type: &str) -> bool {
-        let Some(runtime) = self.session.runtime_mut() else {
-            return false;
-        };
-
-        match runtime.dispatch_event(target, event_type, true, true) {
+        match dispatch_host_mouse_event(&mut self.session, target, event_type) {
             Ok(not_canceled) => not_canceled,
             Err(error) => {
-                eprintln!("Could not dispatch {event_type} event: {error:?}");
+                eprintln!("Could not dispatch {event_type} event: {error}");
                 false
             }
         }
@@ -1417,25 +1457,10 @@ impl KatzGui {
             return;
         };
 
-        self.dispatch_pointer_event(released_target, "mouseup");
-
-        let click_target = {
-            let Some(runtime) = self.session.runtime() else {
-                return;
-            };
-            let document = runtime.document();
-            common_inclusive_ancestor(&document, pressed_target, released_target)
-        };
-
-        let Some(click_target) = click_target else {
-            return;
-        };
-
-        // preventDefault on click suppresses link activation.
-        if self.dispatch_pointer_event(click_target, "click") {
-            if let Some(destination) = self.session.link_destination(click_target) {
-                self.navigate_to(&destination);
-            }
+        match complete_mouse_click(&mut self.session, pressed_target, released_target) {
+            Ok(Some(destination)) => self.navigate_to(&destination),
+            Ok(None) => {}
+            Err(error) => eprintln!("Could not complete mouse click: {error}"),
         }
     }
 
@@ -1898,9 +1923,220 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod scrollbar_drag_tests {
     use super::*;
-    use katz_core::KatzEngine;
+    use katz_core::{JsValue, KatzEngine};
     use katz_css::compute_styles;
     use katz_layout::layout_document;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    fn start_local_click_server(
+        pages: Vec<(&'static str, &'static str)>,
+        request_count: usize,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..request_count {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+
+                let mut request = [0_u8; 8192];
+                let length = stream.read(&mut request).unwrap();
+                let request_text = String::from_utf8_lossy(&request[..length]);
+
+                let request_path = request_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let page = pages
+                    .iter()
+                    .find(|(path, _)| *path == request_path)
+                    .map(|(_, body)| *body);
+
+                let (status, body) = page
+                    .map(|body| ("200 OK", body))
+                    .unwrap_or(("404 Not Found", "<h1>Not found</h1>"));
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n\
+                     Content-Type: text/html; charset=utf-8\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\
+                     \r\n\
+                     {body}",
+                    body.len()
+                );
+
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        (format!("http://{address}/index.html"), server)
+    }
+
+    fn session_element_id(session: &KatzBrowserSession, id: &str) -> NodeId {
+        let runtime = session.runtime().expect("active runtime");
+        let document = runtime.document();
+        find_element_by_id(&document, id).expect("fixture element")
+    }
+
+    #[test]
+    fn automated_mouse_link_activation() {
+        let index = r#"
+            <!doctype html>
+            <html>
+            <head><title>Automated Mouse Test</title></head>
+            <body>
+              <a id="link" href="/destination.html">
+                <span id="left">Left part</span>
+                <span id="right">Right part</span>
+              </a>
+
+              <a id="blocked" href="/blocked.html">
+                <span id="blocked-child">Blocked link</span>
+              </a>
+
+              <p>
+                <a id="first" href="/first.html">
+                  <span id="first-child">First link</span>
+                </a>
+                <a id="second" href="/second.html">
+                  <span id="second-child">Second link</span>
+                </a>
+              </p>
+            </body>
+            </html>
+        "#;
+
+        let destination_page = r#"
+            <!doctype html>
+            <html>
+            <head><title>Destination Loaded</title></head>
+            <body><h1>Destination success</h1></body>
+            </html>
+        "#;
+
+        let (start_url, server) = start_local_click_server(
+            vec![
+                ("/index.html", index),
+                ("/destination.html", destination_page),
+            ],
+            2,
+        );
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session.navigate(&start_url).unwrap();
+
+        session
+            .evaluate(
+                r#"
+                let clickLog = "";
+                let blockedClickCount = 0;
+
+                let blocked = document.getElementById("blocked");
+                blocked.addEventListener("mousedown", function(event) {
+                    event.preventDefault();
+                });
+                blocked.addEventListener("click", function(event) {
+                    blockedClickCount = blockedClickCount + 1;
+                    event.preventDefault();
+                });
+
+                let first = document.getElementById("first");
+                first.addEventListener("mousedown", function() {
+                    clickLog = clickLog + "down,";
+                });
+
+                let second = document.getElementById("second");
+                second.addEventListener("mouseup", function() {
+                    clickLog = clickLog + "up,";
+                });
+
+                let link = document.getElementById("link");
+                link.addEventListener("mousedown", function() {
+                    clickLog = clickLog + "down,";
+                });
+                link.addEventListener("mouseup", function() {
+                    clickLog = clickLog + "up,";
+                });
+                link.addEventListener("click", function() {
+                    clickLog = clickLog + "click,";
+                });
+                "#,
+            )
+            .unwrap();
+
+        let blocked = session_element_id(&session, "blocked-child");
+
+        assert!(
+            !dispatch_host_mouse_event(&mut session, blocked, "mousedown").unwrap(),
+            "cancelled mousedown must report preventDefault"
+        );
+
+        assert_eq!(
+            complete_mouse_click(&mut session, blocked, blocked).unwrap(),
+            None,
+            "cancelled click must not produce a navigation destination"
+        );
+
+        assert_eq!(
+            session.evaluate("blockedClickCount").unwrap(),
+            JsValue::Number(1.0),
+            "the blocked link's click listener must run exactly once"
+        );
+
+        // Press inside one link and release inside a different link.
+        let first = session_element_id(&session, "first-child");
+        let second = session_element_id(&session, "second-child");
+
+        assert!(dispatch_host_mouse_event(&mut session, first, "mousedown").unwrap());
+
+        assert_eq!(
+            complete_mouse_click(&mut session, first, second).unwrap(),
+            None,
+            "pressing one link and releasing on another must not activate either"
+        );
+
+        // Press and release on different descendants of the same link.
+        let left = session_element_id(&session, "left");
+        let right = session_element_id(&session, "right");
+
+        assert!(dispatch_host_mouse_event(&mut session, left, "mousedown").unwrap());
+
+        let destination = complete_mouse_click(&mut session, left, right)
+            .unwrap()
+            .expect("nested link click should resolve to its anchor");
+
+        assert!(
+            destination.ends_with("/destination.html"),
+            "unexpected destination: {destination}"
+        );
+
+        assert_eq!(
+            session.evaluate("clickLog").unwrap(),
+            JsValue::String("down,up,down,up,click,".into()),
+            "mousedown, mouseup, and retargeted click must arrive in order"
+        );
+
+        let navigation = session.navigate(&destination).unwrap();
+
+        assert!(
+            navigation.final_url.ends_with("/destination.html"),
+            "destination response did not load: {}",
+            navigation.final_url
+        );
+
+        assert_eq!(session.current_url(), Some(navigation.final_url.as_str()));
+
+        server.join().expect("local test server");
+    }
 
     fn close(actual: f32, expected: f32) {
         assert!(
