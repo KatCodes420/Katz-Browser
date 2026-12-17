@@ -7,6 +7,7 @@ members = [
     "crates/katz-js",
     "crates/katz-browser",
     "crates/katz-css",
+    "crates/katz-layout",
     "crates/katz-net",
 ]
 

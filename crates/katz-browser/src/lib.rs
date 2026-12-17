@@ -18,6 +18,7 @@ use katz_css::{
     media_query_matches,
 };
 use katz_dom::{Document, ElementNamespace, NodeId};
+use katz_layout::{LayoutOptions, LayoutTree, layout_document};
 use katz_net::KatzNetworkLoader;
 use url::Url;
 
@@ -268,6 +269,27 @@ impl KatzBrowserSession {
         );
 
         Ok((styles, report))
+    }
+
+    /// Lay out the active document using the default screen media context.
+    pub fn layout(
+        &self,
+        options: LayoutOptions,
+    ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        self.layout_for_media(options, MediaContext::default())
+    }
+
+    /// Compute styles and layout the active document in an explicit media context.
+    pub fn layout_for_media(
+        &self,
+        options: LayoutOptions,
+        media_context: MediaContext,
+    ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        let (styles, report) = self.computed_styles_for_media(media_context)?;
+        let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
+        let document = runtime.document();
+        let layout = layout_document(&document, &styles, options);
+        Ok((layout, report))
     }
 
     /// URL of the active document, including any redirects.
@@ -1003,6 +1025,97 @@ mod external_stylesheet_loading_tests {
             requests,
             vec!["/index.html", "/print.css"],
             "screen must not fetch the print-only stylesheet"
+        );
+    }
+
+    #[test]
+    fn browser_session_computes_layout_using_external_stylesheets() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/layout.css\"></head><body><main id=\"container\"><p id=\"paragraph\">Hello browser layout</p></main></body></html>",
+                            ),
+                            "/layout.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#container { width: 200px; margin: 5px; padding: 10px; border-width: 2px; } #paragraph { height: 30px; }",
+                            ),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let (layout, report) = session
+            .layout(katz_layout::LayoutOptions::new(400.0))
+            .unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        let runtime = session.runtime().unwrap();
+        let document = runtime.document();
+
+        let container_id = find_id(&document, document.root(), "container").unwrap();
+        let paragraph_id = find_id(&document, document.root(), "paragraph").unwrap();
+
+        let container = layout.get(container_id).unwrap();
+        assert_eq!(container.border_box.x, 5.0);
+        assert_eq!(container.border_box.y, 5.0);
+        assert_eq!(container.border_box.width, 224.0);
+        assert_eq!(container.border_box.height, 54.0);
+        assert_eq!(container.content_box.width, 200.0);
+
+        let paragraph = layout.get(paragraph_id).unwrap();
+        assert_eq!(paragraph.border_box.x, 17.0);
+        assert_eq!(paragraph.border_box.y, 17.0);
+        assert_eq!(paragraph.border_box.width, 200.0);
+        assert_eq!(paragraph.border_box.height, 30.0);
+
+        let requests = server.join().expect("HTTP test server panicked");
+        assert_eq!(
+            requests,
+            vec!["/index.html", "/layout.css"],
+            "expected one document request and one stylesheet request"
         );
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "katz-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+katz-dom = { path = "../katz-dom" }
+katz-css = { path = "../katz-css" }
+
+[lints]
+workspace = true

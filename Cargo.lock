@@ -723,6 +723,7 @@ dependencies = [
  "katz-core",
  "katz-css",
  "katz-dom",
+ "katz-layout",
  "katz-net",
  "url",
 ]
@@ -761,6 +762,14 @@ dependencies = [
 [[package]]
 name = "katz-js"
 version = "0.1.0"
+
+[[package]]
+name = "katz-layout"
+version = "0.1.0"
+dependencies = [
+ "katz-css",
+ "katz-dom",
+]
 
 [[package]]
 name = "katz-net"
