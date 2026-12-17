@@ -499,13 +499,18 @@ impl LayoutBuilder<'_> {
         cursor.height()
     }
 
-    fn layout_inline_node(&mut self, id: NodeId, cursor: &mut InlineCursor, depth: usize) {
+    fn layout_inline_node(
+        &mut self,
+        id: NodeId,
+        cursor: &mut InlineCursor,
+        depth: usize,
+    ) -> Vec<Rect> {
         if depth >= 64 {
-            return;
+            return Vec::new();
         }
 
         let Some(kind) = self.document.get(id).map(|node| node.kind().clone()) else {
-            return;
+            return Vec::new();
         };
 
         match kind {
@@ -525,40 +530,49 @@ impl LayoutBuilder<'_> {
                     .collect::<Vec<_>>();
 
                 if !rects.is_empty() {
-                    self.insert_inline_box(id, "inline", rects);
+                    self.insert_inline_box(id, "inline", rects.clone());
                 }
+
+                rects
             }
             NodeKind::Element(element) => {
                 let display = self.display(id);
                 if display == "none" {
-                    return;
+                    return Vec::new();
                 }
 
                 if element.tag_name.eq_ignore_ascii_case("br") {
                     let rect = cursor.hard_break(id, &mut self.fragments);
                     self.insert_inline_box(id, &display, vec![rect]);
-                    return;
+                    return vec![rect];
                 }
 
-                let start = self.fragments.len();
+                // A block descendant terminates the current inline run,
+                // occupies its own block-flow position, and then resumes
+                // subsequent inline content below that block.
+                if is_block_display(&display) {
+                    let block_y = cursor.block_start_y();
+                    let block_height = self.layout_block(id, cursor.start_x, block_y, cursor.width);
+                    cursor.resume_after_block(block_y + block_height);
+                    return Vec::new();
+                }
+
                 let children = self
                     .document
                     .get(id)
                     .map(|node| node.children().to_vec())
                     .unwrap_or_default();
 
+                let mut rects = Vec::new();
                 for child in children {
-                    self.layout_inline_node(child, cursor, depth + 1);
+                    rects.extend(self.layout_inline_node(child, cursor, depth + 1));
                 }
-
-                let rects = self.fragments[start..]
-                    .iter()
-                    .map(|fragment| fragment.rect)
-                    .collect::<Vec<_>>();
 
                 if !rects.is_empty() {
-                    self.insert_inline_box(id, &display, rects);
+                    self.insert_inline_box(id, &display, rects.clone());
                 }
+
+                rects
             }
             NodeKind::DocumentFragment => {
                 let children = self
@@ -567,14 +581,17 @@ impl LayoutBuilder<'_> {
                     .map(|node| node.children().to_vec())
                     .unwrap_or_default();
 
+                let mut rects = Vec::new();
                 for child in children {
-                    self.layout_inline_node(child, cursor, depth + 1);
+                    rects.extend(self.layout_inline_node(child, cursor, depth + 1));
                 }
+
+                rects
             }
             NodeKind::Document
             | NodeKind::DocumentType { .. }
             | NodeKind::Comment(_)
-            | NodeKind::ProcessingInstruction { .. } => {}
+            | NodeKind::ProcessingInstruction { .. } => Vec::new(),
         }
     }
 
@@ -878,6 +895,22 @@ impl InlineCursor {
         self.pending_space = false;
         self.next_line();
         rect
+    }
+
+    fn block_start_y(&self) -> f32 {
+        if self.line_has_content {
+            self.y + self.line_height
+        } else {
+            self.y
+        }
+    }
+
+    fn resume_after_block(&mut self, y: f32) {
+        self.x = self.start_x;
+        self.y = y;
+        self.line_has_content = false;
+        self.pending_space = false;
+        self.has_output = true;
     }
 
     fn next_line(&mut self) {
@@ -1522,6 +1555,86 @@ mod tests {
         assert_eq!(fragments[2].text, "two");
         assert_eq!(fragments[2].rect.y, 20.0);
         assert_eq!(tree.get(parent).unwrap().content_box.height, 40.0);
+    }
+
+    #[test]
+    fn block_descendant_splits_inline_ancestor_and_preserves_text_order() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let span = append(&mut document, paragraph, "span", vec![]);
+        let before = append_text(&mut document, span, "before");
+
+        let block = append(
+            &mut document,
+            span,
+            "div",
+            vec![Attribute::new("style", "height:30px")],
+        );
+        let block_text = append_text(&mut document, block, "block content");
+        let after = append_text(&mut document, span, "after");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let block_box = tree.get(block).unwrap();
+        let paragraph_box = tree.get(paragraph).unwrap();
+        let span_box = tree.get(span).unwrap();
+
+        assert_eq!(block_box.border_box.y, 20.0);
+        assert_eq!(block_box.border_box.height, 30.0);
+        assert_eq!(paragraph_box.content_box.height, 70.0);
+
+        let fragment_for = |node_id| {
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == node_id)
+                .unwrap()
+        };
+
+        assert_eq!(fragment_for(before).rect.y, 0.0);
+        assert_eq!(fragment_for(block_text).rect.y, 20.0);
+        assert_eq!(fragment_for(after).rect.y, 50.0);
+
+        // The inline ancestor has two fragments, one on either side of
+        // the block. Its own fragments exclude the block's text.
+        assert_eq!(span_box.fragments.len(), 2);
+        assert_eq!(span_box.fragments[0].y, 0.0);
+        assert_eq!(span_box.fragments[1].y, 50.0);
+    }
+
+    #[test]
+    fn block_descendant_inside_deeply_nested_inline_elements_is_laid_out() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let span = append(&mut document, paragraph, "span", vec![]);
+        let emphasis = append(&mut document, span, "em", vec![]);
+        let before = append_text(&mut document, emphasis, "before");
+
+        let block = append(
+            &mut document,
+            emphasis,
+            "div",
+            vec![Attribute::new("style", "height:12px")],
+        );
+        let after = append_text(&mut document, emphasis, "after");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragment_for = |node_id| {
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == node_id)
+                .unwrap()
+        };
+
+        assert_eq!(tree.get(block).unwrap().border_box.y, 20.0);
+        assert_eq!(fragment_for(before).rect.y, 0.0);
+        assert_eq!(fragment_for(after).rect.y, 32.0);
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 52.0);
+
+        assert_eq!(tree.get(emphasis).unwrap().fragments.len(), 2);
+        assert_eq!(tree.get(span).unwrap().fragments.len(), 2);
     }
 
     #[test]

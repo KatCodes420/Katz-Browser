@@ -1255,4 +1255,121 @@ mod external_stylesheet_loading_tests {
             "expected one document request and one external stylesheet request"
         );
     }
+
+    #[test]
+    fn browser_session_lays_out_mixed_inline_and_block_descendants() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/mixed.css\"></head><body><main id=\"host\"><span id=\"wrapper\">before<div id=\"block\">inside</div>after</span></main></body></html>",
+                            ),
+                            "/mixed.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#host { width: 240px; } #block { height: 30px; }",
+                            ),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let (layout, report) = session
+            .layout(katz_layout::LayoutOptions::new(400.0))
+            .unwrap();
+
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        let runtime = session.runtime().unwrap();
+        let document = runtime.document();
+
+        let host_id = find_id(&document, document.root(), "host").unwrap();
+        let wrapper_id = find_id(&document, document.root(), "wrapper").unwrap();
+        let block_id = find_id(&document, document.root(), "block").unwrap();
+
+        let wrapper_children = document.get(wrapper_id).unwrap().children();
+        assert_eq!(wrapper_children.len(), 3);
+
+        let before_text_id = wrapper_children[0];
+        let after_text_id = wrapper_children[2];
+
+        let fragment_for = |node_id| {
+            layout
+                .fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == node_id)
+                .unwrap()
+        };
+
+        // The parent expands to include the first inline line, nested block,
+        // and resumed inline line.
+        let host = layout.get(host_id).unwrap();
+        assert_eq!(host.content_box.width, 240.0);
+        assert_eq!(host.content_box.height, 70.0);
+
+        // The nested block occupies its own block-flow position.
+        let block = layout.get(block_id).unwrap();
+        assert_eq!(block.border_box.x, 0.0);
+        assert_eq!(block.border_box.y, 20.0);
+        assert_eq!(block.border_box.width, 240.0);
+        assert_eq!(block.border_box.height, 30.0);
+
+        // Inline content before and after the nested block remains in order.
+        assert_eq!(fragment_for(before_text_id).rect.y, 0.0);
+        assert_eq!(fragment_for(after_text_id).rect.y, 50.0);
+
+        // The inline wrapper has two separate fragments and excludes the
+        // nested block's own text and geometry.
+        let wrapper = layout.get(wrapper_id).unwrap();
+        assert_eq!(wrapper.fragments.len(), 2);
+        assert_eq!(wrapper.fragments[0].y, 0.0);
+        assert_eq!(wrapper.fragments[1].y, 50.0);
+
+        let requests = server.join().expect("HTTP test server panicked");
+        assert_eq!(
+            requests,
+            vec!["/index.html", "/mixed.css"],
+            "expected one document request and one external stylesheet request"
+        );
+    }
 }
