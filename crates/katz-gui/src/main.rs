@@ -170,6 +170,199 @@ fn next_tab_stop(stops: &[TabStop], active: Option<NodeId>, backwards: bool) -> 
     Some(stops[next_index].node_id)
 }
 
+fn collect_mouse_focus_targets(
+    document: &Document,
+    styles: &ComputedStyles,
+    layout: &LayoutTree,
+) -> Vec<(NodeId, usize, usize)> {
+    fn visit(
+        document: &Document,
+        styles: &ComputedStyles,
+        layout: &LayoutTree,
+        id: NodeId,
+        order: &mut usize,
+        targets: &mut Vec<(NodeId, usize, usize)>,
+    ) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+
+        let document_order = *order;
+        *order += 1;
+
+        if let NodeKind::Element(element) = node.kind() {
+            if has_attribute(document, id, "inert") || !styles.is_displayed(document, id) {
+                return;
+            }
+
+            let tag_name = element.tag_name.to_ascii_lowercase();
+            let explicit_tabindex = element_attribute(document, id, "tabindex")
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .is_some();
+
+            let focusable = explicit_tabindex
+                || is_naturally_tabbable(document, id, element.namespace, &tag_name);
+
+            if focusable
+                && !is_disabled_control(document, id, &tag_name)
+                && styles.is_visible(document, id)
+                && layout.get(id).is_some()
+            {
+                targets.push((id, layout.ancestor_boxes(id).len(), document_order));
+            }
+        }
+
+        let children = node.children().to_vec();
+        for child in children {
+            visit(document, styles, layout, child, order, targets);
+        }
+    }
+
+    let mut targets = Vec::new();
+    let mut order = 0;
+
+    visit(
+        document,
+        styles,
+        layout,
+        document.root(),
+        &mut order,
+        &mut targets,
+    );
+
+    targets
+}
+
+fn point_inside_overflow_clips(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    target: NodeId,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+    x: f32,
+    y: f32,
+) -> bool {
+    for ancestor in layout.ancestor_boxes(target) {
+        let Some(style) = styles.get(ancestor.node_id) else {
+            continue;
+        };
+
+        let (overflow_x, overflow_y) = style.overflow_axes();
+        let clips =
+            |value: &str| matches!(value, "hidden" | "clip" | "auto" | "scroll" | "overlay");
+
+        let clip_x = clips(&overflow_x);
+        let clip_y = clips(&overflow_y);
+
+        if !clip_x && !clip_y {
+            continue;
+        }
+
+        let parent_scroll = effective_gui_scroll(
+            layout.ancestor_boxes(ancestor.node_id),
+            page_scroll_y,
+            scroll_offsets,
+        );
+
+        let port = ancestor.padding_box;
+        let screen_left = port.x - parent_scroll.x;
+        let screen_right = port.right() - parent_scroll.x;
+        let screen_top = port.y - parent_scroll.y;
+        let screen_bottom = port.bottom() - parent_scroll.y;
+
+        if clip_x && (x < screen_left || x >= screen_right) {
+            return false;
+        }
+
+        if clip_y && (y < screen_top || y >= screen_bottom) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Return the deepest focusable element hit by a pointer position.
+///
+/// Descendants such as text wrappers resolve to their own focusable
+/// ancestor. Later DOM siblings win ties where boxes overlap.
+fn focus_target_at_point(
+    document: &Document,
+    styles: &ComputedStyles,
+    layout: &LayoutTree,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+    page_scroll_y: f32,
+    x: f64,
+    y: f64,
+) -> Option<NodeId> {
+    if !x.is_finite() || !y.is_finite() || !page_scroll_y.is_finite() {
+        return None;
+    }
+
+    let x = x as f32;
+    let y = y as f32;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+
+    let targets = collect_mouse_focus_targets(document, styles, layout);
+    let mut best: Option<(usize, usize, NodeId)> = None;
+
+    for (node_id, depth, document_order) in targets {
+        let Some(layout_box) = layout.get(node_id) else {
+            continue;
+        };
+
+        if !point_inside_overflow_clips(
+            layout,
+            styles,
+            node_id,
+            page_scroll_y,
+            scroll_offsets,
+            x,
+            y,
+        ) {
+            continue;
+        }
+
+        let scroll = effective_gui_scroll(
+            layout.ancestor_boxes(node_id),
+            page_scroll_y,
+            scroll_offsets,
+        );
+
+        let mut fragments = layout_box.fragments.clone();
+        if fragments.is_empty() {
+            fragments.push(layout_box.border_box);
+        }
+
+        let hit = fragments.into_iter().any(|rect| {
+            let left = rect.x - scroll.x;
+            let right = rect.right() - scroll.x;
+            let top = rect.y - scroll.y;
+            let bottom = rect.bottom() - scroll.y;
+
+            [left, right, top, bottom]
+                .iter()
+                .all(|value| value.is_finite())
+                && x >= left
+                && x < right
+                && y >= top
+                && y < bottom
+        });
+
+        if hit {
+            let candidate = (depth, document_order, node_id);
+
+            if best.is_none_or(|current| (candidate.0, candidate.1) >= (current.0, current.1)) {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    best.map(|(_, _, node_id)| node_id)
+}
+
 #[derive(Clone, Copy)]
 struct ScrollbarThumb {
     y: f32,
@@ -1036,15 +1229,59 @@ impl KatzGui {
         });
     }
 
-    fn begin_scrollbar_drag(&mut self, x: f64, y: f64) {
-        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
+    fn focus_at_pointer(&mut self, x: f64, y: f64) {
+        let target = {
+            let (Some(styles), Some(layout), Some(runtime)) = (
+                self.styles.as_ref(),
+                self.layout.as_ref(),
+                self.session.runtime(),
+            ) else {
+                return;
+            };
+
+            let document = runtime.document();
+
+            focus_target_at_point(
+                &document,
+                styles,
+                layout,
+                &self.scroll_offsets,
+                self.scroll_y,
+                x,
+                y,
+            )
+        };
+
+        let Some(target) = target else {
             return;
+        };
+
+        let result = self
+            .session
+            .runtime_mut()
+            .map(|runtime| runtime.focus_element(target));
+
+        match result {
+            Some(Ok(())) => {
+                self.scroll_focused_element_into_view(target);
+                self.request_redraw();
+            }
+            Some(Err(error)) => {
+                eprintln!("Could not focus clicked element: {error:?}");
+            }
+            None => {}
+        }
+    }
+
+    fn begin_scrollbar_drag(&mut self, x: f64, y: f64) -> bool {
+        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
+            return false;
         };
 
         let Some(hit) =
             scrollbar_drag_hit_at(layout, styles, &self.scroll_offsets, self.scroll_y, x, y)
         else {
-            return;
+            return false;
         };
 
         let offset = self.scroll_offsets.entry(hit.drag.node_index).or_default();
@@ -1056,6 +1293,7 @@ impl KatzGui {
 
         self.dragging_scrollbar = Some(hit.drag);
         self.request_redraw();
+        true
     }
 
     fn update_scrollbar_drag(&mut self, x: f64, y: f64) {
@@ -1324,7 +1562,9 @@ impl ApplicationHandler<()> for KatzGui {
                 ..
             } => {
                 if let Some((x, y)) = self.cursor_position {
-                    self.begin_scrollbar_drag(x, y);
+                    if !self.begin_scrollbar_drag(x, y) {
+                        self.focus_at_pointer(x, y);
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -1941,6 +2181,217 @@ mod scrollbar_drag_tests {
             "target should fit outer scrollport"
         );
         assert!(page_scroll.abs() < 0.01);
+    }
+
+    #[test]
+    fn mouse_hit_test_selects_deepest_focusable_control() {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #container {
+                    display: block;
+                    width: 140px;
+                    height: 100px;
+                  }
+                  #button {
+                    display: block;
+                    width: 100px;
+                    height: 40px;
+                    margin: 0;
+                  }
+                  #disabled {
+                    display: block;
+                    width: 100px;
+                    height: 30px;
+                    margin: 8px 0 0;
+                  }
+                  #negative {
+                    display: block;
+                    width: 100px;
+                    height: 30px;
+                    margin: 8px 0 0;
+                  }
+                </style>
+              </head>
+              <body>
+                <div id="container" tabindex="0">
+                  <button id="button"><span>Press here</span></button>
+                  <button id="disabled" disabled>Disabled</button>
+                  <div id="negative" tabindex="-1">Programmatic tabindex</div>
+                </div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(240.0).with_viewport_height(180.0),
+        );
+
+        let button = find_element_by_id(&document, "button").unwrap();
+        let disabled = find_element_by_id(&document, "disabled").unwrap();
+        let negative = find_element_by_id(&document, "negative").unwrap();
+
+        let button_rect = layout.get(button).unwrap().border_box;
+        let button_x = (button_rect.x + button_rect.width / 2.0) as f64;
+        let button_y = (button_rect.y + button_rect.height / 2.0) as f64;
+
+        assert_eq!(
+            focus_target_at_point(
+                &document,
+                &styles,
+                &layout,
+                &HashMap::new(),
+                0.0,
+                button_x,
+                button_y,
+            ),
+            Some(button),
+            "clicking button content should focus the button, not its tabindex parent"
+        );
+
+        let disabled_rect = layout.get(disabled).unwrap().border_box;
+        assert_eq!(
+            focus_target_at_point(
+                &document,
+                &styles,
+                &layout,
+                &HashMap::new(),
+                0.0,
+                (disabled_rect.x + disabled_rect.width / 2.0) as f64,
+                (disabled_rect.y + disabled_rect.height / 2.0) as f64,
+            ),
+            Some(find_element_by_id(&document, "container").unwrap()),
+            "disabled controls should not themselves become focus targets"
+        );
+
+        let negative_rect = layout.get(negative).unwrap().border_box;
+        assert_eq!(
+            focus_target_at_point(
+                &document,
+                &styles,
+                &layout,
+                &HashMap::new(),
+                0.0,
+                (negative_rect.x + negative_rect.width / 2.0) as f64,
+                (negative_rect.y + negative_rect.height / 2.0) as f64,
+            ),
+            Some(negative),
+            "a negative tabindex element can still receive mouse focus"
+        );
+    }
+
+    #[test]
+    fn mouse_hit_test_respects_nested_scroll_offsets_and_clipping() {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #scroller {
+                    display: block;
+                    width: 100px;
+                    height: 70px;
+                    margin: 0;
+                    padding: 0;
+                    overflow: auto;
+                  }
+                  #content {
+                    width: 320px;
+                    height: 260px;
+                    margin: 0;
+                    padding: 0;
+                  }
+                  #target {
+                    display: block;
+                    width: 40px;
+                    height: 24px;
+                    margin-left: 230px;
+                    margin-top: 190px;
+                  }
+                </style>
+              </head>
+              <body>
+                <div id="scroller">
+                  <div id="content">
+                    <button id="target">Target</button>
+                  </div>
+                </div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(100.0).with_viewport_height(70.0),
+        );
+
+        let scroller = find_element_by_id(&document, "scroller").unwrap();
+        let target = find_element_by_id(&document, "target").unwrap();
+        let container = layout
+            .scroll_containers(&styles)
+            .into_iter()
+            .find(|item| item.node_index == scroller.index())
+            .expect("scroll container");
+
+        assert!(container.max_scroll_x > 0.0);
+        assert!(container.max_scroll_y > 0.0);
+
+        let target_rect = layout.get(target).unwrap().border_box;
+        let center = |rect: Rect| {
+            (
+                (rect.x + rect.width / 2.0) as f64,
+                (rect.y + rect.height / 2.0) as f64,
+            )
+        };
+
+        let (initial_x, initial_y) = center(target_rect);
+        assert_eq!(
+            focus_target_at_point(
+                &document,
+                &styles,
+                &layout,
+                &HashMap::new(),
+                0.0,
+                initial_x,
+                initial_y,
+            ),
+            None,
+            "off-screen content must not be hit through an overflow clip"
+        );
+
+        let offsets = HashMap::from([(
+            scroller.index(),
+            ScrollOffset {
+                x: container.max_scroll_x,
+                y: container.max_scroll_y,
+            },
+        )]);
+
+        let screen_target = Rect {
+            x: target_rect.x - container.max_scroll_x,
+            y: target_rect.y - container.max_scroll_y,
+            ..target_rect
+        };
+        let (visible_x, visible_y) = center(screen_target);
+
+        assert_eq!(
+            focus_target_at_point(
+                &document, &styles, &layout, &offsets, 0.0, visible_x, visible_y,
+            ),
+            Some(target),
+            "the same target should be hit after its scroll container reveals it"
+        );
     }
 
     fn nested_layout_fixture() -> (LayoutTree, ComputedStyles, usize, usize) {
