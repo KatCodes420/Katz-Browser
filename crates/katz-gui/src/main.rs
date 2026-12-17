@@ -15,7 +15,7 @@ use softbuffer::{Context, Surface};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{ElementState, MouseScrollDelta, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
     keyboard::{Key, NamedKey},
     window::{Window, WindowId},
@@ -23,6 +23,86 @@ use winit::{
 
 type WindowRef = Rc<Window>;
 type WindowSurface = Surface<OwnedDisplayHandle, WindowRef>;
+
+#[derive(Clone, Copy)]
+struct ScrollbarThumb {
+    y: f32,
+    height: f32,
+    travel: f32,
+}
+
+fn scrollbar_thumb_geometry(
+    track_y: f32,
+    track_height: f32,
+    content_height: f32,
+    current: f32,
+    max_scroll: f32,
+) -> Option<ScrollbarThumb> {
+    if ![track_y, track_height, content_height, current, max_scroll]
+        .iter()
+        .all(|v| v.is_finite())
+        || track_height <= 0.0
+        || content_height <= 0.0
+        || max_scroll <= 0.0
+    {
+        return None;
+    }
+    let height = (track_height * track_height / content_height)
+        .max(track_height.min(18.0))
+        .min(track_height);
+    let travel = (track_height - height).max(0.0);
+    let fraction = (current.clamp(0.0, max_scroll) / max_scroll).clamp(0.0, 1.0);
+    Some(ScrollbarThumb {
+        y: track_y + travel * fraction,
+        height,
+        travel,
+    })
+}
+
+fn scrollbar_track_click_offset(
+    pointer_y: f32,
+    track_y: f32,
+    thumb_height: f32,
+    thumb_travel: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    if ![pointer_y, track_y, thumb_height, thumb_travel, max_scroll]
+        .iter()
+        .all(|v| v.is_finite())
+        || thumb_travel <= 0.0
+        || max_scroll <= 0.0
+    {
+        return None;
+    }
+    let fraction = ((pointer_y - track_y - thumb_height / 2.0) / thumb_travel).clamp(0.0, 1.0);
+    Some(fraction * max_scroll)
+}
+
+fn scrollbar_drag_offset(
+    initial: f32,
+    pointer_delta: f32,
+    max_scroll: f32,
+    thumb_travel: f32,
+) -> Option<f32> {
+    if ![initial, pointer_delta, max_scroll, thumb_travel]
+        .iter()
+        .all(|v| v.is_finite())
+        || max_scroll < 0.0
+        || thumb_travel <= 0.0
+    {
+        return None;
+    }
+    Some((initial + pointer_delta * max_scroll / thumb_travel).clamp(0.0, max_scroll))
+}
+
+#[derive(Clone, Copy)]
+struct ScrollbarDrag {
+    node_index: usize,
+    pointer_start_y: f64,
+    initial_offset: f32,
+    max_scroll: f32,
+    thumb_travel: f32,
+}
 
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
@@ -34,6 +114,7 @@ struct KatzGui {
     styles: Option<ComputedStyles>,
     scroll_y: f32,
     scroll_offsets: HashMap<usize, f32>,
+    dragging_scrollbar: Option<ScrollbarDrag>,
     cursor_position: Option<(f64, f64)>,
     title: String,
 }
@@ -58,6 +139,7 @@ impl KatzGui {
             styles: None,
             scroll_y: 0.0,
             scroll_offsets: HashMap::new(),
+            dragging_scrollbar: None,
             cursor_position: None,
             title: format!("Katz Browser — {final_url}"),
         })
@@ -207,6 +289,129 @@ impl KatzGui {
 
             true
         });
+    }
+
+    fn begin_scrollbar_drag(&mut self, x: f64, y: f64) {
+        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
+            return;
+        };
+
+        let mut candidates = Vec::new();
+
+        for container in layout.scroll_containers(styles) {
+            if container.max_scroll_y <= 0.0 || container.scrollport.height <= 0.0 {
+                continue;
+            }
+
+            let Some(layout_box) = layout
+                .boxes()
+                .into_iter()
+                .find(|item| item.node_id.index() == container.node_index)
+            else {
+                continue;
+            };
+
+            let ancestors = layout.ancestor_boxes(layout_box.node_id);
+            let ancestor_scroll = ancestors
+                .iter()
+                .filter_map(|ancestor| self.scroll_offsets.get(&ancestor.node_id.index()))
+                .filter(|offset| offset.is_finite())
+                .map(|offset| offset.max(0.0))
+                .sum::<f32>();
+
+            let track = (
+                container.scrollport.right() - 8.0,
+                container.scrollport.y - self.scroll_y - ancestor_scroll,
+                6.0,
+                container.scrollport.height,
+            );
+
+            if x < track.0 as f64
+                || x >= (track.0 + track.2) as f64
+                || y < track.1 as f64
+                || y >= (track.1 + track.3) as f64
+            {
+                continue;
+            }
+
+            let current = self
+                .scroll_offsets
+                .get(&container.node_index)
+                .copied()
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0)
+                .clamp(0.0, container.max_scroll_y);
+            let Some(thumb) = scrollbar_thumb_geometry(
+                track.1,
+                track.3,
+                container.content_height,
+                current,
+                container.max_scroll_y,
+            ) else {
+                continue;
+            };
+            let thumb_height = thumb.height;
+            let thumb_travel = thumb.travel;
+            let thumb_y = thumb.y;
+
+            let on_thumb = y >= thumb_y as f64 && y < (thumb_y + thumb_height) as f64;
+
+            let target = if on_thumb {
+                current
+            } else {
+                scrollbar_track_click_offset(
+                    y as f32,
+                    track.1,
+                    thumb_height,
+                    thumb_travel,
+                    container.max_scroll_y,
+                )
+                .unwrap_or(current)
+            };
+
+            candidates.push((
+                ancestors.len(),
+                ScrollbarDrag {
+                    node_index: container.node_index,
+                    pointer_start_y: y,
+                    initial_offset: target,
+                    max_scroll: container.max_scroll_y,
+                    thumb_travel,
+                },
+                target,
+            ));
+        }
+
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+
+        if let Some((_, drag, target)) = candidates.into_iter().next() {
+            self.scroll_offsets.insert(drag.node_index, target);
+            self.dragging_scrollbar = Some(drag);
+            self.request_redraw();
+        }
+    }
+
+    fn update_scrollbar_drag(&mut self, y: f64) {
+        let Some(drag) = self.dragging_scrollbar else {
+            return;
+        };
+
+        if !y.is_finite() || drag.thumb_travel <= 0.0 {
+            return;
+        }
+
+        let movement = (y - drag.pointer_start_y) as f32;
+        let Some(offset) = scrollbar_drag_offset(
+            drag.initial_offset,
+            movement,
+            drag.max_scroll,
+            drag.thumb_travel,
+        ) else {
+            return;
+        };
+
+        self.scroll_offsets.insert(drag.node_index, offset);
+        self.request_redraw();
     }
 
     fn set_scroll(&mut self, offset: f32) {
@@ -386,9 +591,26 @@ impl ApplicationHandler<()> for KatzGui {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = Some((position.x, position.y));
+                self.update_scrollbar_drag(position.y);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_position = None;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some((x, y)) = self.cursor_position {
+                    self.begin_scrollbar_drag(x, y);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.dragging_scrollbar = None;
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 MouseScrollDelta::LineDelta(_, lines) => {
@@ -469,4 +691,62 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scrollbar_drag_tests {
+    use super::*;
+
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn thumb_size_and_position_follow_scroll_offset() {
+        let thumb = scrollbar_thumb_geometry(0.0, 100.0, 400.0, 150.0, 300.0).unwrap();
+        close(thumb.height, 25.0);
+        close(thumb.travel, 75.0);
+        close(thumb.y, 37.5);
+    }
+
+    #[test]
+    fn track_click_maps_to_top_middle_and_bottom() {
+        close(
+            scrollbar_track_click_offset(20.0, 10.0, 20.0, 80.0, 400.0).unwrap(),
+            0.0,
+        );
+        close(
+            scrollbar_track_click_offset(60.0, 10.0, 20.0, 80.0, 400.0).unwrap(),
+            200.0,
+        );
+        close(
+            scrollbar_track_click_offset(100.0, 10.0, 20.0, 80.0, 400.0).unwrap(),
+            400.0,
+        );
+    }
+
+    #[test]
+    fn dragging_scales_with_pointer_motion_and_clamps() {
+        close(
+            scrollbar_drag_offset(100.0, 20.0, 400.0, 80.0).unwrap(),
+            200.0,
+        );
+        close(
+            scrollbar_drag_offset(100.0, -100.0, 400.0, 80.0).unwrap(),
+            0.0,
+        );
+        close(
+            scrollbar_drag_offset(100.0, 100.0, 400.0, 80.0).unwrap(),
+            400.0,
+        );
+    }
+
+    #[test]
+    fn invalid_or_zero_sized_scrollbars_are_rejected() {
+        assert!(scrollbar_thumb_geometry(0.0, 0.0, 400.0, 0.0, 300.0).is_none());
+        assert!(scrollbar_drag_offset(0.0, 10.0, 100.0, 0.0).is_none());
+    }
 }
