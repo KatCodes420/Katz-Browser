@@ -1,0 +1,452 @@
+//! CPU text rasterization for the Katz browser layout engine.
+//!
+//! The output uses packed `0x00RRGGBB` pixels, compatible with Softbuffer's
+//! software window buffer. CSS layout determines line breaks and positions;
+//! fontdue supplies anti-aliased glyph coverage bitmaps.
+
+use std::{error::Error, fmt};
+
+use fontdue::{Font, FontSettings};
+use katz_layout::{LayoutFragment, LayoutTree};
+
+const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_FRAME_DIMENSION: u32 = 16_384;
+const MAX_FONT_SIZE_PX: f32 = 256.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+impl Rgb {
+    pub const BLACK: Self = Self::new(0, 0, 0);
+    pub const WHITE: Self = Self::new(255, 255, 255);
+
+    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
+        Self { red, green, blue }
+    }
+
+    /// Packed `0x00RRGGBB` representation used by Softbuffer.
+    pub const fn packed(self) -> u32 {
+        ((self.red as u32) << 16) | ((self.green as u32) << 8) | self.blue as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderOptions {
+    pub width: u32,
+    pub height: u32,
+    pub scroll_y_px: f32,
+    pub font_size_px: f32,
+    pub background: Rgb,
+    pub foreground: Rgb,
+}
+
+impl RenderOptions {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            scroll_y_px: 0.0,
+            font_size_px: 16.0,
+            background: Rgb::WHITE,
+            foreground: Rgb::BLACK,
+        }
+    }
+
+    pub const fn with_scroll(mut self, scroll_y_px: f32) -> Self {
+        self.scroll_y_px = scroll_y_px;
+        self
+    }
+
+    pub const fn with_font_size(mut self, font_size_px: f32) -> Self {
+        self.font_size_px = font_size_px;
+        self
+    }
+
+    pub const fn with_colors(mut self, background: Rgb, foreground: Rgb) -> Self {
+        self.background = background;
+        self.foreground = foreground;
+        self
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RenderError {
+    InvalidDimensions,
+    FrameTooLarge,
+    InvalidFont(String),
+    InvalidOptions,
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDimensions => {
+                write!(f, "render dimensions must be nonzero and within limits")
+            }
+            Self::FrameTooLarge => {
+                write!(f, "requested render frame exceeds the pixel budget")
+            }
+            Self::InvalidFont(message) => {
+                write!(f, "font could not be loaded: {message}")
+            }
+            Self::InvalidOptions => {
+                write!(f, "render options contain invalid numeric values")
+            }
+        }
+    }
+}
+
+impl Error for RenderError {}
+
+/// CPU-rendered frame with pixels packed as `0x00RRGGBB`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+}
+
+impl RenderedFrame {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Pixels can be copied directly into a Softbuffer buffer.
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn pixel_at(&self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+
+        self.pixels
+            .get((y as usize) * (self.width as usize) + (x as usize))
+            .copied()
+    }
+}
+
+/// Rasterizes positioned layout text using a supplied TrueType/OpenType font.
+pub struct Renderer {
+    font: Font,
+}
+
+impl Renderer {
+    /// Parse an owned font byte buffer.
+    pub fn from_font_bytes(bytes: Vec<u8>) -> Result<Self, RenderError> {
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|error| RenderError::InvalidFont(format!("{error:?}")))?;
+
+        Ok(Self { font })
+    }
+
+    /// Render text fragments into a clipped CPU frame.
+    ///
+    /// The layout's document-space positions are translated by `scroll_y_px`.
+    /// Horizontal glyph advances are adjusted to the measured fragment width,
+    /// keeping the rasterized text aligned with the layout engine.
+    pub fn render(
+        &self,
+        layout: &LayoutTree,
+        options: RenderOptions,
+    ) -> Result<RenderedFrame, RenderError> {
+        if options.width == 0
+            || options.height == 0
+            || options.width > MAX_FRAME_DIMENSION
+            || options.height > MAX_FRAME_DIMENSION
+        {
+            return Err(RenderError::InvalidDimensions);
+        }
+
+        let pixel_count = (options.width as usize)
+            .checked_mul(options.height as usize)
+            .ok_or(RenderError::FrameTooLarge)?;
+
+        if pixel_count > MAX_FRAME_PIXELS {
+            return Err(RenderError::FrameTooLarge);
+        }
+
+        if !options.font_size_px.is_finite()
+            || options.font_size_px <= 0.0
+            || options.font_size_px > MAX_FONT_SIZE_PX
+            || !options.scroll_y_px.is_finite()
+        {
+            return Err(RenderError::InvalidOptions);
+        }
+
+        let mut frame = RenderedFrame {
+            width: options.width,
+            height: options.height,
+            pixels: vec![options.background.packed(); pixel_count],
+        };
+
+        let scroll_y = options.scroll_y_px.max(0.0);
+
+        for fragment in layout.fragments() {
+            self.draw_fragment(&mut frame, fragment, options, scroll_y);
+        }
+
+        Ok(frame)
+    }
+
+    fn draw_fragment(
+        &self,
+        frame: &mut RenderedFrame,
+        fragment: &LayoutFragment,
+        options: RenderOptions,
+        scroll_y: f32,
+    ) {
+        if fragment.text.is_empty()
+            || !fragment.rect.x.is_finite()
+            || !fragment.rect.y.is_finite()
+            || !fragment.rect.width.is_finite()
+            || !fragment.rect.height.is_finite()
+            || fragment.rect.width <= 0.0
+            || fragment.rect.height <= 0.0
+        {
+            return;
+        }
+
+        let font_size = options.font_size_px;
+
+        let mut natural_width = 0.0_f32;
+        let mut previous = None;
+
+        for character in fragment.text.chars() {
+            if let Some(previous_character) = previous {
+                natural_width += self
+                    .font
+                    .horizontal_kern(previous_character, character, font_size)
+                    .unwrap_or(0.0);
+            }
+
+            natural_width += self.font.metrics(character, font_size).advance_width;
+            previous = Some(character);
+        }
+
+        if !natural_width.is_finite() || natural_width <= 0.0 {
+            return;
+        }
+
+        let scale_x = (fragment.rect.width / natural_width).clamp(0.25, 4.0);
+        let mut cursor_x = fragment.rect.x;
+
+        // Approximate baseline placement within the layout line box.
+        let baseline = fragment.rect.y - scroll_y
+            + ((fragment.rect.height - font_size).max(0.0) * 0.5)
+            + font_size * 0.8;
+
+        previous = None;
+
+        for character in fragment.text.chars() {
+            if let Some(previous_character) = previous {
+                cursor_x += self
+                    .font
+                    .horizontal_kern(previous_character, character, font_size)
+                    .unwrap_or(0.0)
+                    * scale_x;
+            }
+
+            let (metrics, bitmap) = self.font.rasterize(character, font_size);
+
+            if metrics.width > 0 && metrics.height > 0 {
+                let origin_x = (cursor_x + metrics.xmin as f32 * scale_x).round() as i32;
+                let origin_y =
+                    (baseline - metrics.ymin as f32 - metrics.height as f32).round() as i32;
+
+                self.draw_glyph(
+                    frame,
+                    origin_x,
+                    origin_y,
+                    metrics.width,
+                    metrics.height,
+                    &bitmap,
+                    scale_x,
+                    options.foreground,
+                );
+            }
+
+            cursor_x += metrics.advance_width * scale_x;
+            previous = Some(character);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyph(
+        &self,
+        frame: &mut RenderedFrame,
+        origin_x: i32,
+        origin_y: i32,
+        source_width: usize,
+        source_height: usize,
+        coverage: &[u8],
+        scale_x: f32,
+        color: Rgb,
+    ) {
+        if source_width == 0 || source_height == 0 {
+            return;
+        }
+
+        let destination_width = ((source_width as f32 * scale_x).round() as usize).max(1);
+
+        if coverage.len() < source_width.saturating_mul(source_height) {
+            return;
+        }
+
+        for destination_y in 0..source_height {
+            let target_y = origin_y.saturating_add(destination_y as i32);
+
+            if target_y < 0 || target_y >= frame.height as i32 {
+                continue;
+            }
+
+            for destination_x in 0..destination_width {
+                let target_x = origin_x.saturating_add(destination_x as i32);
+
+                if target_x < 0 || target_x >= frame.width as i32 {
+                    continue;
+                }
+
+                let source_x =
+                    ((destination_x as f32 / scale_x).floor() as usize).min(source_width - 1);
+
+                let alpha = coverage[destination_y * source_width + source_x];
+                if alpha == 0 {
+                    continue;
+                }
+
+                let index = (target_y as usize) * frame.width as usize + target_x as usize;
+
+                blend_pixel(&mut frame.pixels[index], color, alpha);
+            }
+        }
+    }
+}
+
+fn blend_pixel(destination: &mut u32, foreground: Rgb, alpha: u8) {
+    let source_alpha = alpha as u32;
+    let inverse_alpha = 255 - source_alpha;
+
+    let destination_red = (*destination >> 16) & 0xFF;
+    let destination_green = (*destination >> 8) & 0xFF;
+    let destination_blue = *destination & 0xFF;
+
+    let red = (foreground.red as u32 * source_alpha + destination_red * inverse_alpha + 127) / 255;
+
+    let green =
+        (foreground.green as u32 * source_alpha + destination_green * inverse_alpha + 127) / 255;
+
+    let blue =
+        (foreground.blue as u32 * source_alpha + destination_blue * inverse_alpha + 127) / 255;
+
+    *destination = (red << 16) | (green << 8) | blue;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use katz_core::KatzEngine;
+    use katz_css::compute_styles;
+    use katz_layout::{LayoutOptions, layout_document};
+
+    fn system_test_font() -> Option<Vec<u8>> {
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        ];
+
+        candidates.iter().find_map(|path| std::fs::read(path).ok())
+    }
+
+    #[test]
+    fn rejects_invalid_font_bytes() {
+        let result = Renderer::from_font_bytes(b"not a font".to_vec());
+        assert!(matches!(result, Err(RenderError::InvalidFont(_))));
+    }
+
+    #[test]
+    fn renders_antialiased_glyphs_into_the_frame() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping glyph rasterization test.");
+            return;
+        };
+
+        let document =
+            KatzEngine::new().parse_html("<html><body><p>Rendering works</p></body></html>");
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(400.0));
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let options = RenderOptions::new(400, 120);
+        let frame = renderer.render(&layout, options).unwrap();
+
+        assert_eq!(frame.width(), 400);
+        assert_eq!(frame.height(), 120);
+        assert_eq!(frame.pixel_at(399, 119), Some(Rgb::WHITE.packed()));
+
+        let non_background = frame
+            .pixels()
+            .iter()
+            .filter(|pixel| **pixel != Rgb::WHITE.packed())
+            .count();
+
+        assert!(
+            non_background > 20,
+            "rendered text should contribute visible glyph pixels"
+        );
+    }
+
+    #[test]
+    fn rendering_respects_viewport_scroll_offset() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping scroll rasterization test.");
+            return;
+        };
+
+        let document = KatzEngine::new()
+            .parse_html("<html><body><p>First line</p><p>Second line</p></body></html>");
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(400.0));
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let unscrolled = renderer
+            .render(&layout, RenderOptions::new(400, 120))
+            .unwrap();
+        let scrolled = renderer
+            .render(&layout, RenderOptions::new(400, 120).with_scroll(20.0))
+            .unwrap();
+
+        assert_ne!(
+            unscrolled.pixels(),
+            scrolled.pixels(),
+            "scroll offset should change which document pixels are visible"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_sized_frames() {
+        let Some(font_bytes) = system_test_font() else {
+            return;
+        };
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let document = KatzEngine::new().parse_html("<html><body>Text</body></html>");
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(100.0));
+
+        assert!(matches!(
+            renderer.render(&layout, RenderOptions::new(0, 100)),
+            Err(RenderError::InvalidDimensions)
+        ));
+    }
+}

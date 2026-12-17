@@ -9,6 +9,7 @@ members = [
     "crates/katz-css",
     "crates/katz-layout",
     "crates/katz-net",
+    "crates/katz-render",
 ]
 
 [workspace.package]

@@ -1,0 +1,16 @@
+[package]
+name = "katz-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+katz-layout = { path = "../katz-layout" }
+fontdue = "0.9.5"
+
+[dev-dependencies]
+katz-core = { path = "../katz-core" }
+katz-css = { path = "../katz-css" }
+
+[lints]
+workspace = true
