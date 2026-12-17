@@ -89,6 +89,27 @@ struct StyleRule {
     declarations: Vec<Declaration>,
 }
 
+/// CSS @font-face font-display loading strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontDisplay {
+    #[default]
+    Auto,
+    Block,
+    Swap,
+    Fallback,
+    Optional,
+}
+
+fn parse_font_display(value: &str) -> FontDisplay {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "block" => FontDisplay::Block,
+        "swap" => FontDisplay::Swap,
+        "fallback" => FontDisplay::Fallback,
+        "optional" => FontDisplay::Optional,
+        _ => FontDisplay::Auto,
+    }
+}
+
 /// A parsed CSS @font-face rule.
 ///
 /// The source descriptor is retained as CSS text. Resource selection and
@@ -99,6 +120,8 @@ pub struct FontFaceRule {
     pub src: String,
     pub font_weight: String,
     pub font_style: String,
+    /// Controls how this face is displayed while its resource is loading.
+    pub font_display: FontDisplay,
     /// Unicode codepoint ranges covered by this face.
     pub unicode_range: String,
     /// URL of the stylesheet containing this rule, when externally loaded.
@@ -281,6 +304,9 @@ fn parse_font_face_rule(source: &str, base_url: Option<&str>) -> Option<FontFace
         src,
         font_weight: descriptor("font-weight").unwrap_or("normal").to_owned(),
         font_style: descriptor("font-style").unwrap_or("normal").to_owned(),
+        font_display: descriptor("font-display")
+            .map(parse_font_display)
+            .unwrap_or_default(),
         unicode_range: descriptor("unicode-range")
             .unwrap_or("U+0-10FFFF")
             .to_owned(),
@@ -2126,6 +2152,59 @@ mod tests {
         assert_eq!(display.font_weight, "700");
         assert_eq!(display.font_style, "italic");
         assert_eq!(display.unicode_range, "U+0-10FFFF");
+    }
+
+    #[test]
+    fn font_display_descriptor_recognizes_all_keywords_and_defaults_to_auto() {
+        let source = r#"
+            @font-face {
+                font-family: "Default";
+                src: url("/default.woff2");
+            }
+            @font-face {
+                font-family: "Block";
+                src: url("/block.woff2");
+                font-display: block;
+            }
+            @font-face {
+                font-family: "Swap";
+                src: url("/swap.woff2");
+                font-display: SWAP;
+            }
+            @font-face {
+                font-family: "Fallback";
+                src: url("/fallback.woff2");
+                font-display: fallback;
+            }
+            @font-face {
+                font-family: "Optional";
+                src: url("/optional.woff2");
+                font-display: optional;
+            }
+            @font-face {
+                font-family: "Invalid";
+                src: url("/invalid.woff2");
+                font-display: instant;
+            }
+        "#;
+
+        let stylesheet = parse_stylesheet_with_media(
+            source,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: Some(1024),
+            },
+        );
+
+        let faces = stylesheet.font_faces();
+        assert_eq!(faces.len(), 6);
+
+        assert_eq!(faces[0].font_display, FontDisplay::Auto);
+        assert_eq!(faces[1].font_display, FontDisplay::Block);
+        assert_eq!(faces[2].font_display, FontDisplay::Swap);
+        assert_eq!(faces[3].font_display, FontDisplay::Fallback);
+        assert_eq!(faces[4].font_display, FontDisplay::Optional);
+        assert_eq!(faces[5].font_display, FontDisplay::Auto);
     }
 
     #[test]

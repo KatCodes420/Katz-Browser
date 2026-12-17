@@ -274,6 +274,29 @@ impl KatzNetworkLoader {
         self.fetch_binary(request, options)
     }
 
+    /// Fetch a binary resource on this loader's bounded worker pool.
+    ///
+    /// The callback runs on a worker thread. It should transfer the result to
+    /// the browser's owning thread before updating session or rendering state.
+    /// Submission is nonblocking and can fail when the worker queue is full.
+    pub fn start_load_binary_resource(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+        completion: Box<
+            dyn FnOnce(Result<BinaryResourceFetchResponse, ScriptResourceError>) + Send + 'static,
+        >,
+    ) -> Result<(), ScriptResourceError> {
+        let loader = self.clone();
+        let request = request.clone();
+        let options = *options;
+
+        self.workers.submit(Box::new(move || {
+            let result = run_worker_request(|| loader.fetch_binary(&request, &options));
+            completion(result);
+        }))
+    }
+
     /// Create a loader with a caller-selected timeout and default worker limits.
     pub fn with_timeout(timeout: Duration) -> Result<Self, ScriptResourceError> {
         Self::with_timeout_and_worker_limits(timeout, DEFAULT_WORKER_COUNT, DEFAULT_QUEUE_CAPACITY)
@@ -1705,6 +1728,81 @@ mod tests {
             result,
             Err(ScriptResourceError::TooLarge { limit: 4 })
         ));
+    }
+
+    #[test]
+    fn start_load_binary_resource_completes_off_calling_thread() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/font.woff")).unwrap();
+
+        let body = vec![0x00, 0xff, 0x80, 0x41, 0xfe, 0x7f];
+        let response_body = body.clone();
+
+        let (request_seen_tx, request_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request_headers(&mut stream);
+            request_seen_tx.send(()).unwrap();
+
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let mut payload = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: font/woff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            )
+            .into_bytes();
+            payload.extend_from_slice(&response_body);
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let loader = KatzNetworkLoader::with_worker_limits(1, 1).unwrap();
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let calling_thread = thread::current().id();
+        let origin = url.origin().ascii_serialization();
+
+        loader
+            .start_load_binary_resource(
+                &test_request(&url, &origin, 1024),
+                &ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::NoCors,
+                    credentials_mode: ScriptResourceCredentialsMode::Include,
+                },
+                Box::new(move |result| {
+                    let _ = completion_tx.send((thread::current().id(), result));
+                }),
+            )
+            .unwrap();
+
+        request_seen_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the binary request did not reach the test server");
+
+        assert!(
+            matches!(completion_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "completion must wait until the HTTP response is released"
+        );
+
+        release_tx.send(()).unwrap();
+
+        let (completion_thread, fetched) = completion_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the binary completion callback did not run");
+
+        server.join().unwrap();
+
+        assert_ne!(
+            completion_thread, calling_thread,
+            "the completion callback must run off the calling thread"
+        );
+
+        let fetched = fetched.expect("the binary font response should load");
+        assert_eq!(fetched.response.body, body);
+        assert_eq!(fetched.response.content_type, "font/woff");
+        assert_eq!(fetched.response.final_url.as_deref(), Some(url.as_str()));
     }
 
     #[test]

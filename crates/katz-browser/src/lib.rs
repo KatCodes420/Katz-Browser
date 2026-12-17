@@ -11,6 +11,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     rc::Rc,
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    time::{Duration, Instant},
 };
 
 use katz_core::{
@@ -19,14 +21,14 @@ use katz_core::{
     ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode,
 };
 use katz_css::{
-    ComputedStyles, MediaContext, compute_styles_with_external_stylesheets_and_media_and_bases,
-    media_query_matches,
+    ComputedStyles, FontDisplay, MediaContext,
+    compute_styles_with_external_stylesheets_and_media_and_bases, media_query_matches,
 };
 use katz_dom::{Document, ElementNamespace, NodeId};
 use katz_layout::{
     FontFace, LayoutOptions, LayoutTree, LoadedFontFace, layout_document_with_fonts,
 };
-use katz_net::KatzNetworkLoader;
+use katz_net::{BinaryResourceFetchResponse, KatzNetworkLoader};
 use url::Url;
 
 /// Errors produced while navigating or operating a browser session.
@@ -105,7 +107,35 @@ pub struct FontLoadReport {
     pub loaded: usize,
     /// Successfully reused parsed font resources from this session's cache.
     pub cache_hits: usize,
+    /// Font faces whose network requests have not completed yet.
+    pub pending: usize,
     pub skipped: usize,
+    pub errors: Vec<String>,
+    /// Current loading state for each processed @font-face declaration.
+    pub statuses: Vec<FontFaceLoadStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontFaceLoadState {
+    Loaded,
+    Pending(FontDisplayPhase),
+    /// The face's font-display swap period expired; keep using the fallback.
+    Expired,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceLoadStatus {
+    pub family: String,
+    pub state: FontFaceLoadState,
+}
+
+/// Results consumed by the browser thread from completed font requests.
+#[derive(Debug, Default)]
+pub struct FontCompletionReport {
+    pub completed: usize,
+    pub loaded: usize,
+    pub failed: usize,
     pub errors: Vec<String>,
 }
 
@@ -123,8 +153,10 @@ pub struct StylesheetLoadReport {
 const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum response body size accepted for one font.
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum total font data retained during one layout operation.
+/// Maximum total font data downloaded or decoded for one page.
 const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
+/// Bound in-flight font responses to four independently limited 8 MiB bodies.
+const MAX_PENDING_FONT_REQUESTS: usize = 4;
 
 fn font_page_total(current: usize, additional: usize) -> Option<usize> {
     let total = current.checked_add(additional)?;
@@ -133,12 +165,139 @@ fn font_page_total(current: usize, additional: usize) -> Option<usize> {
 /// Maximum number of @font-face declarations processed per layout operation.
 const MAX_FONT_FACES: usize = 64;
 
+/// The active phase of an unloaded web font's display timeline.
+///
+/// This describes the CSS policy. The current layout engine does not paint
+/// text, so a host renderer must apply the invisible/visible behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontDisplayPhase {
+    /// The fallback font is in the temporary block period.
+    Block,
+    /// The fallback font is visible and a late web font may replace it.
+    Swap,
+    /// The swap period expired; keep using the fallback.
+    Failure,
+}
+
+/// Resolve Katz's current user-agent font-display policy at an elapsed time.
+///
+/// Katz currently maps `auto` to a 3-second block period followed by an
+/// unlimited swap period. CSS permits user agents to choose this behavior.
+/// Timers currently begin when a font resource is scheduled. Since Katz
+/// eagerly scans @font-face rules, this is not yet first-use timing.
+pub fn font_display_phase(display: FontDisplay, elapsed: Duration) -> FontDisplayPhase {
+    let (block_period, swap_period) = match display {
+        FontDisplay::Auto | FontDisplay::Block => (Duration::from_secs(3), None),
+        FontDisplay::Swap => (Duration::from_millis(100), None),
+        FontDisplay::Fallback => (Duration::from_millis(100), Some(Duration::from_secs(3))),
+        FontDisplay::Optional => (Duration::from_millis(100), Some(Duration::ZERO)),
+    };
+
+    if elapsed < block_period {
+        return FontDisplayPhase::Block;
+    }
+
+    match swap_period {
+        None => FontDisplayPhase::Swap,
+        Some(period) if elapsed.saturating_sub(block_period) < period => FontDisplayPhase::Swap,
+        Some(_) => FontDisplayPhase::Failure,
+    }
+}
+
 /// Maximum memory retained by the session's parsed-font cache.
 const MAX_CACHED_FONT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of distinct font resources retained by one session.
 const MAX_CACHED_FONT_ENTRIES: usize = 64;
 
 type FontCacheKey = (String, String);
+type PendingFontKey = (u64, FontCacheKey);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FontDisplayUsageKey {
+    generation: u64,
+    resource: FontCacheKey,
+    family: String,
+    weight: String,
+    style: String,
+    unicode_range: String,
+    font_display: FontDisplay,
+}
+
+struct PendingFontResource {
+    started_at: Instant,
+    reserved_bytes: usize,
+    usages: HashSet<FontDisplayUsageKey>,
+}
+
+fn expired_font_display_usages(
+    pending: &PendingFontResource,
+    elapsed: Duration,
+) -> Vec<FontDisplayUsageKey> {
+    pending
+        .usages
+        .iter()
+        .filter(|usage| {
+            font_display_phase(usage.font_display, elapsed) == FontDisplayPhase::Failure
+        })
+        .cloned()
+        .collect()
+}
+
+struct FontResourceCompletion {
+    generation: u64,
+    key: FontCacheKey,
+    result: Result<BinaryResourceFetchResponse, ScriptResourceError>,
+}
+
+#[derive(Default)]
+struct FontPageBudget {
+    generation: u64,
+    downloaded_bytes: usize,
+    reserved_download_bytes: usize,
+    decoded_bytes: usize,
+    decoded_resources: HashSet<FontCacheKey>,
+}
+
+impl FontPageBudget {
+    /// Reserve the maximum response allowance before submitting a request.
+    /// The final reservation may be smaller than MAX_FONT_BYTES when the
+    /// page has less remaining download capacity.
+    fn reserve_download(&mut self) -> Option<usize> {
+        let consumed = font_page_total(self.downloaded_bytes, self.reserved_download_bytes)?;
+        let available = MAX_TOTAL_FONT_BYTES.checked_sub(consumed)?;
+
+        if available == 0 {
+            return None;
+        }
+
+        let reservation = available.min(MAX_FONT_BYTES);
+        self.reserved_download_bytes = self.reserved_download_bytes.checked_add(reservation)?;
+        Some(reservation)
+    }
+
+    /// Convert a reservation into the actual bytes received.
+    fn settle_download(
+        &mut self,
+        reserved_bytes: usize,
+        received_bytes: usize,
+    ) -> Result<(), String> {
+        if reserved_bytes > self.reserved_download_bytes || received_bytes > reserved_bytes {
+            return Err("font download exceeded its reserved page budget".to_owned());
+        }
+
+        self.reserved_download_bytes -= reserved_bytes;
+
+        let next_total = font_page_total(self.downloaded_bytes, received_bytes)
+            .ok_or_else(|| "total downloaded font data exceeded the page limit".to_owned())?;
+
+        self.downloaded_bytes = next_total;
+        Ok(())
+    }
+
+    fn cancel_download(&mut self, reserved_bytes: usize) {
+        self.reserved_download_bytes = self.reserved_download_bytes.saturating_sub(reserved_bytes);
+    }
+}
 
 struct CachedFont {
     face: FontFace,
@@ -210,6 +369,13 @@ pub struct KatzBrowserSession {
     runtime: Option<KatzDomRuntime>,
     current_url: Option<String>,
     font_cache: RefCell<FontCache>,
+    font_completion_tx: Sender<FontResourceCompletion>,
+    font_completion_rx: RefCell<Receiver<FontResourceCompletion>>,
+    pending_fonts: RefCell<HashMap<PendingFontKey, PendingFontResource>>,
+    failed_fonts: RefCell<HashMap<PendingFontKey, String>>,
+    expired_font_faces: RefCell<HashSet<FontDisplayUsageKey>>,
+    page_generation: u64,
+    font_page_budget: RefCell<FontPageBudget>,
 }
 
 impl KatzBrowserSession {
@@ -224,12 +390,21 @@ impl KatzBrowserSession {
     /// Sessions deliberately given clones of the same loader share its
     /// cookie jar and worker pool. Use `new` for isolated session storage.
     pub fn with_network_loader(network: KatzNetworkLoader) -> Self {
+        let (font_completion_tx, font_completion_rx) = mpsc::channel();
+
         Self {
             engine: KatzEngine::new(),
             network,
             runtime: None,
             current_url: None,
             font_cache: RefCell::new(FontCache::default()),
+            font_completion_tx,
+            font_completion_rx: RefCell::new(font_completion_rx),
+            pending_fonts: RefCell::new(HashMap::new()),
+            failed_fonts: RefCell::new(HashMap::new()),
+            expired_font_faces: RefCell::new(HashSet::new()),
+            page_generation: 0,
+            font_page_budget: RefCell::new(FontPageBudget::default()),
         }
     }
 
@@ -274,6 +449,17 @@ impl KatzBrowserSession {
         let final_url = final_url.to_string();
         self.runtime = Some(candidate);
         self.current_url = Some(final_url.clone());
+
+        // A successful navigation starts fresh per-page font budgets and
+        // failure state. In-flight requests from the old page may still finish
+        // and populate the session cache, but cannot charge this page's budget.
+        self.page_generation = self.page_generation.saturating_add(1);
+        *self.font_page_budget.borrow_mut() = FontPageBudget {
+            generation: self.page_generation,
+            ..FontPageBudget::default()
+        };
+        self.failed_fonts.borrow_mut().clear();
+        self.expired_font_faces.borrow_mut().clear();
 
         Ok(NavigationReport {
             requested_url: requested_url.to_string(),
@@ -375,20 +561,208 @@ impl KatzBrowserSession {
         Ok((styles, report))
     }
 
+    /// Consume completed font responses on the session-owning thread.
+    ///
+    /// Network workers only enqueue raw responses. MIME validation, font
+    /// decompression, parsing, and cache mutation all happen here.
+    pub fn process_async_font_completions(&self) -> FontCompletionReport {
+        let mut report = FontCompletionReport::default();
+
+        loop {
+            let completion = match self.font_completion_rx.borrow().try_recv() {
+                Ok(completion) => completion,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+
+            report.completed += 1;
+            let pending_key = (completion.generation, completion.key.clone());
+            let pending_resource = self.pending_fonts.borrow_mut().remove(&pending_key);
+            let reserved_bytes = pending_resource
+                .as_ref()
+                .map(|pending| pending.reserved_bytes)
+                .unwrap_or(0);
+
+            let active_page = completion.generation == self.page_generation;
+
+            // Expiry is evaluated at completion time as well as during layout.
+            // That prevents a late response from becoming usable merely because
+            // the host did not request another layout while it was pending.
+            if active_page {
+                if let Some(pending) = pending_resource.as_ref() {
+                    let expired =
+                        expired_font_display_usages(pending, pending.started_at.elapsed());
+                    self.expired_font_faces.borrow_mut().extend(expired);
+                }
+            }
+
+            let fetched = match completion.result {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    if active_page {
+                        self.cancel_page_download(completion.generation, reserved_bytes);
+                    }
+
+                    let message = format!("font request failed: {error:?}");
+                    if active_page {
+                        self.failed_fonts
+                            .borrow_mut()
+                            .insert(pending_key, message.clone());
+                    }
+                    report.failed += 1;
+                    report.errors.push(message);
+                    continue;
+                }
+            };
+
+            // Settle the reservation before MIME validation or decoding. Thus
+            // even a response that later proves invalid consumes page capacity.
+            if active_page {
+                if let Err(message) = self.settle_page_download(
+                    completion.generation,
+                    reserved_bytes,
+                    fetched.response.body.len(),
+                ) {
+                    self.failed_fonts
+                        .borrow_mut()
+                        .insert(pending_key, message.clone());
+                    report.failed += 1;
+                    report.errors.push(message);
+                    continue;
+                }
+            }
+
+            if let Err(reason) = validate_font_response(&fetched.response.content_type) {
+                let message = format!("font response validation failed: {reason}");
+                if active_page {
+                    self.failed_fonts
+                        .borrow_mut()
+                        .insert(pending_key, message.clone());
+                }
+                report.failed += 1;
+                report.errors.push(message);
+                continue;
+            }
+
+            let face = match FontFace::from_bytes(fetched.response.body) {
+                Ok(face) => face,
+                Err(error) => {
+                    let message = format!("font parsing failed: {error}");
+                    if active_page {
+                        self.failed_fonts
+                            .borrow_mut()
+                            .insert(pending_key, message.clone());
+                    }
+                    report.failed += 1;
+                    report.errors.push(message);
+                    continue;
+                }
+            };
+
+            let decoded_byte_count = face.byte_len();
+
+            if active_page {
+                if let Err(message) = self.charge_page_decoded(
+                    completion.generation,
+                    &completion.key,
+                    decoded_byte_count,
+                ) {
+                    self.failed_fonts
+                        .borrow_mut()
+                        .insert(pending_key, message.clone());
+                    report.failed += 1;
+                    report.errors.push(message);
+                    continue;
+                }
+            }
+
+            // A face whose display window expired remains cached for possible
+            // use by a later page, but the per-page expired-face set prevents
+            // this page from switching to it.
+            self.font_cache
+                .borrow_mut()
+                .insert(completion.key, face, decoded_byte_count);
+            report.loaded += 1;
+        }
+
+        report
+    }
+
+    fn reserve_page_download(&self, generation: u64) -> Result<usize, String> {
+        let mut budget = self.font_page_budget.borrow_mut();
+
+        if budget.generation != generation {
+            return Err("font page changed before the request was scheduled".to_owned());
+        }
+
+        budget.reserve_download().ok_or_else(|| {
+            format!(
+                "total downloaded font data plus pending reservations would exceed the {}-byte page limit",
+                MAX_TOTAL_FONT_BYTES
+            )
+        })
+    }
+
+    fn settle_page_download(
+        &self,
+        generation: u64,
+        reserved_bytes: usize,
+        received_bytes: usize,
+    ) -> Result<(), String> {
+        let mut budget = self.font_page_budget.borrow_mut();
+
+        if budget.generation != generation {
+            return Ok(());
+        }
+
+        budget.settle_download(reserved_bytes, received_bytes)
+    }
+
+    fn cancel_page_download(&self, generation: u64, reserved_bytes: usize) {
+        let mut budget = self.font_page_budget.borrow_mut();
+
+        if budget.generation == generation {
+            budget.cancel_download(reserved_bytes);
+        }
+    }
+
+    fn charge_page_decoded(
+        &self,
+        generation: u64,
+        key: &FontCacheKey,
+        byte_count: usize,
+    ) -> Result<(), String> {
+        let mut budget = self.font_page_budget.borrow_mut();
+
+        if budget.generation != generation || budget.decoded_resources.contains(key) {
+            return Ok(());
+        }
+
+        let next_total = font_page_total(budget.decoded_bytes, byte_count).ok_or_else(|| {
+            format!(
+                "total decoded font data would exceed the {}-byte page limit",
+                MAX_TOTAL_FONT_BYTES
+            )
+        })?;
+
+        budget.decoded_resources.insert(key.clone());
+        budget.decoded_bytes = next_total;
+        Ok(())
+    }
+
     /// Fetch and validate the applicable CSS @font-face resources.
     ///
     /// Font failures are recorded independently and never abort page layout.
     fn load_font_faces(&self, styles: &ComputedStyles) -> (Vec<LoadedFontFace>, FontLoadReport) {
+        // Drain ready responses before looking at the cache or scheduling more
+        // work. This keeps all font decoding on the session owner thread.
+        let _ = self.process_async_font_completions();
+
         let declarations = styles.font_faces();
         let mut report = FontLoadReport {
             discovered: declarations.len(),
             ..FontLoadReport::default()
         };
         let mut loaded_fonts = Vec::new();
-        // Track compressed download bytes and decoded font bytes separately.
-        let mut total_downloaded_bytes = 0usize;
-        let mut total_bytes = 0usize;
-        let mut seen_resources: HashSet<FontCacheKey> = HashSet::new();
 
         let Some(document_url) = self
             .current_url
@@ -419,6 +793,10 @@ impl KatzBrowserSession {
                     "{}: no supported URL source in @font-face src",
                     rule.font_family
                 ));
+                report.statuses.push(FontFaceLoadStatus {
+                    family: rule.font_family.clone(),
+                    state: FontFaceLoadState::Failed,
+                });
                 continue;
             }
 
@@ -429,6 +807,7 @@ impl KatzBrowserSession {
                 .unwrap_or_else(|| page_base_url.clone());
 
             let mut loaded_face = None;
+            let mut pending_phase = None;
             let mut last_error = "no usable font source".to_owned();
 
             for source in candidates {
@@ -448,24 +827,30 @@ impl KatzBrowserSession {
 
                 // Partition cache entries by requesting page origin.
                 let cache_key = (origin.clone(), font_url.as_str().to_owned());
+                let pending_key = (self.page_generation, cache_key.clone());
+                let display_key = FontDisplayUsageKey {
+                    generation: self.page_generation,
+                    resource: cache_key.clone(),
+                    family: rule.font_family.clone(),
+                    weight: rule.font_weight.clone(),
+                    style: rule.font_style.clone(),
+                    unicode_range: rule.unicode_range.clone(),
+                    font_display: rule.font_display,
+                };
 
-                let cached = self.font_cache.borrow_mut().get(&cache_key);
-                if let Some((face, byte_count)) = cached {
-                    let is_new_resource = seen_resources.insert(cache_key.clone());
+                // Once this particular face expires, a later cache hit must
+                // not make it usable again on the same page.
+                if self.expired_font_faces.borrow().contains(&display_key) {
+                    pending_phase = Some(FontDisplayPhase::Failure);
+                    break;
+                }
 
-                    if is_new_resource
-                        && total_bytes.saturating_add(byte_count) > MAX_TOTAL_FONT_BYTES
+                if let Some((face, byte_count)) = self.font_cache.borrow_mut().get(&cache_key) {
+                    if let Err(reason) =
+                        self.charge_page_decoded(self.page_generation, &cache_key, byte_count)
                     {
-                        seen_resources.remove(&cache_key);
-                        last_error = format!(
-                            "total font data would exceed the {}-byte page limit",
-                            MAX_TOTAL_FONT_BYTES
-                        );
+                        last_error = reason;
                         break;
-                    }
-
-                    if is_new_resource {
-                        total_bytes += byte_count;
                     }
 
                     loaded_face = Some(LoadedFontFace {
@@ -479,11 +864,47 @@ impl KatzBrowserSession {
                     break;
                 }
 
+                let existing_phase = {
+                    let mut pending = self.pending_fonts.borrow_mut();
+                    pending.get_mut(&pending_key).map(|resource| {
+                        resource.usages.insert(display_key.clone());
+                        font_display_phase(rule.font_display, resource.started_at.elapsed())
+                    })
+                };
+
+                if let Some(phase) = existing_phase {
+                    if phase == FontDisplayPhase::Failure {
+                        self.expired_font_faces.borrow_mut().insert(display_key);
+                    }
+                    pending_phase = Some(phase);
+                    break;
+                }
+
+                if let Some(error) = self.failed_fonts.borrow().get(&pending_key).cloned() {
+                    last_error = error;
+                    continue;
+                }
+
+                // Count both running jobs and completed responses waiting for
+                // the owner thread. This keeps the completion queue bounded.
+                if self.pending_fonts.borrow().len() >= MAX_PENDING_FONT_REQUESTS {
+                    pending_phase = Some(FontDisplayPhase::Block);
+                    break;
+                }
+
+                let reserved_bytes = match self.reserve_page_download(self.page_generation) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        last_error = error;
+                        break;
+                    }
+                };
+
                 let request = ScriptResourceRequest {
                     src: font_url.as_str().to_owned(),
                     origin: origin.clone(),
                     base_url: None,
-                    max_bytes: MAX_FONT_BYTES,
+                    max_bytes: reserved_bytes,
                 };
 
                 let options = ScriptResourceFetchOptions {
@@ -491,67 +912,49 @@ impl KatzBrowserSession {
                     credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
                 };
 
-                let fetched = match self.network.load_binary_resource(&request, &options) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        last_error = format!("font request failed: {error:?}");
-                        continue;
-                    }
-                };
+                let started_at = Instant::now();
+                let mut usages = HashSet::new();
+                usages.insert(display_key);
 
-                // Charge every received response body, including unsupported
-                // MIME types and fonts that subsequently fail to decode.
-                let compressed_byte_count = fetched.response.body.len();
-                let Some(next_downloaded_bytes) =
-                    font_page_total(total_downloaded_bytes, compressed_byte_count)
-                else {
-                    last_error = format!(
-                        "total downloaded font data would exceed the {}-byte page limit",
-                        MAX_TOTAL_FONT_BYTES
-                    );
-                    break;
-                };
-                total_downloaded_bytes = next_downloaded_bytes;
+                self.pending_fonts.borrow_mut().insert(
+                    pending_key.clone(),
+                    PendingFontResource {
+                        started_at,
+                        reserved_bytes,
+                        usages,
+                    },
+                );
 
-                if let Err(reason) = validate_font_response(&fetched.response.content_type) {
-                    last_error = reason;
-                    continue;
-                }
+                let completion_tx = self.font_completion_tx.clone();
+                let completion_key = cache_key.clone();
+                let generation = self.page_generation;
 
-                match FontFace::from_bytes(fetched.response.body) {
-                    Ok(face) => {
-                        let decoded_byte_count = face.byte_len();
-
-                        let Some(next_total_bytes) =
-                            font_page_total(total_bytes, decoded_byte_count)
-                        else {
-                            last_error = format!(
-                                "total decoded font data would exceed the {}-byte page limit",
-                                MAX_TOTAL_FONT_BYTES
-                            );
-                            break;
-                        };
-
-                        total_bytes = next_total_bytes;
-                        seen_resources.insert(cache_key.clone());
-
-                        self.font_cache.borrow_mut().insert(
-                            cache_key,
-                            face.clone(),
-                            decoded_byte_count,
-                        );
-
-                        loaded_face = Some(LoadedFontFace {
-                            family: rule.font_family.clone(),
-                            weight: rule.font_weight.clone(),
-                            style: rule.font_style.clone(),
-                            unicode_range: rule.unicode_range.clone(),
-                            face,
+                let submitted = self.network.start_load_binary_resource(
+                    &request,
+                    &options,
+                    Box::new(move |result| {
+                        let _ = completion_tx.send(FontResourceCompletion {
+                            generation,
+                            key: completion_key,
+                            result,
                         });
+                    }),
+                );
+
+                match submitted {
+                    Ok(()) => {
+                        pending_phase =
+                            Some(font_display_phase(rule.font_display, started_at.elapsed()));
                         break;
                     }
                     Err(error) => {
-                        last_error = format!("font parsing failed: {error}");
+                        self.pending_fonts.borrow_mut().remove(&pending_key);
+                        self.cancel_page_download(self.page_generation, reserved_bytes);
+                        let message = format!("font request could not be scheduled: {error:?}");
+                        self.failed_fonts
+                            .borrow_mut()
+                            .insert(pending_key, message.clone());
+                        last_error = message;
                     }
                 }
             }
@@ -559,11 +962,31 @@ impl KatzBrowserSession {
             if let Some(face) = loaded_face {
                 loaded_fonts.push(face);
                 report.loaded += 1;
+                report.statuses.push(FontFaceLoadStatus {
+                    family: rule.font_family.clone(),
+                    state: FontFaceLoadState::Loaded,
+                });
+            } else if pending_phase == Some(FontDisplayPhase::Failure) {
+                report.skipped += 1;
+                report.statuses.push(FontFaceLoadStatus {
+                    family: rule.font_family.clone(),
+                    state: FontFaceLoadState::Expired,
+                });
+            } else if let Some(phase) = pending_phase {
+                report.pending += 1;
+                report.statuses.push(FontFaceLoadStatus {
+                    family: rule.font_family.clone(),
+                    state: FontFaceLoadState::Pending(phase),
+                });
             } else {
                 report.skipped += 1;
                 report
                     .errors
                     .push(format!("{}: {last_error}", rule.font_family));
+                report.statuses.push(FontFaceLoadStatus {
+                    family: rule.font_family.clone(),
+                    state: FontFaceLoadState::Failed,
+                });
             }
         }
 
@@ -1382,6 +1805,71 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
+    fn font_display_timeline_observes_all_loading_strategies() {
+        use std::time::Duration;
+
+        let ms = Duration::from_millis;
+
+        // Katz's initial UA-defined `auto` policy.
+        assert_eq!(
+            font_display_phase(FontDisplay::Auto, ms(2_999)),
+            FontDisplayPhase::Block
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Auto, ms(3_000)),
+            FontDisplayPhase::Swap
+        );
+
+        // `block`: long block period followed by unlimited swapping.
+        assert_eq!(
+            font_display_phase(FontDisplay::Block, ms(2_999)),
+            FontDisplayPhase::Block
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Block, ms(3_000)),
+            FontDisplayPhase::Swap
+        );
+
+        // `swap`: short block period followed by unlimited swapping.
+        assert_eq!(
+            font_display_phase(FontDisplay::Swap, ms(99)),
+            FontDisplayPhase::Block
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Swap, ms(100)),
+            FontDisplayPhase::Swap
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Swap, ms(60_000)),
+            FontDisplayPhase::Swap
+        );
+
+        // `fallback`: short block plus a three-second swap period.
+        assert_eq!(
+            font_display_phase(FontDisplay::Fallback, ms(100)),
+            FontDisplayPhase::Swap
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Fallback, ms(3_099)),
+            FontDisplayPhase::Swap
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Fallback, ms(3_100)),
+            FontDisplayPhase::Failure
+        );
+
+        // `optional`: no swap period.
+        assert_eq!(
+            font_display_phase(FontDisplay::Optional, ms(99)),
+            FontDisplayPhase::Block
+        );
+        assert_eq!(
+            font_display_phase(FontDisplay::Optional, ms(100)),
+            FontDisplayPhase::Failure
+        );
+    }
+
+    #[test]
     fn font_response_validation_accepts_woff_mime_types() {
         assert!(validate_font_response("font/woff").is_ok());
         assert!(validate_font_response("font/woff2").is_ok());
@@ -1400,6 +1888,86 @@ mod external_stylesheet_loading_tests {
         assert_eq!(font_page_total(100, 200), Some(300));
         assert_eq!(font_page_total(MAX_TOTAL_FONT_BYTES, 1), None);
         assert_eq!(font_page_total(10, usize::MAX), None);
+    }
+
+    #[test]
+    fn font_page_budget_reserves_in_flight_downloads() {
+        let mut budget = FontPageBudget {
+            generation: 1,
+            ..FontPageBudget::default()
+        };
+
+        let first = budget.reserve_download().unwrap();
+        let second = budget.reserve_download().unwrap();
+        let third = budget.reserve_download().unwrap();
+        let fourth = budget.reserve_download().unwrap();
+
+        assert_eq!(first, MAX_FONT_BYTES);
+        assert_eq!(second, MAX_FONT_BYTES);
+        assert_eq!(third, MAX_FONT_BYTES);
+        assert_eq!(fourth, MAX_FONT_BYTES);
+        assert_eq!(budget.reserved_download_bytes, MAX_TOTAL_FONT_BYTES);
+        assert_eq!(budget.reserve_download(), None);
+
+        budget.settle_download(first, 1024).unwrap();
+
+        assert_eq!(budget.downloaded_bytes, 1024);
+        assert_eq!(budget.reserved_download_bytes, 3 * MAX_FONT_BYTES);
+
+        let remaining =
+            MAX_TOTAL_FONT_BYTES - budget.downloaded_bytes - budget.reserved_download_bytes;
+        assert_eq!(budget.reserve_download(), Some(remaining));
+        assert_eq!(budget.reserve_download(), None);
+
+        budget.cancel_download(second);
+        assert_eq!(
+            budget.reserved_download_bytes,
+            MAX_TOTAL_FONT_BYTES - 1024 - MAX_FONT_BYTES
+        );
+    }
+
+    #[test]
+    fn expired_font_display_is_tracked_per_face_usage() {
+        let mut usages = HashSet::new();
+
+        for display in [
+            FontDisplay::Auto,
+            FontDisplay::Block,
+            FontDisplay::Swap,
+            FontDisplay::Fallback,
+            FontDisplay::Optional,
+        ] {
+            usages.insert(FontDisplayUsageKey {
+                generation: 7,
+                resource: (
+                    "https://example.test".to_owned(),
+                    format!("https://example.test/{display:?}.woff2"),
+                ),
+                family: format!("{display:?}"),
+                weight: "400".to_owned(),
+                style: "normal".to_owned(),
+                unicode_range: "U+0-10FFFF".to_owned(),
+                font_display: display,
+            });
+        }
+
+        let pending = PendingFontResource {
+            started_at: Instant::now(),
+            reserved_bytes: MAX_FONT_BYTES,
+            usages,
+        };
+
+        let expired = expired_font_display_usages(&pending, Duration::from_secs(4));
+        let expired_displays = expired
+            .iter()
+            .map(|usage| usage.font_display)
+            .collect::<HashSet<_>>();
+
+        assert!(expired_displays.contains(&FontDisplay::Fallback));
+        assert!(expired_displays.contains(&FontDisplay::Optional));
+        assert!(!expired_displays.contains(&FontDisplay::Auto));
+        assert!(!expired_displays.contains(&FontDisplay::Block));
+        assert!(!expired_displays.contains(&FontDisplay::Swap));
     }
 
     #[test]
@@ -1563,6 +2131,33 @@ mod external_stylesheet_loading_tests {
             .navigate(&format!("http://{address}/pages/index.html"))
             .unwrap();
 
+        let (_pending_layout, pending_report) = session.layout(LayoutOptions::new(400.0)).unwrap();
+
+        assert_eq!(pending_report.fonts.discovered, 1);
+        assert_eq!(pending_report.fonts.loaded, 0);
+        assert_eq!(pending_report.fonts.pending, 1);
+        assert_eq!(pending_report.fonts.skipped, 0);
+        assert!(pending_report.fonts.errors.is_empty());
+
+        let completion_deadline = Instant::now() + Duration::from_secs(5);
+        let completion_report = loop {
+            let completion = session.process_async_font_completions();
+            if completion.completed > 0 {
+                break completion;
+            }
+
+            assert!(
+                Instant::now() < completion_deadline,
+                "the asynchronous font response did not complete"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        assert_eq!(completion_report.completed, 1);
+        assert_eq!(completion_report.loaded, 1);
+        assert_eq!(completion_report.failed, 0);
+        assert!(completion_report.errors.is_empty());
+
         let (layout, report) = session.layout(LayoutOptions::new(400.0)).unwrap();
 
         assert_eq!(report.discovered, 1, "one stylesheet should be discovered");
@@ -1572,6 +2167,8 @@ mod external_stylesheet_loading_tests {
 
         assert_eq!(report.fonts.discovered, 1);
         assert_eq!(report.fonts.loaded, 1, "the TTF should be accepted");
+        assert_eq!(report.fonts.cache_hits, 1);
+        assert_eq!(report.fonts.pending, 0);
         assert_eq!(report.fonts.skipped, 0);
         assert!(report.fonts.errors.is_empty());
 
@@ -1590,16 +2187,6 @@ mod external_stylesheet_loading_tests {
             "CSS font should determine glyph advances: expected {expected_width}, got {}",
             fragment.rect.width
         );
-
-        let (_cached_layout, cached_report) = session.layout(LayoutOptions::new(400.0)).unwrap();
-
-        assert_eq!(cached_report.fonts.discovered, 1);
-        assert_eq!(cached_report.fonts.loaded, 1);
-        assert_eq!(
-            cached_report.fonts.cache_hits, 1,
-            "the second layout should reuse the parsed font"
-        );
-        assert!(cached_report.fonts.errors.is_empty());
 
         let requests = server.join().expect("font test HTTP server panicked");
         assert_eq!(
