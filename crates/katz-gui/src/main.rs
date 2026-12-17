@@ -387,6 +387,56 @@ fn dispatch_keyboard_event_for_current_target(
     dispatch_host_keyboard_event(session, target, event_type, keyboard)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyboardDefaultAction {
+    FocusNext { backwards: bool },
+    ScrollBy { x: f32, y: f32 },
+    PageScroll { direction: f32 },
+    ScrollToVerticalEdge { to_end: bool },
+}
+
+fn keyboard_default_action(key: &Key, shift: bool) -> Option<KeyboardDefaultAction> {
+    match key {
+        Key::Named(NamedKey::Tab) => Some(KeyboardDefaultAction::FocusNext { backwards: shift }),
+        Key::Named(NamedKey::ArrowLeft) => {
+            Some(KeyboardDefaultAction::ScrollBy { x: -48.0, y: 0.0 })
+        }
+        Key::Named(NamedKey::ArrowRight) => {
+            Some(KeyboardDefaultAction::ScrollBy { x: 48.0, y: 0.0 })
+        }
+        Key::Named(NamedKey::ArrowDown) => {
+            Some(KeyboardDefaultAction::ScrollBy { x: 0.0, y: 48.0 })
+        }
+        Key::Named(NamedKey::ArrowUp) => Some(KeyboardDefaultAction::ScrollBy { x: 0.0, y: -48.0 }),
+        Key::Named(NamedKey::PageDown) => {
+            Some(KeyboardDefaultAction::PageScroll { direction: 1.0 })
+        }
+        Key::Named(NamedKey::PageUp) => Some(KeyboardDefaultAction::PageScroll { direction: -1.0 }),
+        Key::Named(NamedKey::Home) => {
+            Some(KeyboardDefaultAction::ScrollToVerticalEdge { to_end: false })
+        }
+        Key::Named(NamedKey::End) => {
+            Some(KeyboardDefaultAction::ScrollToVerticalEdge { to_end: true })
+        }
+        _ => None,
+    }
+}
+
+fn dispatch_keydown_with_default_action(
+    session: &mut KatzBrowserSession,
+    key: &Key,
+    shift: bool,
+    keyboard: KeyboardEventData,
+) -> Result<Option<KeyboardDefaultAction>, String> {
+    let allowed = dispatch_keyboard_event_for_current_target(session, "keydown", keyboard)?;
+
+    if !allowed {
+        return Ok(None);
+    }
+
+    Ok(keyboard_default_action(key, shift))
+}
+
 #[cfg(test)]
 fn default_keyboard_event_data(key: KeyboardActivationKey) -> KeyboardEventData {
     let (key_value, code) = match key {
@@ -2101,43 +2151,31 @@ impl KatzGui {
             _ => {}
         }
 
-        let keydown_allowed = match dispatch_keyboard_event_for_current_target(
-            &mut self.session,
-            "keydown",
-            keyboard,
-        ) {
-            Ok(allowed) => allowed,
-            Err(error) => {
-                eprintln!("Could not dispatch keyboard event: {error}");
-                return;
+        let default_action =
+            match dispatch_keydown_with_default_action(&mut self.session, key, shift, keyboard) {
+                Ok(action) => action,
+                Err(error) => {
+                    eprintln!("Could not dispatch keyboard event: {error}");
+                    return;
+                }
+            };
+
+        match default_action {
+            Some(KeyboardDefaultAction::FocusNext { backwards }) => {
+                self.focus_next(backwards);
             }
-        };
-
-        // Canceled keydowns suppress browser defaults such as Tab traversal
-        // and the arrow/PageUp/PageDown/Home/End scrolling actions.
-        if !keydown_allowed {
-            return;
-        }
-
-        match key {
-            Key::Named(NamedKey::Tab) => self.focus_next(shift),
-            Key::Named(NamedKey::ArrowLeft) => self.scroll_at_cursor(-48.0, 0.0),
-            Key::Named(NamedKey::ArrowRight) => self.scroll_at_cursor(48.0, 0.0),
-            Key::Named(NamedKey::ArrowDown) => self.scroll_at_cursor(0.0, 48.0),
-            Key::Named(NamedKey::ArrowUp) => self.scroll_at_cursor(0.0, -48.0),
-            Key::Named(NamedKey::PageDown) => {
+            Some(KeyboardDefaultAction::ScrollBy { x, y }) => {
+                self.scroll_at_cursor(x, y);
+            }
+            Some(KeyboardDefaultAction::PageScroll { direction }) => {
                 let candidates = self.scroll_candidates_at_pointer();
                 let step = keyboard_page_step(&candidates, self.viewport_height());
-                self.scroll_at_cursor(0.0, step);
+                self.scroll_at_cursor(0.0, step * direction);
             }
-            Key::Named(NamedKey::PageUp) => {
-                let candidates = self.scroll_candidates_at_pointer();
-                let step = keyboard_page_step(&candidates, self.viewport_height());
-                self.scroll_at_cursor(0.0, -step);
+            Some(KeyboardDefaultAction::ScrollToVerticalEdge { to_end }) => {
+                self.scroll_to_vertical_edge(to_end);
             }
-            Key::Named(NamedKey::Home) => self.scroll_to_vertical_edge(false),
-            Key::Named(NamedKey::End) => self.scroll_to_vertical_edge(true),
-            _ => {}
+            None => {}
         }
     }
 
@@ -2460,6 +2498,172 @@ mod scrollbar_drag_tests {
         assert!(!letter.ctrl_key);
         assert!(!letter.alt_key);
         assert!(!letter.meta_key);
+    }
+
+    #[test]
+    fn canceled_keydowns_suppress_tab_and_scroll_default_actions() {
+        let page = r#"
+            <!doctype html>
+            <html>
+              <head><title>Keyboard Default Cancellation</title></head>
+              <body><button id="target">Target</button></body>
+            </html>
+        "#;
+
+        let (start_url, _server) = start_local_click_server(vec![("/index.html", page)], 1);
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session.navigate(&start_url).unwrap();
+
+        session
+            .evaluate(
+                r#"
+                let cancelKeyboardDefaults = true;
+                let target = document.getElementById("target");
+                target.focus();
+                target.addEventListener("keydown", function(event) {
+                    if (cancelKeyboardDefaults) {
+                        event.preventDefault();
+                    }
+                });
+                "#,
+            )
+            .unwrap();
+
+        let target = {
+            let document = session.runtime().unwrap().document();
+            find_element_by_id(&document, "target").unwrap()
+        };
+
+        assert_eq!(
+            session.runtime().unwrap().document().active_element(),
+            Some(target),
+            "fixture should begin with the target button focused"
+        );
+
+        let keyboard_for = |key: &str, shift: bool| KeyboardEventData {
+            key: key.to_owned(),
+            code: key.to_owned(),
+            repeat: false,
+            shift_key: shift,
+            ctrl_key: false,
+            alt_key: false,
+            meta_key: false,
+        };
+
+        // Every one of these events is canceled by the page listener.
+        // The shared production gate must therefore produce no default action.
+        let canceled_cases = [
+            (Key::Named(NamedKey::Tab), "Tab"),
+            (Key::Named(NamedKey::ArrowDown), "ArrowDown"),
+            (Key::Named(NamedKey::PageDown), "PageDown"),
+            (Key::Named(NamedKey::Home), "Home"),
+            (Key::Named(NamedKey::End), "End"),
+        ];
+
+        for (key, key_value) in canceled_cases {
+            let action = dispatch_keydown_with_default_action(
+                &mut session,
+                &key,
+                false,
+                keyboard_for(key_value, false),
+            )
+            .unwrap();
+
+            assert_eq!(
+                action, None,
+                "preventDefault() should suppress the {key_value} default action"
+            );
+
+            assert_eq!(
+                session.runtime().unwrap().document().active_element(),
+                Some(target),
+                "canceled {key_value} must not move focus"
+            );
+        }
+
+        // Disable cancellation and verify that the same gate allows the
+        // production default-action mapping through.
+        session.evaluate("cancelKeyboardDefaults = false;").unwrap();
+
+        let allowed_cases = [
+            (
+                Key::Named(NamedKey::Tab),
+                "Tab",
+                false,
+                KeyboardDefaultAction::FocusNext { backwards: false },
+            ),
+            (
+                Key::Named(NamedKey::Tab),
+                "Tab",
+                true,
+                KeyboardDefaultAction::FocusNext { backwards: true },
+            ),
+            (
+                Key::Named(NamedKey::ArrowLeft),
+                "ArrowLeft",
+                false,
+                KeyboardDefaultAction::ScrollBy { x: -48.0, y: 0.0 },
+            ),
+            (
+                Key::Named(NamedKey::ArrowRight),
+                "ArrowRight",
+                false,
+                KeyboardDefaultAction::ScrollBy { x: 48.0, y: 0.0 },
+            ),
+            (
+                Key::Named(NamedKey::ArrowDown),
+                "ArrowDown",
+                false,
+                KeyboardDefaultAction::ScrollBy { x: 0.0, y: 48.0 },
+            ),
+            (
+                Key::Named(NamedKey::ArrowUp),
+                "ArrowUp",
+                false,
+                KeyboardDefaultAction::ScrollBy { x: 0.0, y: -48.0 },
+            ),
+            (
+                Key::Named(NamedKey::PageDown),
+                "PageDown",
+                false,
+                KeyboardDefaultAction::PageScroll { direction: 1.0 },
+            ),
+            (
+                Key::Named(NamedKey::PageUp),
+                "PageUp",
+                false,
+                KeyboardDefaultAction::PageScroll { direction: -1.0 },
+            ),
+            (
+                Key::Named(NamedKey::Home),
+                "Home",
+                false,
+                KeyboardDefaultAction::ScrollToVerticalEdge { to_end: false },
+            ),
+            (
+                Key::Named(NamedKey::End),
+                "End",
+                false,
+                KeyboardDefaultAction::ScrollToVerticalEdge { to_end: true },
+            ),
+        ];
+
+        for (key, key_value, shift, expected) in allowed_cases {
+            let action = dispatch_keydown_with_default_action(
+                &mut session,
+                &key,
+                shift,
+                keyboard_for(key_value, shift),
+            )
+            .unwrap();
+
+            assert_eq!(
+                action,
+                Some(expected),
+                "uncanceled {key_value} should retain its default action"
+            );
+        }
     }
 
     #[test]
