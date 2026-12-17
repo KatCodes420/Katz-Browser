@@ -15,7 +15,13 @@
 //! floats, positioning, full inline decorations, and font shaping are not
 //! implemented.
 
-use std::{collections::HashMap, error::Error, fmt, fs, path::Path, sync::Mutex};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt, fs,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use katz_css::{ComputedStyle, ComputedStyles};
 use katz_dom::{Document, NodeId, NodeKind};
@@ -56,14 +62,15 @@ pub struct FontMetrics {
 /// An owned TrueType/OpenType font face.
 ///
 /// Katz owns the font bytes. Parsed faces borrow those bytes temporarily.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FontFace {
-    data: Vec<u8>,
+    // Clones share immutable font data and the glyph-advance cache.
+    data: Arc<[u8]>,
     units_per_em: u16,
     ascender: i16,
     descender: i16,
     line_gap: i16,
-    glyph_advances: Mutex<HashMap<char, Option<u16>>>,
+    glyph_advances: Arc<Mutex<HashMap<char, Option<u16>>>>,
 }
 
 impl FontFace {
@@ -85,13 +92,15 @@ impl FontFace {
             )
         };
 
+        let data: Arc<[u8]> = data.into();
+
         Ok(Self {
             data,
             units_per_em,
             ascender,
             descender,
             line_gap,
-            glyph_advances: Mutex::new(HashMap::new()),
+            glyph_advances: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -603,9 +612,9 @@ impl<'a> LayoutBuilder<'a> {
         None
     }
 
-    fn font_for_node(&self, id: NodeId) -> Option<&'a FontFace> {
+    fn fonts_for_node(&self, id: NodeId) -> Vec<&'a FontFace> {
         let Some(families) = self.inherited_font_property(id, "font-family") else {
-            return self.font;
+            return self.font.into_iter().collect();
         };
 
         let weight = self
@@ -617,7 +626,9 @@ impl<'a> LayoutBuilder<'a> {
 
         let requested_weight = css_font_weight(&weight);
         let requested_style = css_font_style(&style);
+        let mut fonts: Vec<&'a FontFace> = Vec::new();
 
+        // Preserve CSS family order. The cursor tries each face per character.
         for family in parse_font_family_list(&families) {
             let selected = self
                 .font_faces
@@ -640,11 +651,24 @@ impl<'a> LayoutBuilder<'a> {
                 });
 
             if let Some((_, selected)) = selected {
-                return Some(&selected.face);
+                let face = &selected.face;
+                if !fonts.iter().any(|existing| std::ptr::eq(*existing, face)) {
+                    fonts.push(face);
+                }
             }
         }
 
-        self.font
+        // A host-supplied font is the final fallback.
+        if let Some(fallback) = self.font {
+            if !fonts
+                .iter()
+                .any(|existing| std::ptr::eq(*existing, fallback))
+            {
+                fonts.push(fallback);
+            }
+        }
+
+        fonts
     }
 
     fn font_size_for_node(&self, id: NodeId) -> f32 {
@@ -728,7 +752,8 @@ impl<'a> LayoutBuilder<'a> {
         let font_scale = font_size / self.options.font_size;
 
         let font_metrics = self
-            .font_for_node(id)
+            .fonts_for_node(id)
+            .first()
             .map(|font| font.metrics_at_size(font_size));
 
         let ascent = font_metrics
@@ -1051,7 +1076,7 @@ impl<'a> LayoutBuilder<'a> {
             width,
             self.options.character_width,
             line_metrics,
-            self.font_for_node(parent_id),
+            self.fonts_for_node(parent_id),
         );
 
         let mut inline_fragments = Vec::new();
@@ -1084,7 +1109,7 @@ impl<'a> LayoutBuilder<'a> {
             NodeKind::Text(text) => {
                 let start = self.fragments.len();
                 let text_metrics = self.text_metrics_for_node(id);
-                cursor.set_font(self.font_for_node(id));
+                cursor.set_fonts(self.fonts_for_node(id));
 
                 cursor.place_text(
                     id,
@@ -1653,7 +1678,7 @@ enum WhiteSpaceMode {
 }
 
 struct InlineCursor<'font> {
-    font: Option<&'font FontFace>,
+    fonts: Vec<&'font FontFace>,
     start_x: f32,
     start_y: f32,
     x: f32,
@@ -1675,10 +1700,10 @@ impl<'font> InlineCursor<'font> {
         width: f32,
         character_width: f32,
         metrics: ResolvedTextMetrics,
-        font: Option<&'font FontFace>,
+        fonts: Vec<&'font FontFace>,
     ) -> Self {
         Self {
-            font,
+            fonts,
             start_x: x,
             start_y: y,
             x,
@@ -1694,14 +1719,17 @@ impl<'font> InlineCursor<'font> {
         }
     }
 
-    fn set_font(&mut self, font: Option<&'font FontFace>) {
-        self.font = font;
+    fn set_fonts(&mut self, fonts: Vec<&'font FontFace>) {
+        self.fonts = fonts;
     }
 
     fn advance_for(&self, character: char, metrics: ResolvedTextMetrics) -> f32 {
-        self.font
-            .and_then(|font| font.glyph_advance_px(character, metrics.font_size))
-            .filter(|advance| advance.is_finite() && *advance >= 0.0)
+        self.fonts
+            .iter()
+            .find_map(|font| {
+                font.glyph_advance_px(character, metrics.font_size)
+                    .filter(|advance| advance.is_finite() && *advance >= 0.0)
+            })
             .unwrap_or_else(|| glyph_advance(character, self.character_width, metrics.font_scale))
     }
 
@@ -2546,6 +2574,93 @@ mod tests {
     }
 
     #[test]
+    fn css_font_family_falls_back_per_glyph_when_primary_lacks_character() {
+        let primary_candidates = [
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        ];
+        let fallback_candidates = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+
+        let Some(primary_path) = primary_candidates
+            .iter()
+            .copied()
+            .find(|candidate| Path::new(candidate).exists())
+        else {
+            eprintln!("No suitable primary test font; skipping glyph fallback assertions.");
+            return;
+        };
+
+        let Some(fallback_path) = fallback_candidates
+            .iter()
+            .copied()
+            .find(|candidate| Path::new(candidate).exists())
+        else {
+            eprintln!("No suitable fallback test font; skipping glyph fallback assertions.");
+            return;
+        };
+
+        let primary = FontFace::from_path(primary_path).expect("primary test font should parse");
+        let fallback = FontFace::from_path(fallback_path).expect("fallback test font should parse");
+
+        let candidates = ['ก', 'あ', '漢', '₪', '₹', '✓', '∑', 'Ж', 'Ω', 'א', 'Ł', 'ŋ'];
+        let Some(character) = candidates.into_iter().find(|character| {
+            primary.glyph_advance_px(*character, 16.0).is_none()
+                && fallback.glyph_advance_px(*character, 16.0).is_some()
+        }) else {
+            eprintln!("No suitable missing-glyph pair in installed fonts; skipping.");
+            return;
+        };
+
+        let expected = fallback
+            .glyph_advance_px(character, 16.0)
+            .expect("fallback font should contain the selected character");
+
+        let (mut document, body) = basic_document();
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new(
+                "style",
+                "font-family: 'Katz Primary', 'Katz Fallback'; font-size:16px",
+            )],
+        );
+        let text = append_text(&mut document, paragraph, &character.to_string());
+
+        let styles = compute_styles(&document);
+        let fonts = [
+            LoadedFontFace {
+                family: "Katz Primary".to_owned(),
+                weight: "400".to_owned(),
+                style: "normal".to_owned(),
+                face: primary,
+            },
+            LoadedFontFace {
+                family: "Katz Fallback".to_owned(),
+                weight: "400".to_owned(),
+                style: "normal".to_owned(),
+                face: fallback,
+            },
+        ];
+
+        let tree =
+            layout_document_with_fonts(&document, &styles, LayoutOptions::new(300.0), &fonts, None);
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .expect("fallback character should have a layout fragment");
+
+        assert!(
+            (fragment.rect.width - expected).abs() < 0.01,
+            "missing glyph should use the next CSS family: expected {expected}, got {}",
+            fragment.rect.width
+        );
+    }
+
+    #[test]
     fn real_font_metrics_and_glyph_advances_drive_layout() {
         let candidates = [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -2584,6 +2699,19 @@ mod tests {
             .len();
 
         assert_eq!(cached_count, 2);
+
+        let shared_font = font.clone();
+        assert!(shared_font.glyph_advance_px('K', 16.0).is_some());
+
+        let shared_cache_count = font
+            .glyph_advances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert_eq!(
+            shared_cache_count, 3,
+            "a cloned font should share the original glyph cache"
+        );
 
         let (mut document, body) = basic_document();
         let paragraph = append(&mut document, body, "p", vec![]);

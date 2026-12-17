@@ -6,7 +6,12 @@
 //! application must call `process_async_script_completions` from the runtime
 //! owner thread when it wants completed async scripts to execute.
 
-use std::{fmt, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+    rc::Rc,
+};
 
 use katz_core::{
     JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
@@ -96,7 +101,10 @@ pub struct NavigationReport {
 #[derive(Debug, Default)]
 pub struct FontLoadReport {
     pub discovered: usize,
+    /// Faces available to layout, including faces reused from the cache.
     pub loaded: usize,
+    /// Successfully reused parsed font resources from this session's cache.
+    pub cache_hits: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
 }
@@ -120,6 +128,72 @@ const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of @font-face declarations processed per layout operation.
 const MAX_FONT_FACES: usize = 64;
 
+/// Maximum memory retained by the session's parsed-font cache.
+const MAX_CACHED_FONT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of distinct font resources retained by one session.
+const MAX_CACHED_FONT_ENTRIES: usize = 64;
+
+type FontCacheKey = (String, String);
+
+struct CachedFont {
+    face: FontFace,
+    byte_count: usize,
+}
+
+#[derive(Default)]
+struct FontCache {
+    entries: HashMap<FontCacheKey, CachedFont>,
+    // Least recently used at the front, most recently used at the back.
+    recency: VecDeque<FontCacheKey>,
+    total_bytes: usize,
+}
+
+impl FontCache {
+    fn get(&mut self, key: &FontCacheKey) -> Option<(FontFace, usize)> {
+        let cached = self.entries.get(key)?;
+        let result = (cached.face.clone(), cached.byte_count);
+
+        self.recency.retain(|candidate| candidate != key);
+        self.recency.push_back(key.clone());
+
+        Some(result)
+    }
+
+    fn insert(&mut self, key: FontCacheKey, face: FontFace, byte_count: usize) {
+        if byte_count > MAX_CACHED_FONT_BYTES || MAX_CACHED_FONT_ENTRIES == 0 {
+            return;
+        }
+
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.byte_count);
+        }
+        self.recency.retain(|candidate| candidate != &key);
+
+        while self.entries.len() >= MAX_CACHED_FONT_ENTRIES
+            || self.total_bytes.saturating_add(byte_count) > MAX_CACHED_FONT_BYTES
+        {
+            let Some(oldest) = self.recency.pop_front() else {
+                break;
+            };
+
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_count);
+            }
+        }
+
+        if self.entries.len() >= MAX_CACHED_FONT_ENTRIES
+            || self.total_bytes.saturating_add(byte_count) > MAX_CACHED_FONT_BYTES
+        {
+            return;
+        }
+
+        self.total_bytes += byte_count;
+        self.entries
+            .insert(key.clone(), CachedFont { face, byte_count });
+        self.recency.push_back(key);
+    }
+}
+
 /// One browser page and its isolated network/storage context.
 ///
 /// A session is intended to be owned by one application/runtime thread.
@@ -130,6 +204,7 @@ pub struct KatzBrowserSession {
     network: KatzNetworkLoader,
     runtime: Option<KatzDomRuntime>,
     current_url: Option<String>,
+    font_cache: RefCell<FontCache>,
 }
 
 impl KatzBrowserSession {
@@ -149,6 +224,7 @@ impl KatzBrowserSession {
             network,
             runtime: None,
             current_url: None,
+            font_cache: RefCell::new(FontCache::default()),
         }
     }
 
@@ -305,6 +381,7 @@ impl KatzBrowserSession {
         };
         let mut loaded_fonts = Vec::new();
         let mut total_bytes = 0usize;
+        let mut seen_resources: HashSet<FontCacheKey> = HashSet::new();
 
         let Some(document_url) = self
             .current_url
@@ -348,7 +425,7 @@ impl KatzBrowserSession {
             let mut last_error = "no usable font source".to_owned();
 
             for source in candidates {
-                let font_url = match Url::parse(&source) {
+                let mut font_url = match Url::parse(&source) {
                     Ok(url) => url,
                     Err(_) => match base_url.join(&source) {
                         Ok(url) => url,
@@ -358,6 +435,41 @@ impl KatzBrowserSession {
                         }
                     },
                 };
+
+                // URL fragments are not sent in HTTP requests.
+                font_url.set_fragment(None);
+
+                // Partition cache entries by requesting page origin.
+                let cache_key = (origin.clone(), font_url.as_str().to_owned());
+
+                let cached = self.font_cache.borrow_mut().get(&cache_key);
+                if let Some((face, byte_count)) = cached {
+                    let is_new_resource = seen_resources.insert(cache_key.clone());
+
+                    if is_new_resource
+                        && total_bytes.saturating_add(byte_count) > MAX_TOTAL_FONT_BYTES
+                    {
+                        seen_resources.remove(&cache_key);
+                        last_error = format!(
+                            "total font data would exceed the {}-byte page limit",
+                            MAX_TOTAL_FONT_BYTES
+                        );
+                        break;
+                    }
+
+                    if is_new_resource {
+                        total_bytes += byte_count;
+                    }
+
+                    loaded_face = Some(LoadedFontFace {
+                        family: rule.font_family.clone(),
+                        weight: rule.font_weight.clone(),
+                        style: rule.font_style.clone(),
+                        face,
+                    });
+                    report.cache_hits += 1;
+                    break;
+                }
 
                 let request = ScriptResourceRequest {
                     src: font_url.as_str().to_owned(),
@@ -385,7 +497,10 @@ impl KatzBrowserSession {
                 }
 
                 let byte_count = fetched.response.body.len();
-                if total_bytes.saturating_add(byte_count) > MAX_TOTAL_FONT_BYTES {
+                let is_new_resource = !seen_resources.contains(&cache_key);
+
+                if is_new_resource && total_bytes.saturating_add(byte_count) > MAX_TOTAL_FONT_BYTES
+                {
                     last_error = format!(
                         "total font data would exceed the {}-byte page limit",
                         MAX_TOTAL_FONT_BYTES
@@ -395,7 +510,15 @@ impl KatzBrowserSession {
 
                 match FontFace::from_bytes(fetched.response.body) {
                     Ok(face) => {
-                        total_bytes += byte_count;
+                        if is_new_resource {
+                            total_bytes += byte_count;
+                            seen_resources.insert(cache_key.clone());
+                        }
+
+                        self.font_cache
+                            .borrow_mut()
+                            .insert(cache_key, face.clone(), byte_count);
+
                         loaded_face = Some(LoadedFontFace {
                             family: rule.font_family.clone(),
                             weight: rule.font_weight.clone(),
@@ -1306,7 +1429,7 @@ mod external_stylesheet_loading_tests {
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut requests = Vec::new();
 
-            while requests.len() < 3 && Instant::now() < deadline {
+            while requests.len() < 4 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let request = read_request(&mut stream);
@@ -1398,6 +1521,16 @@ mod external_stylesheet_loading_tests {
             fragment.rect.width
         );
 
+        let (_cached_layout, cached_report) = session.layout(LayoutOptions::new(400.0)).unwrap();
+
+        assert_eq!(cached_report.fonts.discovered, 1);
+        assert_eq!(cached_report.fonts.loaded, 1);
+        assert_eq!(
+            cached_report.fonts.cache_hits, 1,
+            "the second layout should reuse the parsed font"
+        );
+        assert!(cached_report.fonts.errors.is_empty());
+
         let requests = server.join().expect("font test HTTP server panicked");
         assert_eq!(
             requests,
@@ -1405,8 +1538,9 @@ mod external_stylesheet_loading_tests {
                 "/pages/index.html",
                 "/assets/css/site.css",
                 "/assets/fonts/katz-test.ttf",
+                "/assets/css/site.css",
             ],
-            "the font URL must resolve relative to the external stylesheet"
+            "the stylesheet is reloaded, but the cached font is not requested again"
         );
     }
 
