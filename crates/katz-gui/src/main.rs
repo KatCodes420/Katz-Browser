@@ -111,6 +111,85 @@ struct ScrollbarDrag {
     thumb_travel: f32,
 }
 
+fn scrollbar_pointer(axis: ScrollbarAxis, x: f64, y: f64) -> f64 {
+    match axis {
+        ScrollbarAxis::Horizontal => x,
+        ScrollbarAxis::Vertical => y,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollCandidate {
+    depth: usize,
+    node_index: usize,
+    max_x: f32,
+    max_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollRemainder {
+    x: f32,
+    y: f32,
+    changed: bool,
+}
+
+fn consume_nested_scroll_deltas(
+    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
+    mut candidates: Vec<ScrollCandidate>,
+    amount_x: f32,
+    amount_y: f32,
+) -> ScrollRemainder {
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.depth));
+
+    let mut remaining_x = if amount_x.is_finite() { amount_x } else { 0.0 };
+    let mut remaining_y = if amount_y.is_finite() { amount_y } else { 0.0 };
+    let mut changed = false;
+
+    for candidate in candidates {
+        let offset = scroll_offsets.entry(candidate.node_index).or_default();
+
+        if remaining_x.abs() > 0.001 && candidate.max_x.is_finite() && candidate.max_x > 0.0 {
+            let current = if offset.x.is_finite() {
+                offset.x.clamp(0.0, candidate.max_x)
+            } else {
+                0.0
+            };
+
+            let next = (current + remaining_x).clamp(0.0, candidate.max_x);
+            let consumed = next - current;
+
+            if consumed.abs() > 0.001 {
+                offset.x = next;
+                remaining_x -= consumed;
+                changed = true;
+            }
+        }
+
+        if remaining_y.abs() > 0.001 && candidate.max_y.is_finite() && candidate.max_y > 0.0 {
+            let current = if offset.y.is_finite() {
+                offset.y.clamp(0.0, candidate.max_y)
+            } else {
+                0.0
+            };
+
+            let next = (current + remaining_y).clamp(0.0, candidate.max_y);
+            let consumed = next - current;
+
+            if consumed.abs() > 0.001 {
+                offset.y = next;
+                remaining_y -= consumed;
+                changed = true;
+            }
+        }
+    }
+
+    ScrollRemainder {
+        x: remaining_x,
+        y: remaining_y,
+        changed,
+    }
+}
+
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
@@ -486,10 +565,7 @@ impl KatzGui {
             return;
         };
 
-        let pointer = match drag.axis {
-            ScrollbarAxis::Horizontal => x,
-            ScrollbarAxis::Vertical => y,
-        };
+        let pointer = scrollbar_pointer(drag.axis, x, y);
 
         if !pointer.is_finite() || drag.thumb_travel <= 0.0 {
             return;
@@ -592,58 +668,21 @@ impl KatzGui {
                     continue;
                 }
 
-                candidates.push((
-                    ancestors.len(),
-                    container.node_index,
-                    container.max_scroll_x,
-                    container.max_scroll_y,
-                ));
+                candidates.push(ScrollCandidate {
+                    depth: ancestors.len(),
+                    node_index: container.node_index,
+                    max_x: container.max_scroll_x,
+                    max_y: container.max_scroll_y,
+                });
             }
         }
 
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+        let remaining =
+            consume_nested_scroll_deltas(&mut self.scroll_offsets, candidates, amount_x, amount_y);
 
-        let mut remaining_x = if amount_x.is_finite() { amount_x } else { 0.0 };
-        let mut remaining_y = if amount_y.is_finite() { amount_y } else { 0.0 };
-        let mut changed = false;
-
-        for (_, node_index, max_x, max_y) in candidates {
-            let offset = self.scroll_offsets.entry(node_index).or_default();
-
-            if remaining_x.abs() > 0.001 && max_x > 0.0 {
-                let current = if offset.x.is_finite() {
-                    offset.x.clamp(0.0, max_x)
-                } else {
-                    0.0
-                };
-                let next = (current + remaining_x).clamp(0.0, max_x);
-                let consumed = next - current;
-                if consumed.abs() > 0.001 {
-                    offset.x = next;
-                    remaining_x -= consumed;
-                    changed = true;
-                }
-            }
-
-            if remaining_y.abs() > 0.001 && max_y > 0.0 {
-                let current = if offset.y.is_finite() {
-                    offset.y.clamp(0.0, max_y)
-                } else {
-                    0.0
-                };
-                let next = (current + remaining_y).clamp(0.0, max_y);
-                let consumed = next - current;
-                if consumed.abs() > 0.001 {
-                    offset.y = next;
-                    remaining_y -= consumed;
-                    changed = true;
-                }
-            }
-        }
-
-        if remaining_y.abs() > 0.001 {
-            self.scroll_by(remaining_y);
-        } else if changed {
+        if remaining.y.abs() > 0.001 {
+            self.scroll_by(remaining.y);
+        } else if remaining.changed {
             self.request_redraw();
         }
     }
@@ -882,5 +921,97 @@ mod scrollbar_drag_tests {
     fn invalid_or_zero_sized_scrollbars_are_rejected() {
         assert!(scrollbar_thumb_geometry(0.0, 0.0, 400.0, 0.0, 300.0).is_none());
         assert!(scrollbar_drag_offset(0.0, 10.0, 100.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn horizontal_thumb_geometry_click_and_drag_use_horizontal_distance() {
+        // The same geometry helpers serve horizontal tracks using x coordinates.
+        let thumb = scrollbar_thumb_geometry(10.0, 100.0, 400.0, 150.0, 300.0).unwrap();
+
+        close(thumb.y, 47.5);
+        close(thumb.height, 25.0);
+        close(thumb.travel, 75.0);
+
+        close(
+            scrollbar_track_click_offset(60.0, 10.0, thumb.height, thumb.travel, 300.0).unwrap(),
+            150.0,
+        );
+
+        close(
+            scrollbar_drag_offset(150.0, 25.0, 300.0, thumb.travel).unwrap(),
+            250.0,
+        );
+
+        assert_eq!(
+            scrollbar_pointer(ScrollbarAxis::Horizontal, 123.0, 45.0),
+            123.0,
+        );
+        assert_eq!(
+            scrollbar_pointer(ScrollbarAxis::Vertical, 123.0, 45.0),
+            45.0,
+        );
+    }
+
+    #[test]
+    fn nested_wheel_delta_is_consumed_inner_first_on_both_axes() {
+        let mut offsets = HashMap::from([(2, ScrollOffset { x: 40.0, y: 70.0 })]);
+
+        let remainder = consume_nested_scroll_deltas(
+            &mut offsets,
+            vec![
+                ScrollCandidate {
+                    depth: 1,
+                    node_index: 1,
+                    max_x: 100.0,
+                    max_y: 100.0,
+                },
+                ScrollCandidate {
+                    depth: 2,
+                    node_index: 2,
+                    max_x: 50.0,
+                    max_y: 80.0,
+                },
+            ],
+            30.0,
+            40.0,
+        );
+
+        close(remainder.x, 0.0);
+        close(remainder.y, 0.0);
+        assert!(remainder.changed);
+
+        assert_eq!(offsets.get(&2), Some(&ScrollOffset { x: 50.0, y: 80.0 }),);
+        assert_eq!(offsets.get(&1), Some(&ScrollOffset { x: 20.0, y: 30.0 }),);
+    }
+
+    #[test]
+    fn nested_wheel_delta_transfers_each_axis_independently() {
+        let mut offsets = HashMap::from([(2, ScrollOffset { x: 40.0, y: 0.0 })]);
+
+        let remainder = consume_nested_scroll_deltas(
+            &mut offsets,
+            vec![
+                ScrollCandidate {
+                    depth: 1,
+                    node_index: 1,
+                    max_x: 100.0,
+                    max_y: 100.0,
+                },
+                ScrollCandidate {
+                    depth: 2,
+                    node_index: 2,
+                    max_x: 50.0,
+                    max_y: 0.0,
+                },
+            ],
+            20.0,
+            30.0,
+        );
+
+        close(remainder.x, 0.0);
+        close(remainder.y, 0.0);
+
+        assert_eq!(offsets.get(&2), Some(&ScrollOffset { x: 50.0, y: 0.0 }),);
+        assert_eq!(offsets.get(&1), Some(&ScrollOffset { x: 10.0, y: 30.0 }),);
     }
 }
