@@ -124,6 +124,7 @@ struct ScrollCandidate {
     node_index: usize,
     max_x: f32,
     max_y: f32,
+    scrollport_height: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,6 +196,53 @@ struct ScrollbarDragHit {
     depth: usize,
     drag: ScrollbarDrag,
     target: f32,
+}
+
+fn keyboard_page_step(candidates: &[ScrollCandidate], page_height: f32) -> f32 {
+    let target_height = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.max_y.is_finite()
+                && candidate.max_y > 0.0
+                && candidate.scrollport_height.is_finite()
+                && candidate.scrollport_height > 0.0
+        })
+        .max_by_key(|candidate| candidate.depth)
+        .map(|candidate| candidate.scrollport_height)
+        .unwrap_or(page_height);
+
+    if target_height.is_finite() && target_height > 0.0 {
+        (target_height * 0.8).max(48.0)
+    } else {
+        48.0
+    }
+}
+
+/// Move the deepest vertical scroll container to its start or end.
+/// Returns None when no vertical container is under the pointer,
+/// Some(false) when a container was found but was already at the edge,
+/// and Some(true) when its offset changed.
+fn set_nested_scroll_edge(
+    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
+    candidates: Vec<ScrollCandidate>,
+    to_end: bool,
+) -> Option<bool> {
+    let candidate = candidates
+        .into_iter()
+        .filter(|candidate| candidate.max_y.is_finite() && candidate.max_y > 0.0)
+        .max_by_key(|candidate| candidate.depth)?;
+
+    let offset = scroll_offsets.entry(candidate.node_index).or_default();
+    let current = if offset.y.is_finite() {
+        offset.y.clamp(0.0, candidate.max_y)
+    } else {
+        0.0
+    };
+    let target = if to_end { candidate.max_y } else { 0.0 };
+    let changed = (current - target).abs() > 0.001;
+
+    offset.y = target;
+    Some(changed)
 }
 
 fn scrollbar_drag_hit_at(
@@ -422,6 +470,7 @@ fn scroll_candidates_at_cursor(
             node_index: container.node_index,
             max_x: container.max_scroll_x,
             max_y: container.max_scroll_y,
+            scrollport_height: container.scrollport.height,
         });
     }
 
@@ -692,6 +741,24 @@ impl KatzGui {
         self.set_scroll(self.scroll_y + amount);
     }
 
+    fn scroll_candidates_at_pointer(&self) -> Vec<ScrollCandidate> {
+        let Some((cursor_x, cursor_y)) = self.cursor_position else {
+            return Vec::new();
+        };
+
+        match self.layout.as_ref().zip(self.styles.as_ref()) {
+            Some((layout, styles)) => scroll_candidates_at_cursor(
+                layout,
+                styles,
+                &self.scroll_offsets,
+                self.scroll_y,
+                cursor_x,
+                cursor_y,
+            ),
+            None => Vec::new(),
+        }
+    }
+
     /// Route wheel input to the deepest scrollable container under the cursor.
     /// If that container is already at the relevant edge, try its ancestors
     /// before falling back to the page scroll position.
@@ -715,17 +782,7 @@ impl KatzGui {
             return;
         }
 
-        let candidates = match self.layout.as_ref().zip(self.styles.as_ref()) {
-            Some((layout, styles)) => scroll_candidates_at_cursor(
-                layout,
-                styles,
-                &self.scroll_offsets,
-                self.scroll_y,
-                cursor_x,
-                cursor_y,
-            ),
-            None => Vec::new(),
-        };
+        let candidates = self.scroll_candidates_at_pointer();
 
         let remaining =
             consume_nested_scroll_deltas(&mut self.scroll_offsets, candidates, amount_x, amount_y);
@@ -737,16 +794,36 @@ impl KatzGui {
         }
     }
 
-    fn handle_key(&mut self, key: &Key) {
-        let page = (self.viewport_height() * 0.8).max(48.0);
+    fn scroll_to_vertical_edge(&mut self, to_end: bool) {
+        let candidates = self.scroll_candidates_at_pointer();
+        match set_nested_scroll_edge(&mut self.scroll_offsets, candidates, to_end) {
+            Some(true) => self.request_redraw(),
+            Some(false) => {}
+            None => {
+                let target = if to_end { self.max_scroll() } else { 0.0 };
+                self.set_scroll(target);
+            }
+        }
+    }
 
+    fn handle_key(&mut self, key: &Key) {
         match key {
-            Key::Named(NamedKey::PageDown) => self.scroll_by(page),
-            Key::Named(NamedKey::PageUp) => self.scroll_by(-page),
-            Key::Named(NamedKey::ArrowDown) => self.scroll_by(48.0),
-            Key::Named(NamedKey::ArrowUp) => self.scroll_by(-48.0),
-            Key::Named(NamedKey::Home) => self.set_scroll(0.0),
-            Key::Named(NamedKey::End) => self.set_scroll(self.max_scroll()),
+            Key::Named(NamedKey::ArrowLeft) => self.scroll_at_cursor(-48.0, 0.0),
+            Key::Named(NamedKey::ArrowRight) => self.scroll_at_cursor(48.0, 0.0),
+            Key::Named(NamedKey::ArrowDown) => self.scroll_at_cursor(0.0, 48.0),
+            Key::Named(NamedKey::ArrowUp) => self.scroll_at_cursor(0.0, -48.0),
+            Key::Named(NamedKey::PageDown) => {
+                let candidates = self.scroll_candidates_at_pointer();
+                let step = keyboard_page_step(&candidates, self.viewport_height());
+                self.scroll_at_cursor(0.0, step);
+            }
+            Key::Named(NamedKey::PageUp) => {
+                let candidates = self.scroll_candidates_at_pointer();
+                let step = keyboard_page_step(&candidates, self.viewport_height());
+                self.scroll_at_cursor(0.0, -step);
+            }
+            Key::Named(NamedKey::Home) => self.scroll_to_vertical_edge(false),
+            Key::Named(NamedKey::End) => self.scroll_to_vertical_edge(true),
             _ => {}
         }
     }
@@ -1017,12 +1094,14 @@ mod scrollbar_drag_tests {
                     node_index: 1,
                     max_x: 100.0,
                     max_y: 100.0,
+                    scrollport_height: 120.0,
                 },
                 ScrollCandidate {
                     depth: 2,
                     node_index: 2,
                     max_x: 50.0,
                     max_y: 80.0,
+                    scrollport_height: 120.0,
                 },
             ],
             30.0,
@@ -1049,12 +1128,14 @@ mod scrollbar_drag_tests {
                     node_index: 1,
                     max_x: 100.0,
                     max_y: 100.0,
+                    scrollport_height: 120.0,
                 },
                 ScrollCandidate {
                     depth: 2,
                     node_index: 2,
                     max_x: 50.0,
                     max_y: 0.0,
+                    scrollport_height: 120.0,
                 },
             ],
             20.0,
@@ -1066,6 +1147,136 @@ mod scrollbar_drag_tests {
 
         assert_eq!(offsets.get(&2), Some(&ScrollOffset { x: 50.0, y: 0.0 }),);
         assert_eq!(offsets.get(&1), Some(&ScrollOffset { x: 10.0, y: 30.0 }),);
+    }
+
+    #[test]
+    fn keyboard_page_step_prefers_deepest_vertical_scrollport() {
+        let candidates = vec![
+            ScrollCandidate {
+                depth: 1,
+                node_index: 1,
+                max_x: 0.0,
+                max_y: 300.0,
+                scrollport_height: 120.0,
+            },
+            ScrollCandidate {
+                depth: 2,
+                node_index: 2,
+                max_x: 100.0,
+                max_y: 80.0,
+                scrollport_height: 60.0,
+            },
+            ScrollCandidate {
+                depth: 3,
+                node_index: 3,
+                max_x: 100.0,
+                max_y: 0.0,
+                scrollport_height: 20.0,
+            },
+        ];
+
+        // The deepest candidate is horizontal-only, so use the next
+        // deepest vertical container: 80% of 60px, subject to the 48px floor.
+        close(keyboard_page_step(&candidates, 768.0), 48.0);
+        close(keyboard_page_step(&[], 768.0), 614.4);
+    }
+
+    #[test]
+    fn home_and_end_target_deepest_vertical_container() {
+        let candidates = vec![
+            ScrollCandidate {
+                depth: 1,
+                node_index: 1,
+                max_x: 0.0,
+                max_y: 200.0,
+                scrollport_height: 120.0,
+            },
+            ScrollCandidate {
+                depth: 2,
+                node_index: 2,
+                max_x: 0.0,
+                max_y: 80.0,
+                scrollport_height: 60.0,
+            },
+        ];
+
+        let mut offsets = HashMap::from([
+            (1, ScrollOffset { x: 0.0, y: 30.0 }),
+            (2, ScrollOffset { x: 0.0, y: 15.0 }),
+        ]);
+
+        assert_eq!(
+            set_nested_scroll_edge(&mut offsets, candidates.clone(), false),
+            Some(true),
+        );
+        close(offsets.get(&2).unwrap().y, 0.0);
+        close(offsets.get(&1).unwrap().y, 30.0);
+
+        assert_eq!(
+            set_nested_scroll_edge(&mut offsets, candidates.clone(), true),
+            Some(true),
+        );
+        close(offsets.get(&2).unwrap().y, 80.0);
+        close(offsets.get(&1).unwrap().y, 30.0);
+
+        assert_eq!(
+            set_nested_scroll_edge(&mut offsets, candidates, true),
+            Some(false),
+        );
+
+        let horizontal_only = vec![ScrollCandidate {
+            depth: 1,
+            node_index: 3,
+            max_x: 100.0,
+            max_y: 0.0,
+            scrollport_height: 60.0,
+        }];
+        assert_eq!(
+            set_nested_scroll_edge(&mut offsets, horizontal_only, false),
+            None,
+        );
+    }
+
+    #[test]
+    fn real_nested_layout_keyboard_navigation_targets_inner_scrollport() {
+        let (layout, styles, _outer_id, inner_id) = nested_layout_fixture();
+        let inner = layout
+            .scroll_containers(&styles)
+            .into_iter()
+            .find(|container| container.node_index == inner_id)
+            .unwrap();
+
+        let candidates = scroll_candidates_at_cursor(
+            &layout,
+            &styles,
+            &HashMap::new(),
+            0.0,
+            (inner.scrollport.x + 5.0) as f64,
+            (inner.scrollport.y + 5.0) as f64,
+        );
+
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.node_index == inner_id)
+        );
+        close(
+            keyboard_page_step(&candidates, 768.0),
+            (inner.scrollport.height * 0.8).max(48.0),
+        );
+
+        let mut offsets = HashMap::new();
+        assert_eq!(
+            set_nested_scroll_edge(&mut offsets, candidates.clone(), true),
+            Some(true),
+        );
+        close(offsets.get(&inner_id).unwrap().y, inner.max_scroll_y);
+
+        assert_eq!(
+            set_nested_scroll_edge(&mut offsets, candidates, false),
+            Some(true),
+        );
+        close(offsets.get(&inner_id).unwrap().y, 0.0);
     }
 
     fn nested_layout_fixture() -> (LayoutTree, ComputedStyles, usize, usize) {
