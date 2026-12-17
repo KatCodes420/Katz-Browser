@@ -1397,12 +1397,12 @@ mod external_stylesheet_loading_tests {
                             "/index.html" => respond(
                                 &mut stream,
                                 "text/html; charset=utf-8",
-                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail<span id=\"raised\">up</span></p><div id=\"after\">after</div></body></html>",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail<span id=\"raised\">up</span></p><div id=\"after\">after</div><p id=\"leading\">line height</p></body></html>",
                             ),
                             "/inline.css" => respond(
                                 &mut stream,
                                 "text/css; charset=utf-8",
-                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; } #raised { vertical-align: super; }",
+                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; } #raised { vertical-align: super; } #leading { line-height: 1.5; }",
                             ),
                             _ => respond(
                                 &mut stream,
@@ -1483,6 +1483,17 @@ mod external_stylesheet_loading_tests {
 
         let after_id = find_id(&document, document.root(), "after").unwrap();
         assert_eq!(layout.get(after_id).unwrap().border_box.y, 29.0);
+
+        let leading_id = find_id(&document, document.root(), "leading").unwrap();
+        let leading_text_id = document.get(leading_id).unwrap().children()[0];
+        let leading_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == leading_text_id)
+            .unwrap();
+
+        assert_eq!(leading_fragment.rect.height, 24.0);
+        assert_eq!(layout.get(leading_id).unwrap().content_box.height, 24.0);
 
         let requests = server.join().expect("HTTP test server panicked");
         assert_eq!(

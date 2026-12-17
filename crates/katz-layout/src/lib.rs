@@ -76,6 +76,12 @@ pub struct LayoutOptions {
     pub viewport_height_px: Option<f32>,
     pub average_character_width_px: f32,
     pub line_height_px: f32,
+    /// Base font size used to resolve font-relative CSS lengths.
+    pub font_size_px: f32,
+    /// Approximate font ascent from the baseline.
+    pub font_ascent_px: f32,
+    /// Approximate font descent below the baseline.
+    pub font_descent_px: f32,
 }
 
 impl LayoutOptions {
@@ -85,6 +91,9 @@ impl LayoutOptions {
             viewport_height_px: None,
             average_character_width_px: 8.0,
             line_height_px: 20.0,
+            font_size_px: 16.0,
+            font_ascent_px: 16.0,
+            font_descent_px: 4.0,
         }
     }
 
@@ -99,7 +108,41 @@ impl LayoutOptions {
         line_height_px: f32,
     ) -> Self {
         self.average_character_width_px = average_character_width_px;
+
+        if line_height_px.is_finite()
+            && line_height_px > 0.0
+            && self.line_height_px.is_finite()
+            && self.line_height_px > 0.0
+        {
+            let scale = line_height_px / self.line_height_px;
+            self.font_ascent_px *= scale;
+            self.font_descent_px *= scale;
+        }
+
         self.line_height_px = line_height_px;
+        self
+    }
+
+    /// Set the base font size used by CSS font-relative length resolution.
+    pub fn with_font_size(mut self, font_size_px: f32) -> Self {
+        if font_size_px.is_finite()
+            && font_size_px > 0.0
+            && self.font_size_px.is_finite()
+            && self.font_size_px > 0.0
+        {
+            let scale = font_size_px / self.font_size_px;
+            self.font_ascent_px *= scale;
+            self.font_descent_px *= scale;
+        }
+
+        self.font_size_px = font_size_px;
+        self
+    }
+
+    /// Set approximate font ascent and descent in CSS pixels.
+    pub fn with_font_metrics(mut self, ascent_px: f32, descent_px: f32) -> Self {
+        self.font_ascent_px = ascent_px;
+        self.font_descent_px = descent_px;
         self
     }
 }
@@ -180,6 +223,9 @@ pub fn layout_document(
         viewport_height: height,
         character_width: finite_positive(options.average_character_width_px, 8.0),
         line_height: finite_positive(options.line_height_px, 20.0),
+        font_size: finite_positive(options.font_size_px, 16.0),
+        font_ascent: finite_nonnegative(options.font_ascent_px, 16.0),
+        font_descent: finite_nonnegative(options.font_descent_px, 4.0),
     };
 
     let mut builder = LayoutBuilder {
@@ -212,6 +258,30 @@ struct NormalizedOptions {
     viewport_height: Option<f32>,
     character_width: f32,
     line_height: f32,
+    font_size: f32,
+    font_ascent: f32,
+    font_descent: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedTextMetrics {
+    line_height: f32,
+    ascent: f32,
+    descent: f32,
+    baseline_offset: f32,
+}
+
+impl ResolvedTextMetrics {
+    fn new(line_height: f32, ascent: f32, descent: f32) -> Self {
+        let leading = line_height - ascent - descent;
+
+        Self {
+            line_height,
+            ascent,
+            descent,
+            baseline_offset: ascent + leading * 0.5,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +308,116 @@ struct LayoutBuilder<'a> {
 impl LayoutBuilder<'_> {
     fn style(&self, id: NodeId) -> ComputedStyle {
         self.styles.get(id).cloned().unwrap_or_default()
+    }
+
+    fn font_size_for_node(&self, id: NodeId) -> f32 {
+        let mut ancestors = Vec::new();
+        let mut current = Some(id);
+
+        while let Some(node_id) = current {
+            let Some(node) = self.document.get(node_id) else {
+                break;
+            };
+
+            if node.element().is_some() {
+                ancestors.push(node_id);
+            }
+
+            current = node.parent();
+        }
+
+        let mut font_size = self.options.font_size;
+
+        for node_id in ancestors.iter().rev() {
+            let style = self.style(*node_id);
+
+            let Some(value) = style.get("font-size") else {
+                continue;
+            };
+
+            match value.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => {}
+                "initial" => font_size = self.options.font_size,
+                value => {
+                    if let Some(resolved) =
+                        parse_css_length(value, font_size, self.options.font_size)
+                    {
+                        if resolved > 0.0 {
+                            font_size = resolved;
+                        }
+                    }
+                }
+            }
+        }
+
+        font_size
+    }
+
+    /// Returns the inherited line-height and the element where it was
+    /// declared. Length values are computed at that declaration element.
+    fn line_height_value_for_node(&self, id: NodeId) -> (String, Option<NodeId>) {
+        let mut current = Some(id);
+
+        while let Some(node_id) = current {
+            let Some(node) = self.document.get(node_id) else {
+                break;
+            };
+
+            if node.element().is_some() {
+                let style = self.style(node_id);
+
+                if let Some(value) = style.get("line-height") {
+                    let normalized = value.trim().to_ascii_lowercase();
+
+                    match normalized.as_str() {
+                        "inherit" | "unset" => {
+                            current = node.parent();
+                            continue;
+                        }
+                        "initial" => return ("normal".to_owned(), Some(node_id)),
+                        _ => return (normalized, Some(node_id)),
+                    }
+                }
+            }
+
+            current = node.parent();
+        }
+
+        ("normal".to_owned(), None)
+    }
+
+    fn text_metrics_for_node(&self, id: NodeId) -> ResolvedTextMetrics {
+        let font_size = self.font_size_for_node(id);
+        let font_scale = font_size / self.options.font_size;
+
+        let ascent = self.options.font_ascent * font_scale;
+        let descent = self.options.font_descent * font_scale;
+
+        let normal_line_height = (self.options.line_height * font_scale).max(ascent + descent);
+
+        let (specified, owner) = self.line_height_value_for_node(id);
+        let normalized = specified.trim().to_ascii_lowercase();
+
+        let line_height = if normalized == "normal" {
+            normal_line_height
+        } else if let Ok(multiplier) = normalized.parse::<f32>() {
+            // Unitless values inherit as multipliers, not computed lengths.
+            if multiplier.is_finite() && multiplier >= 0.0 {
+                font_size * multiplier
+            } else {
+                normal_line_height
+            }
+        } else {
+            // Length and percentage values inherit as absolute computed values.
+            let declaration_font_size = owner
+                .map(|node_id| self.font_size_for_node(node_id))
+                .unwrap_or(font_size);
+
+            parse_css_length(&normalized, declaration_font_size, self.options.font_size)
+                .unwrap_or(normal_line_height)
+        };
+
+        ResolvedTextMetrics::new(line_height, ascent, descent)
     }
 
     fn white_space_for_node(&self, id: NodeId) -> WhiteSpaceMode {
@@ -306,7 +486,8 @@ impl LayoutBuilder<'_> {
                     }
 
                     if is_block_display(&display) {
-                        cursor_y += self.layout_inline_nodes(&inline_nodes, x, cursor_y, width);
+                        cursor_y +=
+                            self.layout_inline_nodes(parent_id, &inline_nodes, x, cursor_y, width);
                         inline_nodes.clear();
 
                         cursor_y += self.layout_block(id, x, cursor_y, width);
@@ -321,7 +502,7 @@ impl LayoutBuilder<'_> {
             }
         }
 
-        cursor_y += self.layout_inline_nodes(&inline_nodes, x, cursor_y, width);
+        cursor_y += self.layout_inline_nodes(parent_id, &inline_nodes, x, cursor_y, width);
         cursor_y - y
     }
 
@@ -494,18 +675,21 @@ impl LayoutBuilder<'_> {
         margin_box.height
     }
 
-    fn layout_inline_nodes(&mut self, ids: &[NodeId], x: f32, y: f32, width: f32) -> f32 {
+    fn layout_inline_nodes(
+        &mut self,
+        parent_id: NodeId,
+        ids: &[NodeId],
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> f32 {
         if ids.is_empty() {
             return 0.0;
         }
 
-        let mut cursor = InlineCursor::new(
-            x,
-            y,
-            width,
-            self.options.character_width,
-            self.options.line_height,
-        );
+        let line_metrics = self.text_metrics_for_node(parent_id);
+
+        let mut cursor = InlineCursor::new(x, y, width, self.options.character_width, line_metrics);
 
         let mut inline_fragments = Vec::new();
 
@@ -514,7 +698,7 @@ impl LayoutBuilder<'_> {
         }
 
         let base_height = cursor.height();
-        let extra_height = self.expand_inline_lines(&mut inline_fragments, cursor.line_height);
+        let extra_height = self.expand_inline_lines(&mut inline_fragments, cursor.metrics);
 
         base_height + extra_height
     }
@@ -536,25 +720,29 @@ impl LayoutBuilder<'_> {
         match kind {
             NodeKind::Text(text) => {
                 let start = self.fragments.len();
+                let text_metrics = self.text_metrics_for_node(id);
+
                 cursor.place_text(
                     id,
                     &text,
                     self.white_space_for_node(id),
+                    text_metrics,
                     &mut self.fragments,
                 );
 
-                self.fragment_line_y.extend(
-                    self.fragments[start..]
-                        .iter()
-                        .map(|fragment| fragment.rect.y),
-                );
+                self.fragment_line_y
+                    .extend(self.fragments[start..].iter().map(|fragment| {
+                        fragment.rect.y + text_metrics.baseline_offset
+                            - cursor.metrics.baseline_offset
+                    }));
 
                 let inline_fragments = self.fragments[start..]
                     .iter()
                     .filter(|fragment| fragment.node_id == id)
                     .map(|fragment| InlineFragment {
                         rect: fragment.rect,
-                        line_y: fragment.rect.y,
+                        line_y: fragment.rect.y + text_metrics.baseline_offset
+                            - cursor.metrics.baseline_offset,
                     })
                     .collect::<Vec<_>>();
 
@@ -623,7 +811,7 @@ impl LayoutBuilder<'_> {
                     &margin,
                     &padding,
                     &border,
-                    cursor.line_height,
+                    cursor.metrics,
                 );
                 self.apply_inline_vertical_offset(id, &mut child_fragments, vertical_offset);
 
@@ -662,7 +850,11 @@ impl LayoutBuilder<'_> {
         }
     }
 
-    fn expand_inline_lines(&mut self, fragments: &mut [InlineFragment], line_height: f32) -> f32 {
+    fn expand_inline_lines(
+        &mut self,
+        fragments: &mut [InlineFragment],
+        line_metrics: ResolvedTextMetrics,
+    ) -> f32 {
         if fragments.is_empty() {
             return 0.0;
         }
@@ -676,15 +868,16 @@ impl LayoutBuilder<'_> {
         let mut lines = group_inline_fragments_by_line(fragments);
         lines.sort_by(|left, right| left.0.total_cmp(&right.0));
 
-        // Use the current approximate baseline: 80% of the nominal line height.
-        // Each line keeps at least its configured nominal ascent and descent.
+        let base_ascent = line_metrics.baseline_offset;
+        let base_descent = line_metrics.line_height - line_metrics.baseline_offset;
+
         let mut adjustments = Vec::with_capacity(lines.len());
 
         for (line_y, bounds) in lines {
-            let baseline = line_y + line_height * 0.8;
-            let ascent = (baseline - bounds.y).max(line_height * 0.8);
-            let descent = (bounds.bottom() - baseline).max(line_height * 0.2);
-            let extra = (ascent + descent - line_height).max(0.0);
+            let baseline = line_y + line_metrics.baseline_offset;
+            let ascent = (baseline - bounds.y).max(base_ascent);
+            let descent = (bounds.bottom() - baseline).max(base_descent);
+            let extra = (ascent + descent - line_metrics.line_height).max(0.0);
 
             adjustments.push((line_y, extra));
         }
@@ -700,7 +893,7 @@ impl LayoutBuilder<'_> {
             // below it. The original line key therefore needs the accumulated
             // previous expansion to find its current position.
             let current_line_y = original_line_y + total_extra;
-            let next_line_y = current_line_y + line_height;
+            let next_line_y = current_line_y + line_metrics.line_height;
 
             // Shift actual text fragments belonging to later lines.
             for (fragment, line_y) in self
@@ -1103,13 +1296,14 @@ struct InlineCursor {
     width: f32,
     character_width: f32,
     line_height: f32,
+    metrics: ResolvedTextMetrics,
     line_has_content: bool,
     has_output: bool,
     pending_space: bool,
 }
 
 impl InlineCursor {
-    fn new(x: f32, y: f32, width: f32, character_width: f32, line_height: f32) -> Self {
+    fn new(x: f32, y: f32, width: f32, character_width: f32, metrics: ResolvedTextMetrics) -> Self {
         Self {
             start_x: x,
             start_y: y,
@@ -1117,7 +1311,8 @@ impl InlineCursor {
             y,
             width: width.max(1.0),
             character_width,
-            line_height,
+            line_height: metrics.line_height,
+            metrics,
             line_has_content: false,
             has_output: false,
             pending_space: false,
@@ -1129,6 +1324,7 @@ impl InlineCursor {
         node_id: NodeId,
         text: &str,
         mode: WhiteSpaceMode,
+        text_metrics: ResolvedTextMetrics,
         output: &mut Vec<LayoutFragment>,
     ) {
         match mode {
@@ -1151,6 +1347,7 @@ impl InlineCursor {
                         word,
                         separated,
                         mode == WhiteSpaceMode::Normal,
+                        text_metrics,
                         output,
                     );
                     self.pending_space = false;
@@ -1165,7 +1362,7 @@ impl InlineCursor {
 
                 while let Some(character) = chars.next() {
                     if character == '\n' || character == '\r' {
-                        self.place_preserved_run(node_id, &run, mode, output);
+                        self.place_preserved_run(node_id, &run, mode, text_metrics, output);
                         run.clear();
 
                         if character == '\r' && chars.peek() == Some(&'\n') {
@@ -1178,7 +1375,7 @@ impl InlineCursor {
                     }
                 }
 
-                self.place_preserved_run(node_id, &run, mode, output);
+                self.place_preserved_run(node_id, &run, mode, text_metrics, output);
                 self.pending_space = false;
             }
         }
@@ -1189,6 +1386,7 @@ impl InlineCursor {
         node_id: NodeId,
         run: &str,
         mode: WhiteSpaceMode,
+        text_metrics: ResolvedTextMetrics,
         output: &mut Vec<LayoutFragment>,
     ) {
         if run.is_empty() {
@@ -1211,9 +1409,9 @@ impl InlineCursor {
                 node_id,
                 rect: Rect {
                     x: self.x,
-                    y: self.y,
+                    y: self.y + self.metrics.baseline_offset - text_metrics.baseline_offset,
                     width,
-                    height: self.line_height,
+                    height: text_metrics.line_height,
                 },
                 text: run.to_owned(),
             });
@@ -1242,9 +1440,9 @@ impl InlineCursor {
                 node_id,
                 rect: Rect {
                     x: self.x,
-                    y: self.y,
+                    y: self.y + self.metrics.baseline_offset - text_metrics.baseline_offset,
                     width,
-                    height: self.line_height,
+                    height: text_metrics.line_height,
                 },
                 text: character.to_string(),
             });
@@ -1261,6 +1459,7 @@ impl InlineCursor {
         word: &str,
         separated: bool,
         wrap: bool,
+        text_metrics: ResolvedTextMetrics,
         output: &mut Vec<LayoutFragment>,
     ) {
         if word.is_empty() {
@@ -1283,9 +1482,9 @@ impl InlineCursor {
                 node_id,
                 rect: Rect {
                     x: self.x,
-                    y: self.y,
+                    y: self.y + self.metrics.baseline_offset - text_metrics.baseline_offset,
                     width: word_width,
-                    height: self.line_height,
+                    height: text_metrics.line_height,
                 },
                 text: word.to_owned(),
             });
@@ -1302,9 +1501,9 @@ impl InlineCursor {
                 node_id,
                 rect: Rect {
                     x: self.x,
-                    y: self.y,
+                    y: self.y + self.metrics.baseline_offset - text_metrics.baseline_offset,
                     width: word_width,
-                    height: self.line_height,
+                    height: text_metrics.line_height,
                 },
                 text: word.to_owned(),
             });
@@ -1322,9 +1521,9 @@ impl InlineCursor {
                     node_id,
                     rect: Rect {
                         x: self.x,
-                        y: self.y,
+                        y: self.y + self.metrics.baseline_offset - text_metrics.baseline_offset,
                         width: self.character_width,
-                        height: self.line_height,
+                        height: text_metrics.line_height,
                     },
                     text: character.to_string(),
                 });
@@ -1432,6 +1631,14 @@ fn is_block_display(display: &str) -> bool {
             | "grid"
             | "flow-root"
     )
+}
+
+fn finite_nonnegative(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        fallback
+    }
 }
 
 fn finite_positive(value: f32, fallback: f32) -> f32 {
@@ -1646,8 +1853,9 @@ fn inline_vertical_alignment_offset(
     margin: &Edges,
     padding: &Edges,
     border: &Edges,
-    line_height: f32,
+    parent_metrics: ResolvedTextMetrics,
 ) -> f32 {
+    let line_height = parent_metrics.line_height;
     let rects = fragments
         .iter()
         .map(|fragment| fragment.rect)
@@ -1677,8 +1885,8 @@ fn inline_vertical_alignment_offset(
         "super" => -line_height * 0.3,
 
         "middle" => {
-            let parent_baseline = *first_line_y + line_height * 0.8;
-            let approximate_x_height = line_height * 0.5;
+            let parent_baseline = *first_line_y + parent_metrics.baseline_offset;
+            let approximate_x_height = parent_metrics.ascent * 0.625;
             let target_center = parent_baseline + approximate_x_height * 0.5;
             target_center - (outer_top + outer_bottom) * 0.5
         }
@@ -1686,9 +1894,12 @@ fn inline_vertical_alignment_offset(
         "top" => *first_line_y - outer_top,
         "bottom" => *last_line_y + line_height - outer_bottom,
 
-        // Approximate the parent's text area as the central 60% of the line.
-        "text-top" => *first_line_y + line_height * 0.2 - outer_top,
-        "text-bottom" => *last_line_y + line_height * 0.8 - outer_bottom,
+        "text-top" => {
+            *first_line_y + parent_metrics.baseline_offset - parent_metrics.ascent - outer_top
+        }
+        "text-bottom" => {
+            *last_line_y + parent_metrics.baseline_offset + parent_metrics.descent - outer_bottom
+        }
 
         // CSS positive vertical-align lengths raise the inline box. Layout
         // coordinates increase downward, so negate the parsed CSS value.
@@ -1696,6 +1907,39 @@ fn inline_vertical_alignment_offset(
             .map(|length| -length)
             .unwrap_or(0.0),
     }
+}
+
+fn parse_css_length(value: &str, em_size: f32, rem_size: f32) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+
+    if let Some(number) = value.strip_suffix('%') {
+        let number = number.trim().parse::<f32>().ok()?;
+        let result = em_size * number / 100.0;
+        return (result.is_finite() && result >= 0.0).then_some(result);
+    }
+
+    let units = [
+        ("rem", rem_size),
+        ("em", em_size),
+        ("px", 1.0),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
+    ];
+
+    for (suffix, factor) in units {
+        if let Some(number) = value.strip_suffix(suffix) {
+            let number = number.trim().parse::<f32>().ok()?;
+            let result = number * factor;
+            return (result.is_finite() && result >= 0.0).then_some(result);
+        }
+    }
+
+    let number = value.parse::<f32>().ok()?;
+    (number == 0.0 && number.is_finite()).then_some(0.0)
 }
 
 fn parse_vertical_align_length(value: &str, line_height: f32) -> Option<f32> {
@@ -2616,6 +2860,147 @@ mod tests {
 
         assert_eq!(tree.get(paragraph).unwrap().content_box.height, 26.0);
         assert_eq!(tree.get(following).unwrap().border_box.y, 26.0);
+    }
+
+    #[test]
+    fn css_line_height_supports_unitless_lengths_and_percentages() {
+        let (mut document, body) = basic_document();
+
+        let unitless = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "line-height:1.5")],
+        );
+        let unitless_text = append_text(&mut document, unitless, "unitless");
+
+        let length = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "line-height:28px")],
+        );
+        let length_text = append_text(&mut document, length, "length");
+
+        let percentage = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "line-height:150%")],
+        );
+        let percentage_text = append_text(&mut document, percentage, "percentage");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(300.0));
+
+        let fragment = |node_id: NodeId| {
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == node_id)
+                .unwrap()
+        };
+
+        assert_eq!(fragment(unitless_text).rect.height, 24.0);
+        assert_eq!(fragment(length_text).rect.height, 28.0);
+        assert_eq!(fragment(percentage_text).rect.height, 24.0);
+
+        assert_eq!(tree.get(unitless).unwrap().content_box.height, 24.0);
+        assert_eq!(tree.get(length).unwrap().content_box.height, 28.0);
+        assert_eq!(tree.get(percentage).unwrap().content_box.height, 24.0);
+    }
+
+    #[test]
+    fn inherited_unitless_line_height_uses_child_font_size() {
+        let (mut document, body) = basic_document();
+
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "line-height:1.5")],
+        );
+
+        let larger = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "font-size:24px")],
+        );
+        let text = append_text(&mut document, larger, "larger");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(300.0));
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .unwrap();
+
+        assert_eq!(fragment.rect.height, 36.0);
+        assert_eq!(fragment.rect.y, -9.0);
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 36.0);
+    }
+
+    #[test]
+    fn inherited_length_line_height_remains_an_absolute_length() {
+        let (mut document, body) = basic_document();
+
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "line-height:24px")],
+        );
+
+        let larger = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "font-size:24px")],
+        );
+        let text = append_text(&mut document, larger, "larger");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(300.0));
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .unwrap();
+
+        assert_eq!(fragment.rect.height, 24.0);
+        assert_eq!(fragment.rect.y, -3.0);
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 27.0);
+    }
+
+    #[test]
+    fn normal_line_height_respects_configured_font_metrics() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "line-height:normal")],
+        );
+        let text = append_text(&mut document, paragraph, "metrics");
+
+        let styles = compute_styles(&document);
+        let options = LayoutOptions::new(200.0)
+            .with_text_metrics(8.0, 10.0)
+            .with_font_metrics(10.0, 4.0);
+
+        let tree = layout_document(&document, &styles, options);
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .unwrap();
+
+        assert_eq!(fragment.rect.height, 14.0);
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 14.0);
     }
 
     #[test]
