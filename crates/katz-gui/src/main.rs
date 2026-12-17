@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     error::Error,
     fs, io,
     num::NonZeroU32,
@@ -32,6 +33,8 @@ struct KatzGui {
     layout: Option<LayoutTree>,
     styles: Option<ComputedStyles>,
     scroll_y: f32,
+    scroll_offsets: HashMap<usize, f32>,
+    cursor_position: Option<(f64, f64)>,
     title: String,
 }
 
@@ -54,6 +57,8 @@ impl KatzGui {
             layout: None,
             styles: None,
             scroll_y: 0.0,
+            scroll_offsets: HashMap::new(),
+            cursor_position: None,
             title: format!("Katz Browser — {final_url}"),
         })
     }
@@ -79,6 +84,7 @@ impl KatzGui {
                 self.layout = Some(styled.layout);
                 self.styles = Some(styled.styles);
                 self.clamp_scroll();
+                self.clamp_nested_scroll();
             }
             Err(error) => {
                 eprintln!("Could not lay out the page: {error}");
@@ -105,7 +111,12 @@ impl KatzGui {
         };
 
         let options = RenderOptions::new(size.width, size.height).with_scroll(self.scroll_y);
-        let frame = match self.renderer.render_with_styles(layout, styles, options) {
+        let frame = match self.renderer.render_with_styles_and_scroll_offsets(
+            layout,
+            styles,
+            options,
+            &self.scroll_offsets,
+        ) {
             Ok(frame) => frame,
             Err(error) => {
                 eprintln!("Could not render the page: {error}");
@@ -170,6 +181,34 @@ impl KatzGui {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
     }
 
+    fn clamp_nested_scroll(&mut self) {
+        let limits = match (self.layout.as_ref(), self.styles.as_ref()) {
+            (Some(layout), Some(styles)) => layout
+                .scroll_containers(styles)
+                .into_iter()
+                .map(|container| (container.node_index, container.max_scroll_y))
+                .collect::<HashMap<_, _>>(),
+            _ => {
+                self.scroll_offsets.clear();
+                return;
+            }
+        };
+
+        self.scroll_offsets.retain(|node_index, offset| {
+            let Some(maximum) = limits.get(node_index) else {
+                return false;
+            };
+
+            if !offset.is_finite() {
+                *offset = 0.0;
+            } else {
+                *offset = offset.clamp(0.0, *maximum);
+            }
+
+            true
+        });
+    }
+
     fn set_scroll(&mut self, offset: f32) {
         if !offset.is_finite() {
             return;
@@ -181,6 +220,93 @@ impl KatzGui {
 
     fn scroll_by(&mut self, amount: f32) {
         self.set_scroll(self.scroll_y + amount);
+    }
+
+    /// Route wheel input to the deepest scrollable container under the cursor.
+    /// If that container is already at the relevant edge, try its ancestors
+    /// before falling back to the page scroll position.
+    fn scroll_at_cursor(&mut self, amount: f32) {
+        if !amount.is_finite() || amount == 0.0 {
+            return;
+        }
+
+        let Some((cursor_x, cursor_y)) = self.cursor_position else {
+            self.scroll_by(amount);
+            return;
+        };
+
+        if !cursor_x.is_finite() || !cursor_y.is_finite() {
+            self.scroll_by(amount);
+            return;
+        }
+
+        let mut candidates = Vec::new();
+
+        if let (Some(layout), Some(styles)) = (self.layout.as_ref(), self.styles.as_ref()) {
+            for container in layout.scroll_containers(styles) {
+                if container.max_scroll_y <= 0.0 {
+                    continue;
+                }
+
+                let Some(layout_box) = layout
+                    .boxes()
+                    .into_iter()
+                    .find(|item| item.node_id.index() == container.node_index)
+                else {
+                    continue;
+                };
+
+                let ancestors = layout.ancestor_boxes(layout_box.node_id);
+                let ancestor_scroll = ancestors
+                    .iter()
+                    .filter_map(|ancestor| self.scroll_offsets.get(&ancestor.node_id.index()))
+                    .filter(|offset| offset.is_finite())
+                    .map(|offset| offset.max(0.0))
+                    .sum::<f32>();
+
+                // A scroll container moves with its ancestors, but not with
+                // its own scroll offset.
+                let left = container.scrollport.x;
+                let right = container.scrollport.right();
+                let top = container.scrollport.y - self.scroll_y - ancestor_scroll;
+                let bottom = top + container.scrollport.height;
+
+                let x = cursor_x as f32;
+                let y = cursor_y as f32;
+
+                if x < left || x >= right || y < top || y >= bottom {
+                    continue;
+                }
+
+                candidates.push((
+                    ancestors.len(),
+                    container.node_index,
+                    container.max_scroll_y,
+                ));
+            }
+        }
+
+        // Try the deepest scroll container first.
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+
+        for (_, node_index, maximum) in candidates {
+            let current = self
+                .scroll_offsets
+                .get(&node_index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, maximum);
+            let next = (current + amount).clamp(0.0, maximum);
+
+            if (next - current).abs() > 0.001 {
+                self.scroll_offsets.insert(node_index, next);
+                self.request_redraw();
+                return;
+            }
+        }
+
+        // No eligible container under the pointer could consume the wheel.
+        self.scroll_by(amount);
     }
 
     fn handle_key(&mut self, key: &Key) {
@@ -258,12 +384,18 @@ impl ApplicationHandler<()> for KatzGui {
             WindowEvent::RedrawRequested => {
                 self.draw();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_position = Some((position.x, position.y));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_position = None;
+            }
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 MouseScrollDelta::LineDelta(_, lines) => {
-                    self.scroll_by(-lines * 48.0);
+                    self.scroll_at_cursor(-lines * 48.0);
                 }
                 MouseScrollDelta::PixelDelta(position) => {
-                    self.scroll_by(-(position.y as f32));
+                    self.scroll_at_cursor(-(position.y as f32));
                 }
             },
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -284,6 +416,7 @@ impl ApplicationHandler<()> for KatzGui {
             self.layout = Some(reflowed.layout);
             self.styles = Some(reflowed.styles);
             self.clamp_scroll();
+            self.clamp_nested_scroll();
             page_changed = true;
         }
 

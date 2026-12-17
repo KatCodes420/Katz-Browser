@@ -4,13 +4,13 @@
 //! software window buffer. CSS layout determines line breaks and positions;
 //! fontdue supplies anti-aliased glyph coverage bitmaps.
 
-use std::{error::Error, fmt};
+use std::{collections::HashMap, error::Error, fmt};
 
 mod paint;
 
 use fontdue::{Font, FontSettings};
 use katz_css::ComputedStyles;
-use katz_layout::{LayoutFragment, LayoutTree};
+use katz_layout::{LayoutBox, LayoutFragment, LayoutTree};
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_FRAME_DIMENSION: u32 = 16_384;
@@ -163,17 +163,31 @@ impl Renderer {
         layout: &LayoutTree,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, None, options)
+        self.render_internal(layout, None, options, &HashMap::new())
     }
 
-    /// Render CSS backgrounds, solid borders, rounded corners and styled text.
+    /// Render CSS backgrounds, borders, rounded corners and styled text.
     pub fn render_with_styles(
         &self,
         layout: &LayoutTree,
         styles: &ComputedStyles,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, Some(styles), options)
+        self.render_internal(layout, Some(styles), options, &HashMap::new())
+    }
+
+    /// Render with independent vertical scroll offsets for CSS scroll containers.
+    ///
+    /// Offsets are keyed by DOM node index. Each offset affects descendants of
+    /// that container, but not the container's own box or its scrollbar.
+    pub fn render_with_styles_and_scroll_offsets(
+        &self,
+        layout: &LayoutTree,
+        styles: &ComputedStyles,
+        options: RenderOptions,
+        scroll_offsets: &HashMap<usize, f32>,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal(layout, Some(styles), options, scroll_offsets)
     }
 
     fn render_internal(
@@ -181,6 +195,7 @@ impl Renderer {
         layout: &LayoutTree,
         styles: Option<&ComputedStyles>,
         options: RenderOptions,
+        scroll_offsets: &HashMap<usize, f32>,
     ) -> Result<RenderedFrame, RenderError> {
         if options.width == 0
             || options.height == 0
@@ -218,8 +233,19 @@ impl Renderer {
         if let Some(styles) = styles {
             for layout_box in layout.boxes() {
                 if let Some(style) = styles.get(layout_box.node_id) {
-                    let clips = paint::overflow_clips_for_box(layout, styles, layout_box, scroll_y);
-                    paint::paint_layout_box(&mut frame, layout_box, style, scroll_y, &clips);
+                    let box_scroll = effective_scroll_y(
+                        layout.ancestor_boxes(layout_box.node_id),
+                        scroll_y,
+                        scroll_offsets,
+                    );
+                    let clips = paint::overflow_clips_for_box(
+                        layout,
+                        styles,
+                        layout_box,
+                        scroll_y,
+                        scroll_offsets,
+                    );
+                    paint::paint_layout_box(&mut frame, layout_box, style, box_scroll, &clips);
                 }
             }
         }
@@ -228,9 +254,21 @@ impl Renderer {
         for fragment in layout.fragments() {
             let mut fragment_options = options;
 
+            let fragment_scroll = effective_scroll_y(
+                layout.ancestor_boxes(fragment.node_id),
+                scroll_y,
+                scroll_offsets,
+            );
+
             let clips = styles
                 .map(|styles| {
-                    paint::overflow_clips_for_fragment(layout, styles, fragment, scroll_y)
+                    paint::overflow_clips_for_fragment(
+                        layout,
+                        styles,
+                        fragment,
+                        scroll_y,
+                        scroll_offsets,
+                    )
                 })
                 .unwrap_or_default();
 
@@ -240,7 +278,17 @@ impl Renderer {
                 }
             }
 
-            self.draw_fragment(&mut frame, fragment, fragment_options, scroll_y, &clips);
+            self.draw_fragment(
+                &mut frame,
+                fragment,
+                fragment_options,
+                fragment_scroll,
+                &clips,
+            );
+        }
+
+        if let Some(styles) = styles {
+            paint::paint_scrollbars(&mut frame, layout, styles, scroll_y, scroll_offsets);
         }
 
         Ok(frame)
@@ -385,6 +433,20 @@ impl Renderer {
             }
         }
     }
+}
+
+fn effective_scroll_y<'a>(
+    ancestors: impl IntoIterator<Item = &'a LayoutBox>,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, f32>,
+) -> f32 {
+    page_scroll_y
+        + ancestors
+            .into_iter()
+            .filter_map(|ancestor| scroll_offsets.get(&ancestor.node_id.index()))
+            .filter(|offset| offset.is_finite())
+            .map(|offset| offset.max(0.0))
+            .sum::<f32>()
 }
 
 fn blend_pixel(destination: &mut u32, foreground: Rgb, alpha: u8) {
@@ -860,6 +922,96 @@ mod tests {
         assert!(
             visible_overflow_pixels > 0,
             "glyph pixels should remain visible beyond an overflow: visible container"
+        );
+    }
+
+    #[test]
+    fn nested_scroll_offset_moves_descendants_and_paints_scrollbar() {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; }
+                  #scroller {
+                    width: 80px;
+                    height: 30px;
+                    margin: 0;
+                    padding: 0;
+                    overflow: auto;
+                    background-color: #ffffff;
+                  }
+                  .item {
+                    width: 80px;
+                    height: 24px;
+                    margin: 0;
+                    padding: 0;
+                  }
+                  #first { background-color: #ff0000; }
+                  #second { background-color: #0000ff; }
+                </style>
+              </head>
+              <body>
+                <div id="scroller">
+                  <div id="first" class="item"></div>
+                  <div id="second" class="item"></div>
+                </div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(160.0));
+
+        let container = layout
+            .scroll_containers(&styles)
+            .into_iter()
+            .find(|item| item.max_scroll_y > 0.0)
+            .expect("fixed-height auto-overflow element should be scrollable");
+
+        assert!(
+            container.content_height > container.scrollport.height,
+            "scroll content should be taller than its scrollport"
+        );
+
+        let renderer = Renderer::from_font_bytes(
+            system_test_font().expect("system test font should be installed"),
+        )
+        .unwrap();
+
+        let options = RenderOptions::new(160, 100);
+        let unscrolled = renderer
+            .render_with_styles(&layout, &styles, options)
+            .unwrap();
+
+        let offsets = HashMap::from([(container.node_index, container.max_scroll_y)]);
+        let scrolled = renderer
+            .render_with_styles_and_scroll_offsets(&layout, &styles, options, &offsets)
+            .unwrap();
+
+        let sample_x = container.scrollport.x.floor() as u32 + 10;
+        let sample_y = container.scrollport.y.floor() as u32 + 12;
+
+        assert_eq!(
+            unscrolled.pixel_at(sample_x, sample_y),
+            Some(Rgb::new(255, 0, 0).packed()),
+            "the first child should be visible before scrolling"
+        );
+        assert_eq!(
+            scrolled.pixel_at(sample_x, sample_y),
+            Some(Rgb::new(0, 0, 255).packed()),
+            "the second child should move into view after scrolling"
+        );
+
+        let scrollbar_x = container.scrollport.right().floor() as u32 - 5;
+        let scrollbar_y = container.scrollport.y.floor() as u32 + 2;
+        let mut expected_track = Rgb::new(255, 0, 0).packed();
+        blend_pixel(&mut expected_track, Rgb::new(226, 232, 240), 230);
+        assert_eq!(
+            scrolled.pixel_at(scrollbar_x, scrollbar_y),
+            Some(expected_track),
+            "translucent scrollbar track should blend over the content"
         );
     }
 }

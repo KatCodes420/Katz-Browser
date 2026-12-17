@@ -761,6 +761,14 @@ pub struct LayoutBox {
     pub fragments: Vec<Rect>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollContainer {
+    pub node_index: usize,
+    pub scrollport: Rect,
+    pub content_height: f32,
+    pub max_scroll_y: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutTree {
     pub viewport: Rect,
@@ -789,6 +797,115 @@ impl LayoutTree {
         }
 
         result
+    }
+
+    /// Calculate the vertical scroll range of CSS scroll containers.
+    pub fn scroll_containers(&self, styles: &ComputedStyles) -> Vec<ScrollContainer> {
+        let mut result = Vec::new();
+
+        for container in self.boxes.values() {
+            if container.display.eq_ignore_ascii_case("inline") {
+                continue;
+            }
+
+            let Some(style) = styles.get(container.node_id) else {
+                continue;
+            };
+
+            let overflow = style
+                .get("overflow-y")
+                .or_else(|| style.get("overflow"))
+                .unwrap_or("visible")
+                .trim()
+                .to_ascii_lowercase();
+
+            if !matches!(overflow.as_str(), "auto" | "scroll" | "overlay") {
+                continue;
+            }
+
+            let mut content_bottom = container.padding_box.bottom();
+
+            for descendant in self.boxes.values() {
+                if descendant.node_id == container.node_id
+                    || !self.descendant_contributes_to_scroll(
+                        descendant.node_id,
+                        container.node_id,
+                        styles,
+                    )
+                {
+                    continue;
+                }
+
+                let bottom = descendant.margin_box.bottom();
+                if bottom.is_finite() {
+                    content_bottom = content_bottom.max(bottom);
+                }
+            }
+
+            for fragment in &self.fragments {
+                if !self.descendant_contributes_to_scroll(
+                    fragment.node_id,
+                    container.node_id,
+                    styles,
+                ) {
+                    continue;
+                }
+
+                let bottom = fragment.rect.bottom();
+                if bottom.is_finite() {
+                    content_bottom = content_bottom.max(bottom);
+                }
+            }
+
+            let content_height =
+                (content_bottom - container.padding_box.y).max(container.padding_box.height);
+            let max_scroll_y = (content_height - container.padding_box.height).max(0.0);
+
+            result.push(ScrollContainer {
+                node_index: container.node_id.index(),
+                scrollport: container.padding_box,
+                content_height,
+                max_scroll_y,
+            });
+        }
+
+        result.sort_by_key(|item| item.node_index);
+        result
+    }
+
+    fn descendant_contributes_to_scroll(
+        &self,
+        node_id: NodeId,
+        container_id: NodeId,
+        styles: &ComputedStyles,
+    ) -> bool {
+        let mut current = self.parent_ids.get(&node_id).copied();
+
+        while let Some(ancestor_id) = current {
+            if ancestor_id == container_id {
+                return true;
+            }
+
+            if let Some(style) = styles.get(ancestor_id) {
+                let overflow = style
+                    .get("overflow-y")
+                    .or_else(|| style.get("overflow"))
+                    .unwrap_or("visible")
+                    .trim()
+                    .to_ascii_lowercase();
+
+                if matches!(
+                    overflow.as_str(),
+                    "hidden" | "clip" | "auto" | "scroll" | "overlay"
+                ) {
+                    return false;
+                }
+            }
+
+            current = self.parent_ids.get(&ancestor_id).copied();
+        }
+
+        false
     }
 
     /// Return all boxes sorted by DOM node ID.

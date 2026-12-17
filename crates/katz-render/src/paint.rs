@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use katz_css::{ComputedStyle, ComputedStyles};
 use katz_layout::{Edges, LayoutBox, LayoutFragment, LayoutTree, Rect};
 
@@ -20,24 +22,56 @@ pub(super) fn overflow_clips_for_box(
     layout: &LayoutTree,
     styles: &ComputedStyles,
     layout_box: &LayoutBox,
-    scroll_y: f32,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, f32>,
 ) -> Vec<ClipRegion> {
-    overflow_clips_for_ancestors(layout.ancestor_boxes(layout_box.node_id), styles, scroll_y)
+    overflow_clips_for_ancestors(
+        layout,
+        layout.ancestor_boxes(layout_box.node_id),
+        styles,
+        page_scroll_y,
+        scroll_offsets,
+    )
 }
 
 pub(super) fn overflow_clips_for_fragment(
     layout: &LayoutTree,
     styles: &ComputedStyles,
     fragment: &LayoutFragment,
-    scroll_y: f32,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, f32>,
 ) -> Vec<ClipRegion> {
-    overflow_clips_for_ancestors(layout.ancestor_boxes(fragment.node_id), styles, scroll_y)
+    overflow_clips_for_ancestors(
+        layout,
+        layout.ancestor_boxes(fragment.node_id),
+        styles,
+        page_scroll_y,
+        scroll_offsets,
+    )
+}
+
+fn screen_scroll_for_box(
+    layout: &LayoutTree,
+    layout_box: &LayoutBox,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, f32>,
+) -> f32 {
+    page_scroll_y
+        + layout
+            .ancestor_boxes(layout_box.node_id)
+            .iter()
+            .filter_map(|ancestor| scroll_offsets.get(&ancestor.node_id.index()))
+            .filter(|offset| offset.is_finite())
+            .map(|offset| offset.max(0.0))
+            .sum::<f32>()
 }
 
 fn overflow_clips_for_ancestors<'a>(
+    layout: &LayoutTree,
     ancestors: impl IntoIterator<Item = &'a LayoutBox>,
     styles: &ComputedStyles,
-    scroll_y: f32,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, f32>,
 ) -> Vec<ClipRegion> {
     let mut clips = Vec::new();
 
@@ -47,7 +81,8 @@ fn overflow_clips_for_ancestors<'a>(
         };
 
         let overflow = style
-            .get("overflow")
+            .get("overflow-y")
+            .or_else(|| style.get("overflow"))
             .unwrap_or("visible")
             .trim()
             .to_ascii_lowercase();
@@ -59,12 +94,10 @@ fn overflow_clips_for_ancestors<'a>(
             continue;
         }
 
-        // CSS overflow does not establish a clip for ordinary inline boxes.
         if ancestor.display.eq_ignore_ascii_case("inline") {
             continue;
         }
 
-        // Overflow clips at the padding edge, not at the outer border edge.
         let outer_radii = border_radii(style, ancestor.border_box);
         let radii = [
             (outer_radii[0] - ancestor.border.left.max(ancestor.border.top)).max(0.0),
@@ -73,8 +106,10 @@ fn overflow_clips_for_ancestors<'a>(
             (outer_radii[3] - ancestor.border.left.max(ancestor.border.bottom)).max(0.0),
         ];
 
+        let clip_scroll = screen_scroll_for_box(layout, ancestor, page_scroll_y, scroll_offsets);
+
         let rect = Rect {
-            y: ancestor.padding_box.y - scroll_y,
+            y: ancestor.padding_box.y - clip_scroll,
             ..ancestor.padding_box
         };
 
@@ -82,6 +117,87 @@ fn overflow_clips_for_ancestors<'a>(
     }
 
     clips
+}
+
+pub(super) fn paint_scrollbars(
+    frame: &mut RenderedFrame,
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, f32>,
+) {
+    for container in layout.scroll_containers(styles) {
+        if container.max_scroll_y <= 0.0
+            || container.scrollport.width < 12.0
+            || container.scrollport.height <= 0.0
+        {
+            continue;
+        }
+
+        let Some(layout_box) = layout
+            .boxes()
+            .into_iter()
+            .find(|item| item.node_id.index() == container.node_index)
+        else {
+            continue;
+        };
+
+        let Some(style) = styles.get(layout_box.node_id) else {
+            continue;
+        };
+
+        let screen_scroll =
+            screen_scroll_for_box(layout, layout_box, page_scroll_y, scroll_offsets);
+        let scrollport = Rect {
+            y: container.scrollport.y - screen_scroll,
+            ..container.scrollport
+        };
+
+        let mut clips =
+            overflow_clips_for_box(layout, styles, layout_box, page_scroll_y, scroll_offsets);
+
+        let outer_radii = border_radii(style, layout_box.border_box);
+        let own_radii = [
+            (outer_radii[0] - layout_box.border.left.max(layout_box.border.top)).max(0.0),
+            (outer_radii[1] - layout_box.border.right.max(layout_box.border.top)).max(0.0),
+            (outer_radii[2] - layout_box.border.right.max(layout_box.border.bottom)).max(0.0),
+            (outer_radii[3] - layout_box.border.left.max(layout_box.border.bottom)).max(0.0),
+        ];
+        clips.push(ClipRegion {
+            rect: scrollport,
+            radii: own_radii,
+        });
+
+        let track = Rect {
+            x: scrollport.right() - 8.0,
+            y: scrollport.y,
+            width: 6.0,
+            height: scrollport.height,
+        };
+
+        let thumb_height = (track.height * track.height / container.content_height)
+            .max(track.height.min(18.0))
+            .min(track.height);
+
+        let current = scroll_offsets
+            .get(&container.node_index)
+            .copied()
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, container.max_scroll_y);
+
+        let travel = (track.height - thumb_height).max(0.0);
+        let thumb_y = track.y + travel * (current / container.max_scroll_y).clamp(0.0, 1.0);
+
+        let thumb = Rect {
+            y: thumb_y,
+            height: thumb_height,
+            ..track
+        };
+
+        fill_rounded_rect(frame, track, [3.0; 4], Rgb::new(226, 232, 240), 230, &clips);
+        fill_rounded_rect(frame, thumb, [3.0; 4], Rgb::new(100, 116, 139), 245, &clips);
+    }
 }
 
 pub(super) fn point_passes_clips(clips: &[ClipRegion], x: f32, y: f32) -> bool {
