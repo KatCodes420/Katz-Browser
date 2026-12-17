@@ -131,6 +131,7 @@ impl LayoutOptions {
             && self.font_size_px > 0.0
         {
             let scale = font_size_px / self.font_size_px;
+            self.average_character_width_px *= scale;
             self.font_ascent_px *= scale;
             self.font_descent_px *= scale;
         }
@@ -269,10 +270,11 @@ struct ResolvedTextMetrics {
     ascent: f32,
     descent: f32,
     baseline_offset: f32,
+    font_scale: f32,
 }
 
 impl ResolvedTextMetrics {
-    fn new(line_height: f32, ascent: f32, descent: f32) -> Self {
+    fn new(line_height: f32, ascent: f32, descent: f32, font_scale: f32) -> Self {
         let leading = line_height - ascent - descent;
 
         Self {
@@ -280,6 +282,7 @@ impl ResolvedTextMetrics {
             ascent,
             descent,
             baseline_offset: ascent + leading * 0.5,
+            font_scale,
         }
     }
 }
@@ -417,7 +420,7 @@ impl LayoutBuilder<'_> {
                 .unwrap_or(normal_line_height)
         };
 
-        ResolvedTextMetrics::new(line_height, ascent, descent)
+        ResolvedTextMetrics::new(line_height, ascent, descent, font_scale)
     }
 
     fn white_space_for_node(&self, id: NodeId) -> WhiteSpaceMode {
@@ -1300,6 +1303,7 @@ struct InlineCursor {
     line_has_content: bool,
     has_output: bool,
     pending_space: bool,
+    pending_space_width: f32,
 }
 
 impl InlineCursor {
@@ -1316,6 +1320,7 @@ impl InlineCursor {
             line_has_content: false,
             has_output: false,
             pending_space: false,
+            pending_space_width: 0.0,
         }
     }
 
@@ -1334,6 +1339,8 @@ impl InlineCursor {
                 if words.is_empty() {
                     if text.chars().last().is_some_and(char::is_whitespace) {
                         self.pending_space = true;
+                        self.pending_space_width =
+                            glyph_advance(' ', self.character_width, text_metrics.font_scale);
                     }
                     return;
                 }
@@ -1354,9 +1361,15 @@ impl InlineCursor {
                 }
 
                 self.pending_space = text.chars().last().is_some_and(char::is_whitespace);
+                self.pending_space_width = if self.pending_space {
+                    glyph_advance(' ', self.character_width, text_metrics.font_scale)
+                } else {
+                    0.0
+                };
             }
             WhiteSpaceMode::Pre | WhiteSpaceMode::PreWrap => {
                 self.pending_space = false;
+                self.pending_space_width = 0.0;
                 let mut run = String::new();
                 let mut chars = text.chars().peekable();
 
@@ -1394,13 +1407,14 @@ impl InlineCursor {
         }
 
         if mode == WhiteSpaceMode::Pre {
+            let space_width = glyph_advance(' ', self.character_width, text_metrics.font_scale);
             let width = run
                 .chars()
                 .map(|character| {
                     if character == '\t' {
-                        self.character_width * 8.0
+                        space_width * 8.0
                     } else {
-                        self.character_width
+                        glyph_advance(character, self.character_width, text_metrics.font_scale)
                     }
                 })
                 .sum::<f32>();
@@ -1427,9 +1441,9 @@ impl InlineCursor {
         let right = self.start_x + self.width;
         for character in run.chars() {
             let width = if character == '\t' {
-                self.character_width * 8.0
+                glyph_advance(' ', self.character_width, text_metrics.font_scale) * 8.0
             } else {
-                self.character_width
+                glyph_advance(character, self.character_width, text_metrics.font_scale)
             };
 
             if self.line_has_content && self.x + width > right {
@@ -1466,14 +1480,19 @@ impl InlineCursor {
             return;
         }
 
-        let word_width = word.chars().count() as f32 * self.character_width;
+        let word_width = text_advance(word, self.character_width, text_metrics.font_scale);
+        let space_width = if self.pending_space {
+            self.pending_space_width
+        } else {
+            glyph_advance(' ', self.character_width, text_metrics.font_scale)
+        };
         let right = self.start_x + self.width;
 
         if self.line_has_content && separated {
-            if wrap && self.x + self.character_width + word_width > right {
+            if wrap && self.x + space_width + word_width > right {
                 self.next_line();
             } else {
-                self.x += self.character_width;
+                self.x += space_width;
             }
         }
 
@@ -1513,7 +1532,10 @@ impl InlineCursor {
             self.has_output = true;
         } else {
             for character in word.chars() {
-                if self.line_has_content && self.x + self.character_width > right {
+                let character_width =
+                    glyph_advance(character, self.character_width, text_metrics.font_scale);
+
+                if self.line_has_content && self.x + character_width > right {
                     self.next_line();
                 }
 
@@ -1522,13 +1544,13 @@ impl InlineCursor {
                     rect: Rect {
                         x: self.x,
                         y: self.y + self.metrics.baseline_offset - text_metrics.baseline_offset,
-                        width: self.character_width,
+                        width: character_width,
                         height: text_metrics.line_height,
                     },
                     text: character.to_string(),
                 });
 
-                self.x += self.character_width;
+                self.x += character_width;
                 self.line_has_content = true;
                 self.has_output = true;
             }
@@ -1551,6 +1573,7 @@ impl InlineCursor {
 
         self.has_output = true;
         self.pending_space = false;
+        self.pending_space_width = 0.0;
         self.next_line();
         rect
     }
@@ -1568,6 +1591,7 @@ impl InlineCursor {
         self.y = y;
         self.line_has_content = false;
         self.pending_space = false;
+        self.pending_space_width = 0.0;
         self.has_output = true;
     }
 
@@ -1577,13 +1601,14 @@ impl InlineCursor {
         // A collapsed space preceding an inline element belongs before its
         // start decoration, not inside the decorated box.
         if self.pending_space && self.line_has_content {
-            if self.x + self.character_width + amount > right {
+            if self.x + self.pending_space_width + amount > right {
                 self.next_line();
             } else {
-                self.x += self.character_width;
+                self.x += self.pending_space_width;
             }
         }
         self.pending_space = false;
+        self.pending_space_width = 0.0;
 
         if amount > 0.0 && self.line_has_content && self.x + amount > right {
             self.next_line();
@@ -1611,6 +1636,50 @@ impl InlineCursor {
             0.0
         }
     }
+}
+
+fn glyph_advance(character: char, average_width: f32, font_scale: f32) -> f32 {
+    let factor = if matches!(
+        character,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{200D}'
+    ) {
+        0.0
+    } else if matches!(
+        character,
+        '\u{2E80}'..='\u{A4CF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF01}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+            | '\u{1F300}'..='\u{1FAFF}'
+    ) {
+        2.0
+    } else {
+        match character {
+            ' ' | '\u{00A0}' => 0.5,
+            'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.5,
+            'f' | 't' | 'r' | 'j' | '(' | ')' | '[' | ']' => 0.65,
+            'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' => 1.35,
+            'A'..='Z' => 1.15,
+            _ => 1.0,
+        }
+    };
+
+    average_width * font_scale * factor
+}
+
+fn text_advance(text: &str, average_width: f32, font_scale: f32) -> f32 {
+    text.chars()
+        .map(|character| glyph_advance(character, average_width, font_scale))
+        .sum()
 }
 
 fn is_block_display(display: &str) -> bool {
@@ -2105,6 +2174,78 @@ mod tests {
     }
 
     #[test]
+    fn proportional_glyph_metrics_distinguish_narrow_and_wide_characters() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let text = append_text(&mut document, paragraph, "ill WWW");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].rect.width, 12.0);
+        assert_eq!(fragments[1].rect.x, 16.0);
+        assert!((fragments[1].rect.width - 32.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn glyph_advances_scale_with_css_font_size() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let larger = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "font-size:24px")],
+        );
+        let text = append_text(&mut document, larger, "WWW");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .unwrap();
+
+        assert!((fragment.rect.width - 48.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn wide_glyphs_wrap_earlier_than_narrow_glyphs() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "width:40px")],
+        );
+        let text = append_text(&mut document, paragraph, "wwww");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(fragments.len(), 4);
+        assert_eq!(fragments[0].rect.y, 0.0);
+        assert_eq!(fragments[2].rect.y, 0.0);
+        assert_eq!(fragments[3].rect.y, 20.0);
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 40.0);
+    }
+
+    #[test]
     fn inline_text_wraps_into_line_fragments() {
         let (mut document, body) = basic_document();
         let p = append(&mut document, body, "p", vec![]);
@@ -2317,7 +2458,7 @@ mod tests {
         assert_eq!(fragments.len(), 2);
         assert_eq!(fragments[0].text, "a");
         assert_eq!(fragments[1].text, "b");
-        assert_eq!(fragments[1].rect.x, 16.0);
+        assert_eq!(fragments[1].rect.x, 12.0);
         assert_eq!(fragments[1].rect.y, 0.0);
     }
 
@@ -2377,7 +2518,7 @@ mod tests {
         assert_eq!(fragments[1].text, " ");
         assert_eq!(fragments[2].text, " ");
         assert_eq!(fragments[3].text, "b");
-        assert_eq!(fragments[3].rect.y, 20.0);
+        assert_eq!(fragments[3].rect.y, 0.0);
         assert_eq!(layout.content_box.height, 40.0);
     }
 
@@ -2542,28 +2683,28 @@ mod tests {
 
         assert_eq!(layout.content_box.x, 8.0);
         assert_eq!(layout.content_box.y, 0.0);
-        assert_eq!(layout.content_box.width, 40.0);
+        assert_eq!(layout.content_box.width, 32.0);
         assert_eq!(layout.content_box.height, 20.0);
 
         assert_eq!(layout.padding_box.x, 4.0);
         assert_eq!(layout.padding_box.y, -2.0);
-        assert_eq!(layout.padding_box.width, 48.0);
+        assert_eq!(layout.padding_box.width, 40.0);
         assert_eq!(layout.padding_box.height, 24.0);
 
         assert_eq!(layout.border_box.x, 3.0);
         assert_eq!(layout.border_box.y, -3.0);
-        assert_eq!(layout.border_box.width, 50.0);
+        assert_eq!(layout.border_box.width, 42.0);
         assert_eq!(layout.border_box.height, 26.0);
 
         assert_eq!(layout.margin_box.x, 0.0);
-        assert_eq!(layout.margin_box.width, 56.0);
+        assert_eq!(layout.margin_box.width, 48.0);
 
         let following_fragment = tree
             .fragments()
             .iter()
             .find(|fragment| fragment.node_id == following)
             .unwrap();
-        assert_eq!(following_fragment.rect.x, 56.0);
+        assert_eq!(following_fragment.rect.x, 48.0);
         assert_eq!(following_fragment.rect.y, 0.0);
 
         // The line box now expands to contain inline border overflow.
@@ -2606,13 +2747,13 @@ mod tests {
         // Start-side padding, border, and margin appear on the first line.
         assert_eq!(first.x, 1.0);
         assert_eq!(first.y, -2.0);
-        assert_eq!(first.width, 43.0);
+        assert_eq!(first.width, 39.0);
         assert_eq!(first.height, 24.0);
 
         // End-side padding and border appear on the final line.
         assert_eq!(last.x, 0.0);
         assert_eq!(last.y, 22.0);
-        assert_eq!(last.width, 43.0);
+        assert_eq!(last.width, 39.0);
         assert_eq!(last.height, 24.0);
 
         assert_eq!(layout.padding.left, 2.0);

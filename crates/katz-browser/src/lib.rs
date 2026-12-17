@@ -1450,14 +1450,14 @@ mod external_stylesheet_loading_tests {
         let span = layout.get(span_id).unwrap();
 
         assert_eq!(span.content_box.x, 8.0);
-        assert_eq!(span.content_box.width, 40.0);
+        assert_eq!(span.content_box.width, 32.0);
         assert_eq!(span.padding_box.x, 4.0);
-        assert_eq!(span.padding_box.width, 48.0);
+        assert_eq!(span.padding_box.width, 40.0);
         assert_eq!(span.border_box.x, 3.0);
-        assert_eq!(span.border_box.width, 50.0);
+        assert_eq!(span.border_box.width, 42.0);
         assert_eq!(span.border_box.height, 26.0);
         assert_eq!(span.margin_box.x, 0.0);
-        assert_eq!(span.margin_box.width, 56.0);
+        assert_eq!(span.margin_box.width, 48.0);
 
         let trailing_fragment = layout
             .fragments()
@@ -1465,7 +1465,7 @@ mod external_stylesheet_loading_tests {
             .find(|fragment| fragment.node_id == trailing_text_id)
             .unwrap();
 
-        assert_eq!(trailing_fragment.rect.x, 56.0);
+        assert_eq!(trailing_fragment.rect.x, 48.0);
         assert_eq!(trailing_fragment.rect.y, 0.0);
 
         let raised_id = find_id(&document, document.root(), "raised").unwrap();
