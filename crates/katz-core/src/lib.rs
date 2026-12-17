@@ -1078,6 +1078,74 @@ impl KatzDomRuntime {
         Ok(())
     }
 
+    /// Dispatch an event from trusted host input through normal DOM
+    /// capture, target, and bubbling listeners.
+    ///
+    /// Returns false when a listener calls preventDefault().
+    pub fn dispatch_event(
+        &mut self,
+        target: NodeId,
+        event_type: &str,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> Result<bool, JsError> {
+        if event_type.is_empty() {
+            return Err(JsError::Type(
+                "dispatch_event requires a non-empty event type".into(),
+            ));
+        }
+
+        let connected = {
+            let document = self.document();
+            document.get(target).is_some() && document.is_connected(target)
+        };
+
+        if !connected {
+            return Err(JsError::Type(
+                "dispatch_event requires a connected event target".into(),
+            ));
+        }
+
+        let environment = Rc::clone(&self.environment);
+        let events = Rc::clone(&self._events);
+        let event_type = event_type.to_owned();
+
+        // Dispatch through a context-aware native callback so event
+        // listeners share the runtime's normal instruction and call limits.
+        let callback = JsValue::native_function_with_context(
+            "dispatch_host_event",
+            move |_arguments, context| {
+                let state = Rc::new(RefCell::new(DomEventState {
+                    event_type: event_type.clone(),
+                    bubbles,
+                    cancelable,
+                    default_prevented: false,
+                    initialized: true,
+                    dispatching: false,
+                    target: None,
+                    current_target: None,
+                    event_phase: 0,
+                    stop_propagation: false,
+                    stop_immediate: false,
+                }));
+
+                let event_value = JsValue::HostObject(Rc::new(DomEvent {
+                    environment: Rc::clone(&environment),
+                    state: Rc::clone(&state),
+                }));
+
+                dispatch_dom_event(&environment, &events, target, state, &event_value, context)
+            },
+        );
+
+        match self.runtime.call_value(callback, Vec::new())? {
+            JsValue::Boolean(not_canceled) => Ok(not_canceled),
+            _ => Err(JsError::Type(
+                "DOM event dispatcher returned an invalid result".into(),
+            )),
+        }
+    }
+
     /// Borrow the document for inspection by trusted Rust code.
     pub fn document(&self) -> Ref<'_, Document> {
         self.environment.document.borrow()
@@ -5239,6 +5307,81 @@ mod tests {
         });
 
         (loader, completion, requests)
+    }
+
+    #[test]
+    fn host_dispatched_events_bubble_and_report_prevent_default() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        browser
+            .evaluate(
+                r#"
+                let parent = document.createElement("div");
+                let target = document.createElement("button");
+                parent.appendChild(target);
+                document.appendChild(parent);
+
+                let log = "";
+
+                parent.addEventListener("mousedown", function(event) {
+                    log = log + "capture,";
+                }, true);
+
+                target.addEventListener("mousedown", function(event) {
+                    log = log + "target,";
+                });
+
+                parent.addEventListener("mousedown", function(event) {
+                    log = log + "bubble,";
+                });
+
+                target.addEventListener("click", function(event) {
+                    event.preventDefault();
+                });
+                "#,
+            )
+            .unwrap();
+
+        let target = {
+            let document = browser.document();
+            let mut pending = vec![document.root()];
+            let mut found = None;
+
+            while let Some(id) = pending.pop() {
+                let Some(node) = document.get(id) else {
+                    continue;
+                };
+
+                if node
+                    .element()
+                    .is_some_and(|element| element.tag_name.eq_ignore_ascii_case("button"))
+                {
+                    found = Some(id);
+                    break;
+                }
+
+                pending.extend(node.children().iter().copied());
+            }
+
+            found.expect("button target")
+        };
+
+        assert!(
+            browser
+                .dispatch_event(target, "mousedown", true, true)
+                .unwrap()
+        );
+
+        assert_eq!(
+            browser.evaluate("log").unwrap(),
+            JsValue::String("capture,target,bubble,".into())
+        );
+
+        assert!(
+            !browser.dispatch_event(target, "click", true, true).unwrap(),
+            "preventDefault must suppress the default action"
+        );
     }
 
     #[test]

@@ -284,8 +284,123 @@ fn point_inside_overflow_clips(
 
 /// Return the deepest focusable element hit by a pointer position.
 ///
-/// Descendants such as text wrappers resolve to their own focusable
-/// ancestor. Later DOM siblings win ties where boxes overlap.
+fn common_inclusive_ancestor(document: &Document, left: NodeId, right: NodeId) -> Option<NodeId> {
+    if !document.is_connected(left) || !document.is_connected(right) {
+        return None;
+    }
+
+    let mut left_ancestors = Vec::new();
+    let mut current = Some(left);
+
+    while let Some(id) = current {
+        left_ancestors.push(id);
+        current = document.get(id)?.parent();
+    }
+
+    let mut current = Some(right);
+
+    while let Some(id) = current {
+        if left_ancestors.contains(&id) {
+            return Some(id);
+        }
+        current = document.get(id)?.parent();
+    }
+
+    None
+}
+
+/// Hit-test the rendered layout for the topmost element under the pointer,
+/// accounting for page scrolling, nested scrolling, and overflow clipping.
+fn event_target_at_point(
+    document: &Document,
+    styles: &ComputedStyles,
+    layout: &LayoutTree,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+    page_scroll_y: f32,
+    x: f64,
+    y: f64,
+) -> Option<NodeId> {
+    if !x.is_finite() || !y.is_finite() || !page_scroll_y.is_finite() {
+        return None;
+    }
+
+    let x = x as f32;
+    let y = y as f32;
+
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+
+    let mut best: Option<(usize, NodeId)> = None;
+
+    // Layout boxes are painted in ascending node order by the renderer.
+    // Later matching boxes therefore represent the topmost hit candidate.
+    for layout_box in layout.boxes() {
+        let node_id = layout_box.node_id;
+
+        let Some(node) = document.get(node_id) else {
+            continue;
+        };
+
+        if !matches!(node.kind(), NodeKind::Element(_))
+            || !layout_box.visible
+            || !styles.is_displayed(document, node_id)
+            || !styles.is_visible(document, node_id)
+        {
+            continue;
+        }
+
+        if !point_inside_overflow_clips(
+            layout,
+            styles,
+            node_id,
+            page_scroll_y,
+            scroll_offsets,
+            x,
+            y,
+        ) {
+            continue;
+        }
+
+        let scroll = effective_gui_scroll(
+            layout.ancestor_boxes(node_id),
+            page_scroll_y,
+            scroll_offsets,
+        );
+
+        let rects = if layout_box.display == "inline" && !layout_box.fragments.is_empty() {
+            layout_box.fragments.clone()
+        } else {
+            vec![layout_box.border_box]
+        };
+
+        let hit = rects.into_iter().any(|rect| {
+            let left = rect.x - scroll.x;
+            let right = rect.right() - scroll.x;
+            let top = rect.y - scroll.y;
+            let bottom = rect.bottom() - scroll.y;
+
+            [left, right, top, bottom]
+                .iter()
+                .all(|value| value.is_finite())
+                && right > left
+                && bottom > top
+                && x >= left
+                && x < right
+                && y >= top
+                && y < bottom
+        });
+
+        if hit && best.is_none_or(|(best_order, _)| node_id.index() >= best_order) {
+            best = Some((node_id.index(), node_id));
+        }
+    }
+
+    best.map(|(_, node_id)| node_id)
+}
+
+/// Find the focusable target at a pointer location, walking through
+/// ancestors when the directly hit element is not focusable.
 fn focus_target_at_point(
     document: &Document,
     styles: &ComputedStyles,
@@ -1026,6 +1141,7 @@ struct KatzGui {
     scroll_offsets: HashMap<usize, ScrollOffset>,
     dragging_scrollbar: Option<ScrollbarDrag>,
     cursor_position: Option<(f64, f64)>,
+    mouse_down_target: Option<NodeId>,
     modifiers: ModifiersState,
     title: String,
 }
@@ -1052,6 +1168,7 @@ impl KatzGui {
             scroll_offsets: HashMap::new(),
             dragging_scrollbar: None,
             cursor_position: None,
+            mouse_down_target: None,
             modifiers: ModifiersState::empty(),
             title: format!("Katz Browser — {final_url}"),
         })
@@ -1227,6 +1344,123 @@ impl KatzGui {
 
             true
         });
+    }
+
+    fn event_target_at_pointer(&self, x: f64, y: f64) -> Option<NodeId> {
+        let (Some(layout), Some(styles), Some(runtime)) = (
+            self.layout.as_ref(),
+            self.styles.as_ref(),
+            self.session.runtime(),
+        ) else {
+            return None;
+        };
+
+        let document = runtime.document();
+
+        event_target_at_point(
+            &document,
+            styles,
+            layout,
+            &self.scroll_offsets,
+            self.scroll_y,
+            x,
+            y,
+        )
+    }
+
+    fn dispatch_pointer_event(&mut self, target: NodeId, event_type: &str) -> bool {
+        let Some(runtime) = self.session.runtime_mut() else {
+            return false;
+        };
+
+        match runtime.dispatch_event(target, event_type, true, true) {
+            Ok(not_canceled) => not_canceled,
+            Err(error) => {
+                eprintln!("Could not dispatch {event_type} event: {error:?}");
+                false
+            }
+        }
+    }
+
+    fn handle_mouse_press(&mut self, x: f64, y: f64) {
+        self.mouse_down_target = None;
+
+        // Scrollbar interaction takes priority over document hit-testing.
+        if self.begin_scrollbar_drag(x, y) {
+            return;
+        }
+
+        let Some(target) = self.event_target_at_pointer(x, y) else {
+            return;
+        };
+
+        self.mouse_down_target = Some(target);
+
+        // A canceled mousedown suppresses the default focus action.
+        if self.dispatch_pointer_event(target, "mousedown") {
+            self.focus_at_pointer(x, y);
+        }
+    }
+
+    fn handle_mouse_release(&mut self, x: f64, y: f64) {
+        // A scrollbar press/release is not a document click.
+        if self.dragging_scrollbar.take().is_some() {
+            self.mouse_down_target = None;
+            return;
+        }
+
+        let Some(pressed_target) = self.mouse_down_target.take() else {
+            return;
+        };
+
+        let Some(released_target) = self.event_target_at_pointer(x, y) else {
+            return;
+        };
+
+        self.dispatch_pointer_event(released_target, "mouseup");
+
+        let click_target = {
+            let Some(runtime) = self.session.runtime() else {
+                return;
+            };
+            let document = runtime.document();
+            common_inclusive_ancestor(&document, pressed_target, released_target)
+        };
+
+        let Some(click_target) = click_target else {
+            return;
+        };
+
+        // preventDefault on click suppresses link activation.
+        if self.dispatch_pointer_event(click_target, "click") {
+            if let Some(destination) = self.session.link_destination(click_target) {
+                self.navigate_to(&destination);
+            }
+        }
+    }
+
+    fn navigate_to(&mut self, address: &str) {
+        match self.session.navigate(address) {
+            Ok(navigation) => {
+                self.title = format!("Katz Browser — {}", navigation.final_url);
+                self.scroll_y = 0.0;
+                self.scroll_offsets.clear();
+                self.dragging_scrollbar = None;
+                self.mouse_down_target = None;
+                self.layout = None;
+                self.styles = None;
+
+                if let Some(window) = self.window.as_ref() {
+                    window.set_title(&self.title);
+                }
+
+                self.relayout();
+                self.request_redraw();
+            }
+            Err(error) => {
+                eprintln!("Link navigation failed for {address}: {error:?}");
+            }
+        }
     }
 
     fn focus_at_pointer(&mut self, x: f64, y: f64) {
@@ -1562,9 +1796,7 @@ impl ApplicationHandler<()> for KatzGui {
                 ..
             } => {
                 if let Some((x, y)) = self.cursor_position {
-                    if !self.begin_scrollbar_drag(x, y) {
-                        self.focus_at_pointer(x, y);
-                    }
+                    self.handle_mouse_press(x, y);
                 }
             }
             WindowEvent::MouseInput {
@@ -1572,7 +1804,12 @@ impl ApplicationHandler<()> for KatzGui {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.dragging_scrollbar = None;
+                if let Some((x, y)) = self.cursor_position {
+                    self.handle_mouse_release(x, y);
+                } else {
+                    self.dragging_scrollbar = None;
+                    self.mouse_down_target = None;
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 MouseScrollDelta::LineDelta(x, y) => {
@@ -2181,6 +2418,94 @@ mod scrollbar_drag_tests {
             "target should fit outer scrollport"
         );
         assert!(page_scroll.abs() < 0.01);
+    }
+
+    #[test]
+    fn click_target_uses_nearest_common_inclusive_ancestor() {
+        let document = KatzEngine::new().parse_html(
+            r#"
+            <html>
+              <body>
+                <main id="main">
+                  <a id="link" href="/next">
+                    <span id="left">Left</span>
+                    <span id="right">Right</span>
+                  </a>
+                  <span id="outside">Outside</span>
+                </main>
+              </body>
+            </html>
+            "#,
+        );
+
+        let main = find_element_by_id(&document, "main").unwrap();
+        let link = find_element_by_id(&document, "link").unwrap();
+        let left = find_element_by_id(&document, "left").unwrap();
+        let right = find_element_by_id(&document, "right").unwrap();
+        let outside = find_element_by_id(&document, "outside").unwrap();
+
+        assert_eq!(
+            common_inclusive_ancestor(&document, left, right),
+            Some(link),
+        );
+        assert_eq!(
+            common_inclusive_ancestor(&document, left, outside),
+            Some(main),
+        );
+        assert_eq!(common_inclusive_ancestor(&document, left, left), Some(left),);
+    }
+
+    #[test]
+    fn mouse_event_hit_test_targets_nested_element() {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #link { display: inline; }
+                  #inner { display: inline; }
+                </style>
+              </head>
+              <body>
+                <a id="link" href="/next">
+                  <span id="inner">Open link</span>
+                </a>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(220.0).with_viewport_height(100.0),
+        );
+
+        let inner = find_element_by_id(&document, "inner").unwrap();
+        let inner_box = layout.get(inner).expect("nested span layout box");
+        let rect = inner_box
+            .fragments
+            .first()
+            .copied()
+            .unwrap_or(inner_box.border_box);
+
+        let hit = event_target_at_point(
+            &document,
+            &styles,
+            &layout,
+            &HashMap::new(),
+            0.0,
+            (rect.x + rect.width / 2.0) as f64,
+            (rect.y + rect.height / 2.0) as f64,
+        );
+
+        assert_eq!(
+            hit,
+            Some(inner),
+            "event target should be the nested span, not its ancestor link"
+        );
     }
 
     #[test]

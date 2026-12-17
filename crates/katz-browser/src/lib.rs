@@ -1236,6 +1236,19 @@ impl KatzBrowserSession {
         self.current_url.as_deref()
     }
 
+    /// Resolve the HTTP(S) destination of the nearest clicked HTML link.
+    ///
+    /// Links targeting another browsing context and download links are
+    /// intentionally not activated by the single-window GUI.
+    pub fn link_destination(&self, target: NodeId) -> Option<String> {
+        let runtime = self.runtime.as_ref()?;
+        let document = runtime.document();
+        let document_url = Url::parse(self.current_url.as_deref()?).ok()?;
+
+        resolve_link_destination(&document, target, &document_url)
+            .map(|destination| destination.to_string())
+    }
+
     /// Borrow the active DOM-backed runtime, if a document is loaded.
     pub fn runtime(&self) -> Option<&KatzDomRuntime> {
         self.runtime.as_ref()
@@ -1349,6 +1362,64 @@ fn collect_linked_stylesheets(
     }
 
     links
+}
+
+fn resolve_link_destination(
+    document: &Document,
+    target: NodeId,
+    document_url: &Url,
+) -> Option<Url> {
+    if !document.is_connected(target) {
+        return None;
+    }
+
+    let base_url = document_base_url(document, document_url);
+    let mut current = Some(target);
+
+    while let Some(id) = current {
+        let node = document.get(id)?;
+        let parent = node.parent();
+
+        if let Some(element) = node.element() {
+            let is_link = element.namespace == ElementNamespace::Html
+                && (element.tag_name.eq_ignore_ascii_case("a")
+                    || element.tag_name.eq_ignore_ascii_case("area"));
+
+            if is_link {
+                // Downloads and non-current browsing contexts are outside
+                // the capabilities of this single-window activation path.
+                if document
+                    .get_attribute(id, "download")
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return None;
+                }
+
+                if document
+                    .get_attribute(id, "target")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|value| {
+                        let value = value.trim();
+                        !value.is_empty() && !value.eq_ignore_ascii_case("_self")
+                    })
+                {
+                    return None;
+                }
+
+                let href = document.get_attribute(id, "href").ok().flatten()?;
+                let destination = base_url.join(href.trim()).ok()?;
+
+                return matches!(destination.scheme(), "http" | "https").then_some(destination);
+            }
+        }
+
+        current = parent;
+    }
+
+    None
 }
 
 fn document_base_url(document: &Document, document_url: &Url) -> Url {
@@ -3391,5 +3462,78 @@ mod external_stylesheet_loading_tests {
             vec!["/index.html", "/inline.css"],
             "expected one document request and one external stylesheet request"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_destination_tests {
+    use super::{Url, resolve_link_destination};
+    use katz_core::KatzEngine;
+    use katz_dom::{Document, NodeId};
+
+    fn find_id(document: &Document, wanted: &str) -> NodeId {
+        let mut pending = vec![document.root()];
+
+        while let Some(id) = pending.pop() {
+            let Some(node) = document.get(id) else {
+                continue;
+            };
+
+            if document.get_attribute(id, "id").ok().flatten() == Some(wanted) {
+                return id;
+            }
+
+            pending.extend(node.children().iter().copied());
+        }
+
+        panic!("element with id '{wanted}' not found");
+    }
+
+    #[test]
+    fn resolves_nested_link_against_document_base_url() {
+        let document = KatzEngine::new().parse_html(
+            r#"
+            <html>
+              <head><base href="/docs/"></head>
+              <body>
+                <a id="link" href="next.html">
+                  <span id="label">Open next page</span>
+                </a>
+              </body>
+            </html>
+            "#,
+        );
+
+        let target = find_id(&document, "label");
+        let document_url = Url::parse("https://example.test/a/page.html").unwrap();
+
+        let destination = resolve_link_destination(&document, target, &document_url).unwrap();
+
+        assert_eq!(destination.as_str(), "https://example.test/docs/next.html");
+    }
+
+    #[test]
+    fn refuses_unsupported_link_schemes_and_non_self_targets() {
+        let document = KatzEngine::new().parse_html(
+            r#"
+            <html>
+              <body>
+                <a id="script" href="javascript:alert(1)">Unsafe</a>
+                <a id="new-window" href="/other" target="_blank">New window</a>
+                <a id="download" href="/file" download>Download</a>
+              </body>
+            </html>
+            "#,
+        );
+
+        let document_url = Url::parse("https://example.test/index.html").unwrap();
+
+        for id in ["script", "new-window", "download"] {
+            let target = find_id(&document, id);
+            assert!(
+                resolve_link_destination(&document, target, &document_url).is_none(),
+                "link '{id}' must not be activated"
+            );
+        }
     }
 }
