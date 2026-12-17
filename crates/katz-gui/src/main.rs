@@ -10,7 +10,7 @@ use std::{
 use katz_browser::KatzBrowserSession;
 use katz_css::{ComputedStyles, MediaContext, MediaType};
 use katz_layout::{LayoutOptions, LayoutTree};
-use katz_render::{RenderOptions, Renderer};
+use katz_render::{RenderOptions, Renderer, ScrollOffset};
 use softbuffer::{Context, Surface};
 use winit::{
     application::ApplicationHandler,
@@ -96,9 +96,16 @@ fn scrollbar_drag_offset(
 }
 
 #[derive(Clone, Copy)]
+enum ScrollbarAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy)]
 struct ScrollbarDrag {
     node_index: usize,
-    pointer_start_y: f64,
+    axis: ScrollbarAxis,
+    pointer_start: f64,
     initial_offset: f32,
     max_scroll: f32,
     thumb_travel: f32,
@@ -113,7 +120,7 @@ struct KatzGui {
     layout: Option<LayoutTree>,
     styles: Option<ComputedStyles>,
     scroll_y: f32,
-    scroll_offsets: HashMap<usize, f32>,
+    scroll_offsets: HashMap<usize, ScrollOffset>,
     dragging_scrollbar: Option<ScrollbarDrag>,
     cursor_position: Option<(f64, f64)>,
     title: String,
@@ -193,12 +200,14 @@ impl KatzGui {
         };
 
         let options = RenderOptions::new(size.width, size.height).with_scroll(self.scroll_y);
-        let frame = match self.renderer.render_with_styles_and_scroll_offsets(
-            layout,
-            styles,
-            options,
-            &self.scroll_offsets,
-        ) {
+        let frame = match self
+            .renderer
+            .render_with_styles_and_two_axis_scroll_offsets(
+                layout,
+                styles,
+                options,
+                &self.scroll_offsets,
+            ) {
             Ok(frame) => frame,
             Err(error) => {
                 eprintln!("Could not render the page: {error}");
@@ -268,7 +277,12 @@ impl KatzGui {
             (Some(layout), Some(styles)) => layout
                 .scroll_containers(styles)
                 .into_iter()
-                .map(|container| (container.node_index, container.max_scroll_y))
+                .map(|container| {
+                    (
+                        container.node_index,
+                        (container.max_scroll_x, container.max_scroll_y),
+                    )
+                })
                 .collect::<HashMap<_, _>>(),
             _ => {
                 self.scroll_offsets.clear();
@@ -277,14 +291,20 @@ impl KatzGui {
         };
 
         self.scroll_offsets.retain(|node_index, offset| {
-            let Some(maximum) = limits.get(node_index) else {
+            let Some((max_x, max_y)) = limits.get(node_index) else {
                 return false;
             };
 
-            if !offset.is_finite() {
-                *offset = 0.0;
+            if !offset.x.is_finite() {
+                offset.x = 0.0;
             } else {
-                *offset = offset.clamp(0.0, *maximum);
+                offset.x = offset.x.clamp(0.0, *max_x);
+            }
+
+            if !offset.y.is_finite() {
+                offset.y = 0.0;
+            } else {
+                offset.y = offset.y.clamp(0.0, *max_y);
             }
 
             true
@@ -292,6 +312,10 @@ impl KatzGui {
     }
 
     fn begin_scrollbar_drag(&mut self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+
         let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
             return;
         };
@@ -299,7 +323,9 @@ impl KatzGui {
         let mut candidates = Vec::new();
 
         for container in layout.scroll_containers(styles) {
-            if container.max_scroll_y <= 0.0 || container.scrollport.height <= 0.0 {
+            let vertical = container.max_scroll_y > 0.0;
+            let horizontal = container.max_scroll_x > 0.0;
+            if !vertical && !horizontal {
                 continue;
             }
 
@@ -312,96 +338,165 @@ impl KatzGui {
             };
 
             let ancestors = layout.ancestor_boxes(layout_box.node_id);
-            let ancestor_scroll = ancestors
-                .iter()
-                .filter_map(|ancestor| self.scroll_offsets.get(&ancestor.node_id.index()))
-                .filter(|offset| offset.is_finite())
-                .map(|offset| offset.max(0.0))
-                .sum::<f32>();
+            let mut parent_scroll = ScrollOffset::default();
 
-            let track = (
-                container.scrollport.right() - 8.0,
-                container.scrollport.y - self.scroll_y - ancestor_scroll,
-                6.0,
-                container.scrollport.height,
-            );
-
-            if x < track.0 as f64
-                || x >= (track.0 + track.2) as f64
-                || y < track.1 as f64
-                || y >= (track.1 + track.3) as f64
-            {
-                continue;
+            for ancestor in &ancestors {
+                if let Some(offset) = self.scroll_offsets.get(&ancestor.node_id.index()) {
+                    if offset.x.is_finite() {
+                        parent_scroll.x += offset.x.max(0.0);
+                    }
+                    if offset.y.is_finite() {
+                        parent_scroll.y += offset.y.max(0.0);
+                    }
+                }
             }
 
             let current = self
                 .scroll_offsets
                 .get(&container.node_index)
                 .copied()
-                .filter(|value| value.is_finite())
-                .unwrap_or(0.0)
-                .clamp(0.0, container.max_scroll_y);
-            let Some(thumb) = scrollbar_thumb_geometry(
-                track.1,
-                track.3,
-                container.content_height,
-                current,
-                container.max_scroll_y,
-            ) else {
-                continue;
-            };
-            let thumb_height = thumb.height;
-            let thumb_travel = thumb.travel;
-            let thumb_y = thumb.y;
+                .unwrap_or_default();
 
-            let on_thumb = y >= thumb_y as f64 && y < (thumb_y + thumb_height) as f64;
+            if vertical && container.scrollport.width >= 12.0 {
+                let track_x = container.scrollport.right() - 8.0 - parent_scroll.x;
+                let track_y = container.scrollport.y - self.scroll_y - parent_scroll.y;
+                let track_height =
+                    (container.scrollport.height - if horizontal { 8.0 } else { 0.0 }).max(0.0);
 
-            let target = if on_thumb {
-                current
-            } else {
-                scrollbar_track_click_offset(
-                    y as f32,
-                    track.1,
-                    thumb_height,
-                    thumb_travel,
-                    container.max_scroll_y,
-                )
-                .unwrap_or(current)
-            };
+                let current_y = if current.y.is_finite() {
+                    current.y.clamp(0.0, container.max_scroll_y)
+                } else {
+                    0.0
+                };
 
-            candidates.push((
-                ancestors.len(),
-                ScrollbarDrag {
-                    node_index: container.node_index,
-                    pointer_start_y: y,
-                    initial_offset: target,
-                    max_scroll: container.max_scroll_y,
-                    thumb_travel,
-                },
-                target,
-            ));
+                if track_height > 0.0
+                    && x >= track_x as f64
+                    && x < (track_x + 6.0) as f64
+                    && y >= track_y as f64
+                    && y < (track_y + track_height) as f64
+                {
+                    if let Some(thumb) = scrollbar_thumb_geometry(
+                        track_y,
+                        track_height,
+                        container.content_height,
+                        current_y,
+                        container.max_scroll_y,
+                    ) {
+                        let on_thumb = y >= thumb.y as f64 && y < (thumb.y + thumb.height) as f64;
+                        let target = if on_thumb {
+                            current_y
+                        } else {
+                            scrollbar_track_click_offset(
+                                y as f32,
+                                track_y,
+                                thumb.height,
+                                thumb.travel,
+                                container.max_scroll_y,
+                            )
+                            .unwrap_or(current_y)
+                        };
+
+                        candidates.push((
+                            ancestors.len(),
+                            ScrollbarDrag {
+                                node_index: container.node_index,
+                                axis: ScrollbarAxis::Vertical,
+                                pointer_start: y,
+                                initial_offset: target,
+                                max_scroll: container.max_scroll_y,
+                                thumb_travel: thumb.travel,
+                            },
+                            target,
+                        ));
+                    }
+                }
+            }
+
+            if horizontal && container.scrollport.height >= 12.0 {
+                let track_x = container.scrollport.x - parent_scroll.x;
+                let track_y = container.scrollport.bottom() - self.scroll_y - parent_scroll.y - 8.0;
+                let track_width =
+                    (container.scrollport.width - if vertical { 8.0 } else { 0.0 }).max(0.0);
+
+                let current_x = if current.x.is_finite() {
+                    current.x.clamp(0.0, container.max_scroll_x)
+                } else {
+                    0.0
+                };
+
+                if track_width > 0.0
+                    && x >= track_x as f64
+                    && x < (track_x + track_width) as f64
+                    && y >= track_y as f64
+                    && y < (track_y + 6.0) as f64
+                {
+                    if let Some(thumb) = scrollbar_thumb_geometry(
+                        track_x,
+                        track_width,
+                        container.content_width,
+                        current_x,
+                        container.max_scroll_x,
+                    ) {
+                        let on_thumb = x >= thumb.y as f64 && x < (thumb.y + thumb.height) as f64;
+                        let target = if on_thumb {
+                            current_x
+                        } else {
+                            scrollbar_track_click_offset(
+                                x as f32,
+                                track_x,
+                                thumb.height,
+                                thumb.travel,
+                                container.max_scroll_x,
+                            )
+                            .unwrap_or(current_x)
+                        };
+
+                        candidates.push((
+                            ancestors.len(),
+                            ScrollbarDrag {
+                                node_index: container.node_index,
+                                axis: ScrollbarAxis::Horizontal,
+                                pointer_start: x,
+                                initial_offset: target,
+                                max_scroll: container.max_scroll_x,
+                                thumb_travel: thumb.travel,
+                            },
+                            target,
+                        ));
+                    }
+                }
+            }
         }
 
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
 
         if let Some((_, drag, target)) = candidates.into_iter().next() {
-            self.scroll_offsets.insert(drag.node_index, target);
+            let offset = self.scroll_offsets.entry(drag.node_index).or_default();
+            match drag.axis {
+                ScrollbarAxis::Horizontal => offset.x = target,
+                ScrollbarAxis::Vertical => offset.y = target,
+            }
             self.dragging_scrollbar = Some(drag);
             self.request_redraw();
         }
     }
 
-    fn update_scrollbar_drag(&mut self, y: f64) {
+    fn update_scrollbar_drag(&mut self, x: f64, y: f64) {
         let Some(drag) = self.dragging_scrollbar else {
             return;
         };
 
-        if !y.is_finite() || drag.thumb_travel <= 0.0 {
+        let pointer = match drag.axis {
+            ScrollbarAxis::Horizontal => x,
+            ScrollbarAxis::Vertical => y,
+        };
+
+        if !pointer.is_finite() || drag.thumb_travel <= 0.0 {
             return;
         }
 
-        let movement = (y - drag.pointer_start_y) as f32;
-        let Some(offset) = scrollbar_drag_offset(
+        let movement = (pointer - drag.pointer_start) as f32;
+        let Some(value) = scrollbar_drag_offset(
             drag.initial_offset,
             movement,
             drag.max_scroll,
@@ -410,7 +505,11 @@ impl KatzGui {
             return;
         };
 
-        self.scroll_offsets.insert(drag.node_index, offset);
+        let offset = self.scroll_offsets.entry(drag.node_index).or_default();
+        match drag.axis {
+            ScrollbarAxis::Horizontal => offset.x = value,
+            ScrollbarAxis::Vertical => offset.y = value,
+        }
         self.request_redraw();
     }
 
@@ -430,18 +529,23 @@ impl KatzGui {
     /// Route wheel input to the deepest scrollable container under the cursor.
     /// If that container is already at the relevant edge, try its ancestors
     /// before falling back to the page scroll position.
-    fn scroll_at_cursor(&mut self, amount: f32) {
-        if !amount.is_finite() || amount == 0.0 {
+    fn scroll_at_cursor(&mut self, amount_x: f32, amount_y: f32) {
+        if (!amount_x.is_finite() || amount_x == 0.0) && (!amount_y.is_finite() || amount_y == 0.0)
+        {
             return;
         }
 
         let Some((cursor_x, cursor_y)) = self.cursor_position else {
-            self.scroll_by(amount);
+            if amount_y.is_finite() {
+                self.scroll_by(amount_y);
+            }
             return;
         };
 
         if !cursor_x.is_finite() || !cursor_y.is_finite() {
-            self.scroll_by(amount);
+            if amount_y.is_finite() {
+                self.scroll_by(amount_y);
+            }
             return;
         }
 
@@ -449,7 +553,7 @@ impl KatzGui {
 
         if let (Some(layout), Some(styles)) = (self.layout.as_ref(), self.styles.as_ref()) {
             for container in layout.scroll_containers(styles) {
-                if container.max_scroll_y <= 0.0 {
+                if container.max_scroll_x <= 0.0 && container.max_scroll_y <= 0.0 {
                     continue;
                 }
 
@@ -462,56 +566,86 @@ impl KatzGui {
                 };
 
                 let ancestors = layout.ancestor_boxes(layout_box.node_id);
-                let ancestor_scroll = ancestors
-                    .iter()
-                    .filter_map(|ancestor| self.scroll_offsets.get(&ancestor.node_id.index()))
-                    .filter(|offset| offset.is_finite())
-                    .map(|offset| offset.max(0.0))
-                    .sum::<f32>();
+                let mut parent_scroll = ScrollOffset::default();
 
-                // A scroll container moves with its ancestors, but not with
-                // its own scroll offset.
-                let left = container.scrollport.x;
-                let right = container.scrollport.right();
-                let top = container.scrollport.y - self.scroll_y - ancestor_scroll;
+                for ancestor in &ancestors {
+                    if let Some(offset) = self.scroll_offsets.get(&ancestor.node_id.index()) {
+                        if offset.x.is_finite() {
+                            parent_scroll.x += offset.x.max(0.0);
+                        }
+                        if offset.y.is_finite() {
+                            parent_scroll.y += offset.y.max(0.0);
+                        }
+                    }
+                }
+
+                let left = container.scrollport.x - parent_scroll.x;
+                let right = container.scrollport.right() - parent_scroll.x;
+                let top = container.scrollport.y - self.scroll_y - parent_scroll.y;
                 let bottom = top + container.scrollport.height;
 
-                let x = cursor_x as f32;
-                let y = cursor_y as f32;
-
-                if x < left || x >= right || y < top || y >= bottom {
+                if cursor_x < left as f64
+                    || cursor_x >= right as f64
+                    || cursor_y < top as f64
+                    || cursor_y >= bottom as f64
+                {
                     continue;
                 }
 
                 candidates.push((
                     ancestors.len(),
                     container.node_index,
+                    container.max_scroll_x,
                     container.max_scroll_y,
                 ));
             }
         }
 
-        // Try the deepest scroll container first.
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
 
-        for (_, node_index, maximum) in candidates {
-            let current = self
-                .scroll_offsets
-                .get(&node_index)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(0.0, maximum);
-            let next = (current + amount).clamp(0.0, maximum);
+        let mut remaining_x = if amount_x.is_finite() { amount_x } else { 0.0 };
+        let mut remaining_y = if amount_y.is_finite() { amount_y } else { 0.0 };
+        let mut changed = false;
 
-            if (next - current).abs() > 0.001 {
-                self.scroll_offsets.insert(node_index, next);
-                self.request_redraw();
-                return;
+        for (_, node_index, max_x, max_y) in candidates {
+            let offset = self.scroll_offsets.entry(node_index).or_default();
+
+            if remaining_x.abs() > 0.001 && max_x > 0.0 {
+                let current = if offset.x.is_finite() {
+                    offset.x.clamp(0.0, max_x)
+                } else {
+                    0.0
+                };
+                let next = (current + remaining_x).clamp(0.0, max_x);
+                let consumed = next - current;
+                if consumed.abs() > 0.001 {
+                    offset.x = next;
+                    remaining_x -= consumed;
+                    changed = true;
+                }
+            }
+
+            if remaining_y.abs() > 0.001 && max_y > 0.0 {
+                let current = if offset.y.is_finite() {
+                    offset.y.clamp(0.0, max_y)
+                } else {
+                    0.0
+                };
+                let next = (current + remaining_y).clamp(0.0, max_y);
+                let consumed = next - current;
+                if consumed.abs() > 0.001 {
+                    offset.y = next;
+                    remaining_y -= consumed;
+                    changed = true;
+                }
             }
         }
 
-        // No eligible container under the pointer could consume the wheel.
-        self.scroll_by(amount);
+        if remaining_y.abs() > 0.001 {
+            self.scroll_by(remaining_y);
+        } else if changed {
+            self.request_redraw();
+        }
     }
 
     fn handle_key(&mut self, key: &Key) {
@@ -591,7 +725,7 @@ impl ApplicationHandler<()> for KatzGui {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = Some((position.x, position.y));
-                self.update_scrollbar_drag(position.y);
+                self.update_scrollbar_drag(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_position = None;
@@ -613,11 +747,11 @@ impl ApplicationHandler<()> for KatzGui {
                 self.dragging_scrollbar = None;
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
-                MouseScrollDelta::LineDelta(_, lines) => {
-                    self.scroll_at_cursor(-lines * 48.0);
+                MouseScrollDelta::LineDelta(x, y) => {
+                    self.scroll_at_cursor(-x * 48.0, -y * 48.0);
                 }
                 MouseScrollDelta::PixelDelta(position) => {
-                    self.scroll_at_cursor(-(position.y as f32));
+                    self.scroll_at_cursor(-(position.x as f32), -(position.y as f32));
                 }
             },
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {

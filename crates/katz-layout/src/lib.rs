@@ -767,6 +767,8 @@ pub struct ScrollContainer {
     pub scrollport: Rect,
     pub content_height: f32,
     pub max_scroll_y: f32,
+    pub content_width: f32,
+    pub max_scroll_x: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -799,7 +801,7 @@ impl LayoutTree {
         result
     }
 
-    /// Calculate the vertical scroll range of CSS scroll containers.
+    /// Calculate horizontal and vertical ranges of CSS scroll containers.
     pub fn scroll_containers(&self, styles: &ComputedStyles) -> Vec<ScrollContainer> {
         let mut result = Vec::new();
 
@@ -812,60 +814,94 @@ impl LayoutTree {
                 continue;
             };
 
-            let overflow = style
-                .get("overflow-y")
-                .or_else(|| style.get("overflow"))
-                .unwrap_or("visible")
-                .trim()
-                .to_ascii_lowercase();
+            let (overflow_x, overflow_y) = style.overflow_axes();
 
-            if !matches!(overflow.as_str(), "auto" | "scroll" | "overlay") {
+            let scrolls_x = matches!(overflow_x.as_str(), "auto" | "scroll" | "overlay");
+            let scrolls_y = matches!(overflow_y.as_str(), "auto" | "scroll" | "overlay");
+
+            if !scrolls_x && !scrolls_y {
                 continue;
             }
 
+            let mut content_right = container.padding_box.right();
             let mut content_bottom = container.padding_box.bottom();
 
             for descendant in self.boxes.values() {
-                if descendant.node_id == container.node_id
-                    || !self.descendant_contributes_to_scroll(
-                        descendant.node_id,
-                        container.node_id,
-                        styles,
-                    )
-                {
+                if descendant.node_id == container.node_id {
                     continue;
                 }
 
-                let bottom = descendant.margin_box.bottom();
-                if bottom.is_finite() {
-                    content_bottom = content_bottom.max(bottom);
+                if scrolls_x
+                    && self.descendant_contributes_to_scroll(
+                        descendant.node_id,
+                        container.node_id,
+                        styles,
+                        "overflow-x",
+                    )
+                {
+                    let right = descendant.margin_box.right();
+                    if right.is_finite() {
+                        content_right = content_right.max(right);
+                    }
+                }
+
+                if scrolls_y
+                    && self.descendant_contributes_to_scroll(
+                        descendant.node_id,
+                        container.node_id,
+                        styles,
+                        "overflow-y",
+                    )
+                {
+                    let bottom = descendant.margin_box.bottom();
+                    if bottom.is_finite() {
+                        content_bottom = content_bottom.max(bottom);
+                    }
                 }
             }
 
             for fragment in &self.fragments {
-                if !self.descendant_contributes_to_scroll(
-                    fragment.node_id,
-                    container.node_id,
-                    styles,
-                ) {
-                    continue;
+                if scrolls_x
+                    && self.descendant_contributes_to_scroll(
+                        fragment.node_id,
+                        container.node_id,
+                        styles,
+                        "overflow-x",
+                    )
+                {
+                    let right = fragment.rect.right();
+                    if right.is_finite() {
+                        content_right = content_right.max(right);
+                    }
                 }
 
-                let bottom = fragment.rect.bottom();
-                if bottom.is_finite() {
-                    content_bottom = content_bottom.max(bottom);
+                if scrolls_y
+                    && self.descendant_contributes_to_scroll(
+                        fragment.node_id,
+                        container.node_id,
+                        styles,
+                        "overflow-y",
+                    )
+                {
+                    let bottom = fragment.rect.bottom();
+                    if bottom.is_finite() {
+                        content_bottom = content_bottom.max(bottom);
+                    }
                 }
             }
 
+            let content_width =
+                (content_right - container.padding_box.x).max(container.padding_box.width);
             let content_height =
                 (content_bottom - container.padding_box.y).max(container.padding_box.height);
-            let max_scroll_y = (content_height - container.padding_box.height).max(0.0);
 
             result.push(ScrollContainer {
                 node_index: container.node_id.index(),
                 scrollport: container.padding_box,
+                content_width,
                 content_height,
-                max_scroll_y,
+                max_scroll_x: (content_width - container.padding_box.width).max(0.0),
+                max_scroll_y: (content_height - container.padding_box.height).max(0.0),
             });
         }
 
@@ -878,6 +914,7 @@ impl LayoutTree {
         node_id: NodeId,
         container_id: NodeId,
         styles: &ComputedStyles,
+        overflow_axis: &str,
     ) -> bool {
         let mut current = self.parent_ids.get(&node_id).copied();
 
@@ -887,12 +924,12 @@ impl LayoutTree {
             }
 
             if let Some(style) = styles.get(ancestor_id) {
-                let overflow = style
-                    .get("overflow-y")
-                    .or_else(|| style.get("overflow"))
-                    .unwrap_or("visible")
-                    .trim()
-                    .to_ascii_lowercase();
+                let (overflow_x, overflow_y) = style.overflow_axes();
+                let overflow = match overflow_axis {
+                    "overflow-x" => overflow_x,
+                    "overflow-y" => overflow_y,
+                    _ => "visible".to_owned(),
+                };
 
                 if matches!(
                     overflow.as_str(),
@@ -4445,5 +4482,76 @@ mod tests {
 
         assert_eq!(layout.content_box.width, 200.0);
         assert_eq!(layout.border_box.width, 210.0);
+    }
+
+    #[test]
+    fn horizontal_scroll_container_measures_overflowing_child() {
+        let (mut document, body) = basic_document();
+        let container = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "width:100px;height:60px;overflow-x:auto;overflow-y:hidden",
+            )],
+        );
+        append(
+            &mut document,
+            container,
+            "div",
+            vec![Attribute::new("style", "width:250px;height:20px")],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(300.0));
+        let scroll = tree
+            .scroll_containers(&styles)
+            .into_iter()
+            .find(|item| item.node_index == container.index())
+            .unwrap();
+
+        assert!(scroll.content_width > scroll.scrollport.width);
+        assert!(scroll.max_scroll_x > 100.0);
+        assert_eq!(scroll.max_scroll_y, 0.0);
+    }
+
+    #[test]
+    fn nested_horizontal_overflow_does_not_expand_outer_scroll_range() {
+        let (mut document, body) = basic_document();
+        let outer = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "width:100px;height:60px;overflow-x:auto",
+            )],
+        );
+        let inner = append(
+            &mut document,
+            outer,
+            "div",
+            vec![Attribute::new(
+                "style",
+                "width:100px;height:40px;overflow-x:hidden",
+            )],
+        );
+        append(
+            &mut document,
+            inner,
+            "div",
+            vec![Attribute::new("style", "width:250px;height:20px")],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(300.0));
+        let scroll = tree
+            .scroll_containers(&styles)
+            .into_iter()
+            .find(|item| item.node_index == outer.index())
+            .unwrap();
+
+        assert_eq!(scroll.max_scroll_x, 0.0);
     }
 }

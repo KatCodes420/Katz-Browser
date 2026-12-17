@@ -1719,6 +1719,42 @@ impl ComputedStyle {
         self.get("display")
     }
 
+    /// Return the computed overflow-x and overflow-y values.
+    ///
+    /// CSS couples the two axes: when one axis is neither visible nor clip,
+    /// visible on the other axis computes to auto and clip computes to hidden.
+    pub fn overflow_axes(&self) -> (String, String) {
+        let shorthand = self.get("overflow").unwrap_or("visible");
+
+        let mut overflow_x = self
+            .get("overflow-x")
+            .unwrap_or(shorthand)
+            .trim()
+            .to_ascii_lowercase();
+
+        let mut overflow_y = self
+            .get("overflow-y")
+            .unwrap_or(shorthand)
+            .trim()
+            .to_ascii_lowercase();
+
+        if !matches!(overflow_x.as_str(), "visible" | "clip") {
+            match overflow_y.as_str() {
+                "visible" => overflow_y = "auto".to_owned(),
+                "clip" => overflow_y = "hidden".to_owned(),
+                _ => {}
+            }
+        } else if !matches!(overflow_y.as_str(), "visible" | "clip") {
+            match overflow_x.as_str() {
+                "visible" => overflow_x = "auto".to_owned(),
+                "clip" => overflow_x = "hidden".to_owned(),
+                _ => {}
+            }
+        }
+
+        (overflow_x, overflow_y)
+    }
+
     pub fn visibility(&self) -> &str {
         self.get("visibility").unwrap_or("visible")
     }
@@ -2919,5 +2955,42 @@ mod tests {
         let styles = compute_styles(&document);
         assert_eq!(styles.get(paragraph).unwrap().display(), Some("none"));
         assert!(!styles.is_visible(&document, paragraph));
+    }
+
+    #[test]
+    fn computed_overflow_axes_follow_css_axis_coupling_rules() {
+        let cases = [
+            ("overflow-x: auto; overflow-y: visible", "auto", "auto"),
+            ("overflow-x: clip; overflow-y: visible", "clip", "visible"),
+            ("overflow-x: clip; overflow-y: auto", "hidden", "auto"),
+            ("overflow-x: visible; overflow-y: scroll", "auto", "scroll"),
+            ("overflow: scroll", "scroll", "scroll"),
+        ];
+
+        let mut document = Document::new();
+        let root = document.root();
+        let mut nodes = Vec::new();
+
+        for (declaration, _, _) in cases {
+            nodes.push(append(
+                &mut document,
+                root,
+                "div",
+                vec![Attribute::new("style", declaration)],
+            ));
+        }
+
+        let styles = compute_styles(&document);
+
+        for (index, (_, expected_x, expected_y)) in cases.iter().enumerate() {
+            let style = styles.get(nodes[index]).unwrap();
+
+            assert_eq!(
+                style.overflow_axes(),
+                (expected_x.to_string(), expected_y.to_string()),
+                "incorrect computed overflow axes for case: {}",
+                cases[index].0,
+            );
+        }
     }
 }

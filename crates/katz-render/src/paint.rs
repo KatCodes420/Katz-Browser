@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use katz_css::{ComputedStyle, ComputedStyles};
 use katz_layout::{Edges, LayoutBox, LayoutFragment, LayoutTree, Rect};
 
-use super::{RenderedFrame, Rgb, blend_pixel};
+use super::{RenderedFrame, Rgb, ScrollOffset, blend_pixel};
 
 pub(super) fn text_color(style: &ComputedStyle) -> Option<Rgb> {
     style
@@ -16,6 +16,8 @@ pub(super) fn text_color(style: &ComputedStyle) -> Option<Rgb> {
 pub(super) struct ClipRegion {
     rect: Rect,
     radii: [f32; 4],
+    clip_x: bool,
+    clip_y: bool,
 }
 
 pub(super) fn overflow_clips_for_box(
@@ -23,7 +25,7 @@ pub(super) fn overflow_clips_for_box(
     styles: &ComputedStyles,
     layout_box: &LayoutBox,
     page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, f32>,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
 ) -> Vec<ClipRegion> {
     overflow_clips_for_ancestors(
         layout,
@@ -39,7 +41,7 @@ pub(super) fn overflow_clips_for_fragment(
     styles: &ComputedStyles,
     fragment: &LayoutFragment,
     page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, f32>,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
 ) -> Vec<ClipRegion> {
     overflow_clips_for_ancestors(
         layout,
@@ -54,16 +56,25 @@ fn screen_scroll_for_box(
     layout: &LayoutTree,
     layout_box: &LayoutBox,
     page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, f32>,
-) -> f32 {
-    page_scroll_y
-        + layout
-            .ancestor_boxes(layout_box.node_id)
-            .iter()
-            .filter_map(|ancestor| scroll_offsets.get(&ancestor.node_id.index()))
-            .filter(|offset| offset.is_finite())
-            .map(|offset| offset.max(0.0))
-            .sum::<f32>()
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+) -> ScrollOffset {
+    let mut total = ScrollOffset {
+        x: 0.0,
+        y: page_scroll_y,
+    };
+
+    for ancestor in layout.ancestor_boxes(layout_box.node_id) {
+        if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
+            if offset.x.is_finite() {
+                total.x += offset.x.max(0.0);
+            }
+            if offset.y.is_finite() {
+                total.y += offset.y.max(0.0);
+            }
+        }
+    }
+
+    total
 }
 
 fn overflow_clips_for_ancestors<'a>(
@@ -71,7 +82,7 @@ fn overflow_clips_for_ancestors<'a>(
     ancestors: impl IntoIterator<Item = &'a LayoutBox>,
     styles: &ComputedStyles,
     page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, f32>,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
 ) -> Vec<ClipRegion> {
     let mut clips = Vec::new();
 
@@ -80,17 +91,14 @@ fn overflow_clips_for_ancestors<'a>(
             continue;
         };
 
-        let overflow = style
-            .get("overflow-y")
-            .or_else(|| style.get("overflow"))
-            .unwrap_or("visible")
-            .trim()
-            .to_ascii_lowercase();
+        let (overflow_x, overflow_y) = style.overflow_axes();
+        let clips_overflow =
+            |value: &str| matches!(value, "hidden" | "clip" | "auto" | "scroll" | "overlay");
 
-        if !matches!(
-            overflow.as_str(),
-            "hidden" | "clip" | "auto" | "scroll" | "overlay"
-        ) {
+        let clip_x = clips_overflow(&overflow_x);
+        let clip_y = clips_overflow(&overflow_y);
+
+        if !clip_x && !clip_y {
             continue;
         }
 
@@ -109,11 +117,17 @@ fn overflow_clips_for_ancestors<'a>(
         let clip_scroll = screen_scroll_for_box(layout, ancestor, page_scroll_y, scroll_offsets);
 
         let rect = Rect {
-            y: ancestor.padding_box.y - clip_scroll,
+            x: ancestor.padding_box.x - clip_scroll.x,
+            y: ancestor.padding_box.y - clip_scroll.y,
             ..ancestor.padding_box
         };
 
-        clips.push(ClipRegion { rect, radii });
+        clips.push(ClipRegion {
+            rect,
+            radii,
+            clip_x,
+            clip_y,
+        });
     }
 
     clips
@@ -124,11 +138,14 @@ pub(super) fn paint_scrollbars(
     layout: &LayoutTree,
     styles: &ComputedStyles,
     page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, f32>,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
 ) {
     for container in layout.scroll_containers(styles) {
-        if container.max_scroll_y <= 0.0
-            || container.scrollport.width < 12.0
+        let vertical = container.max_scroll_y > 0.0;
+        let horizontal = container.max_scroll_x > 0.0;
+
+        if (!vertical && !horizontal)
+            || container.scrollport.width <= 0.0
             || container.scrollport.height <= 0.0
         {
             continue;
@@ -141,7 +158,6 @@ pub(super) fn paint_scrollbars(
         else {
             continue;
         };
-
         let Some(style) = styles.get(layout_box.node_id) else {
             continue;
         };
@@ -149,7 +165,8 @@ pub(super) fn paint_scrollbars(
         let screen_scroll =
             screen_scroll_for_box(layout, layout_box, page_scroll_y, scroll_offsets);
         let scrollport = Rect {
-            y: container.scrollport.y - screen_scroll,
+            x: container.scrollport.x - screen_scroll.x,
+            y: container.scrollport.y - screen_scroll.y,
             ..container.scrollport
         };
 
@@ -166,51 +183,94 @@ pub(super) fn paint_scrollbars(
         clips.push(ClipRegion {
             rect: scrollport,
             radii: own_radii,
+            clip_x: true,
+            clip_y: true,
         });
-
-        let track = Rect {
-            x: scrollport.right() - 8.0,
-            y: scrollport.y,
-            width: 6.0,
-            height: scrollport.height,
-        };
-
-        let thumb_height = (track.height * track.height / container.content_height)
-            .max(track.height.min(18.0))
-            .min(track.height);
 
         let current = scroll_offsets
             .get(&container.node_index)
             .copied()
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, container.max_scroll_y);
+            .unwrap_or_default();
 
-        let travel = (track.height - thumb_height).max(0.0);
-        let thumb_y = track.y + travel * (current / container.max_scroll_y).clamp(0.0, 1.0);
+        if vertical && scrollport.width >= 12.0 && container.content_height.is_finite() {
+            let track = Rect {
+                x: scrollport.right() - 8.0,
+                y: scrollport.y,
+                width: 6.0,
+                height: (scrollport.height - if horizontal { 8.0 } else { 0.0 }).max(0.0),
+            };
 
-        let thumb = Rect {
-            y: thumb_y,
-            height: thumb_height,
-            ..track
-        };
+            if track.height > 0.0 && container.content_height > 0.0 {
+                let thumb_height = (track.height * track.height / container.content_height)
+                    .max(track.height.min(18.0))
+                    .min(track.height);
+                let travel = (track.height - thumb_height).max(0.0);
+                let offset = if current.y.is_finite() {
+                    current.y.clamp(0.0, container.max_scroll_y)
+                } else {
+                    0.0
+                };
+                let position = (offset / container.max_scroll_y).clamp(0.0, 1.0);
+                let thumb = Rect {
+                    y: track.y + travel * position,
+                    height: thumb_height,
+                    ..track
+                };
 
-        fill_rounded_rect(frame, track, [3.0; 4], Rgb::new(226, 232, 240), 230, &clips);
-        fill_rounded_rect(frame, thumb, [3.0; 4], Rgb::new(100, 116, 139), 245, &clips);
+                fill_rounded_rect(frame, track, [3.0; 4], Rgb::new(226, 232, 240), 230, &clips);
+                fill_rounded_rect(frame, thumb, [3.0; 4], Rgb::new(100, 116, 139), 245, &clips);
+            }
+        }
+
+        if horizontal && scrollport.height >= 12.0 && container.content_width.is_finite() {
+            let track = Rect {
+                x: scrollport.x,
+                y: scrollport.bottom() - 8.0,
+                width: (scrollport.width - if vertical { 8.0 } else { 0.0 }).max(0.0),
+                height: 6.0,
+            };
+
+            if track.width > 0.0 && container.content_width > 0.0 {
+                let thumb_width = (track.width * track.width / container.content_width)
+                    .max(track.width.min(18.0))
+                    .min(track.width);
+                let travel = (track.width - thumb_width).max(0.0);
+                let offset = if current.x.is_finite() {
+                    current.x.clamp(0.0, container.max_scroll_x)
+                } else {
+                    0.0
+                };
+                let position = (offset / container.max_scroll_x).clamp(0.0, 1.0);
+                let thumb = Rect {
+                    x: track.x + travel * position,
+                    width: thumb_width,
+                    ..track
+                };
+
+                fill_rounded_rect(frame, track, [3.0; 4], Rgb::new(226, 232, 240), 230, &clips);
+                fill_rounded_rect(frame, thumb, [3.0; 4], Rgb::new(100, 116, 139), 245, &clips);
+            }
+        }
     }
 }
 
 pub(super) fn point_passes_clips(clips: &[ClipRegion], x: f32, y: f32) -> bool {
-    clips
-        .iter()
-        .all(|clip| rounded_contains(x, y, clip.rect, clip.radii))
+    clips.iter().all(|clip| {
+        let inside_x = !clip.clip_x || (x >= clip.rect.x && x < clip.rect.right());
+        let inside_y = !clip.clip_y || (y >= clip.rect.y && y < clip.rect.bottom());
+
+        let inside_rounded_edge =
+            !(clip.clip_x && clip.clip_y) || rounded_contains(x, y, clip.rect, clip.radii);
+
+        inside_x && inside_y && inside_rounded_edge
+    })
 }
 
 pub(super) fn paint_layout_box(
     frame: &mut RenderedFrame,
     layout_box: &LayoutBox,
     style: &ComputedStyle,
-    scroll_y: f32,
+    scroll_offset: ScrollOffset,
     clips: &[ClipRegion],
 ) {
     if !layout_box.visible {
@@ -230,7 +290,8 @@ pub(super) fn paint_layout_box(
 
     for (index, rect) in fragments.iter().copied().enumerate() {
         let screen = Rect {
-            y: rect.y - scroll_y,
+            x: rect.x - scroll_offset.x,
+            y: rect.y - scroll_offset.y,
             ..rect
         };
         let radii = border_radii(style, rect);
