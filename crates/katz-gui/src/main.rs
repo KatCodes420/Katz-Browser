@@ -32,6 +32,19 @@ struct TabStop {
     document_order: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum KeyboardActivationKey {
+    Enter,
+    Space,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingKeyboardActivation {
+    event_target: NodeId,
+    activation_target: Option<NodeId>,
+    keydown_allowed: bool,
+}
+
 fn has_attribute(document: &Document, id: NodeId, name: &str) -> bool {
     document.get_attribute(id, name).ok().flatten().is_some()
 }
@@ -282,7 +295,7 @@ fn point_inside_overflow_clips(
     true
 }
 
-fn dispatch_host_mouse_event(
+fn dispatch_host_event(
     session: &mut KatzBrowserSession,
     target: NodeId,
     event_type: &str,
@@ -294,6 +307,153 @@ fn dispatch_host_mouse_event(
     runtime
         .dispatch_event(target, event_type, true, true)
         .map_err(|error| format!("{error:?}"))
+}
+
+fn dispatch_host_mouse_event(
+    session: &mut KatzBrowserSession,
+    target: NodeId,
+    event_type: &str,
+) -> Result<bool, String> {
+    dispatch_host_event(session, target, event_type)
+}
+
+fn focused_element(session: &KatzBrowserSession) -> Option<NodeId> {
+    session
+        .runtime()
+        .and_then(|runtime| runtime.document().active_element())
+}
+
+fn keyboard_activation_target(
+    session: &KatzBrowserSession,
+    target: NodeId,
+    key: KeyboardActivationKey,
+) -> Option<NodeId> {
+    let runtime = session.runtime()?;
+    let document = runtime.document();
+    let node = document.get(target)?;
+    let NodeKind::Element(element) = node.kind() else {
+        return None;
+    };
+
+    if element.namespace != ElementNamespace::Html {
+        return None;
+    }
+
+    let tag_name = element.tag_name.to_ascii_lowercase();
+
+    if is_disabled_control(&document, target, &tag_name) {
+        return None;
+    }
+
+    let input_type = element_attribute(&document, target, "type")
+        .unwrap_or_else(|| "text".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+
+    let activatable = match key {
+        KeyboardActivationKey::Enter => {
+            (matches!(tag_name.as_str(), "a" | "area") && has_attribute(&document, target, "href"))
+                || tag_name == "button"
+                || (tag_name == "input"
+                    && matches!(input_type.as_str(), "button" | "submit" | "reset" | "image"))
+        }
+        KeyboardActivationKey::Space => {
+            tag_name == "button"
+                || (tag_name == "input"
+                    && matches!(input_type.as_str(), "button" | "submit" | "reset"))
+        }
+    };
+
+    activatable.then_some(target)
+}
+
+fn dispatch_keyboard_activation_click(
+    session: &mut KatzBrowserSession,
+    target: NodeId,
+) -> Result<Option<String>, String> {
+    let not_cancelled = dispatch_host_event(session, target, "click")?;
+
+    if not_cancelled {
+        Ok(session.link_destination(target))
+    } else {
+        Ok(None)
+    }
+}
+
+fn dispatch_keyboard_activation_key_down(
+    session: &mut KatzBrowserSession,
+    key: KeyboardActivationKey,
+    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
+) -> Result<Option<String>, String> {
+    let Some(event_target) = focused_element(session) else {
+        return Ok(None);
+    };
+
+    let keydown_allowed = dispatch_host_event(session, event_target, "keydown")?;
+
+    if let Some(state) = pending.get_mut(&key) {
+        // Repeated keydown events must not activate the control repeatedly.
+        // A canceled repeat also suppresses a pending Space activation.
+        state.keydown_allowed &= keydown_allowed;
+        return Ok(None);
+    }
+
+    let activation_target = if keydown_allowed {
+        keyboard_activation_target(session, event_target, key)
+    } else {
+        None
+    };
+
+    pending.insert(
+        key,
+        PendingKeyboardActivation {
+            event_target,
+            activation_target,
+            keydown_allowed,
+        },
+    );
+
+    if key == KeyboardActivationKey::Enter
+        && keydown_allowed
+        && focused_element(session) == Some(event_target)
+    {
+        if let Some(activation_target) = activation_target {
+            return dispatch_keyboard_activation_click(session, activation_target);
+        }
+    }
+
+    Ok(None)
+}
+
+fn dispatch_keyboard_activation_key_up(
+    session: &mut KatzBrowserSession,
+    key: KeyboardActivationKey,
+    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
+) -> Result<Option<String>, String> {
+    let keyup_target = focused_element(session);
+
+    let keyup_allowed = if let Some(target) = keyup_target {
+        dispatch_host_event(session, target, "keyup")?
+    } else {
+        false
+    };
+
+    let Some(state) = pending.remove(&key) else {
+        return Ok(None);
+    };
+
+    if key == KeyboardActivationKey::Space
+        && state.keydown_allowed
+        && keyup_allowed
+        && keyup_target == Some(state.event_target)
+        && focused_element(session) == Some(state.event_target)
+    {
+        if let Some(activation_target) = state.activation_target {
+            return dispatch_keyboard_activation_click(session, activation_target);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Dispatch mouseup and click using the same retargeting and cancellation
@@ -1279,6 +1439,7 @@ struct KatzGui {
     dragging_scrollbar: Option<ScrollbarDrag>,
     cursor_position: Option<(f64, f64)>,
     mouse_down_target: Option<NodeId>,
+    keyboard_activations: HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
     modifiers: ModifiersState,
     title: String,
 }
@@ -1306,6 +1467,7 @@ impl KatzGui {
             dragging_scrollbar: None,
             cursor_position: None,
             mouse_down_target: None,
+            keyboard_activations: HashMap::new(),
             modifiers: ModifiersState::empty(),
             title: format!("Katz Browser — {final_url}"),
         })
@@ -1565,6 +1727,7 @@ impl KatzGui {
                 self.scroll_offsets.clear();
                 self.dragging_scrollbar = None;
                 self.mouse_down_target = None;
+                self.keyboard_activations.clear();
                 self.layout = None;
                 self.styles = None;
 
@@ -1798,6 +1961,26 @@ impl KatzGui {
     fn handle_key(&mut self, key: &Key, shift: bool) {
         match key {
             Key::Named(NamedKey::Tab) => self.focus_next(shift),
+            Key::Named(NamedKey::Enter) => {
+                match dispatch_keyboard_activation_key_down(
+                    &mut self.session,
+                    KeyboardActivationKey::Enter,
+                    &mut self.keyboard_activations,
+                ) {
+                    Ok(Some(destination)) => self.navigate_to(&destination),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Could not activate focused element: {error}"),
+                }
+            }
+            Key::Named(NamedKey::Space) => {
+                if let Err(error) = dispatch_keyboard_activation_key_down(
+                    &mut self.session,
+                    KeyboardActivationKey::Space,
+                    &mut self.keyboard_activations,
+                ) {
+                    eprintln!("Could not dispatch Space keydown: {error}");
+                }
+            }
             Key::Named(NamedKey::ArrowLeft) => self.scroll_at_cursor(-48.0, 0.0),
             Key::Named(NamedKey::ArrowRight) => self.scroll_at_cursor(48.0, 0.0),
             Key::Named(NamedKey::ArrowDown) => self.scroll_at_cursor(0.0, 48.0),
@@ -1815,6 +1998,24 @@ impl KatzGui {
             Key::Named(NamedKey::Home) => self.scroll_to_vertical_edge(false),
             Key::Named(NamedKey::End) => self.scroll_to_vertical_edge(true),
             _ => {}
+        }
+    }
+
+    fn handle_key_release(&mut self, key: &Key) {
+        let activation_key = match key {
+            Key::Named(NamedKey::Enter) => KeyboardActivationKey::Enter,
+            Key::Named(NamedKey::Space) => KeyboardActivationKey::Space,
+            _ => return,
+        };
+
+        match dispatch_keyboard_activation_key_up(
+            &mut self.session,
+            activation_key,
+            &mut self.keyboard_activations,
+        ) {
+            Ok(Some(destination)) => self.navigate_to(&destination),
+            Ok(None) => {}
+            Err(error) => eprintln!("Could not complete keyboard activation: {error}"),
         }
     }
 }
@@ -1918,9 +2119,14 @@ impl ApplicationHandler<()> for KatzGui {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.handle_key(&event.logical_key, self.modifiers.shift_key());
-            }
+            WindowEvent::KeyboardInput { event, .. } => match event.state {
+                ElementState::Pressed => {
+                    self.handle_key(&event.logical_key, self.modifiers.shift_key());
+                }
+                ElementState::Released => {
+                    self.handle_key_release(&event.logical_key);
+                }
+            },
             _ => {}
         }
     }
@@ -2056,6 +2262,266 @@ mod scrollbar_drag_tests {
         let runtime = session.runtime().expect("active runtime");
         let document = runtime.document();
         find_element_by_id(&document, id).expect("fixture element")
+    }
+
+    #[test]
+    fn automated_keyboard_activation_and_cancellation() {
+        let index = r#"
+            <!doctype html>
+            <html>
+              <head><title>Automated Keyboard Activation Test</title></head>
+              <body>
+                <a id="link" href="/destination.html">Navigate</a>
+                <button id="button">Button</button>
+                <button id="blocked">Blocked keydown</button>
+                <a id="cancel-link" href="/destination.html">Canceled click</a>
+              </body>
+            </html>
+        "#;
+
+        let destination_page = r#"
+            <!doctype html>
+            <html>
+              <head><title>Keyboard Destination</title></head>
+              <body><h1>Keyboard navigation succeeded</h1></body>
+            </html>
+        "#;
+
+        let (start_url, server) = start_local_click_server(
+            vec![
+                ("/index.html", index),
+                ("/destination.html", destination_page),
+            ],
+            2,
+        );
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session.navigate(&start_url).unwrap();
+
+        session
+            .evaluate(
+                r#"
+                let keyboardLog = "";
+                let buttonClicks = 0;
+                let blockedClicks = 0;
+
+                let link = document.getElementById("link");
+                link.addEventListener("keydown", function() {
+                    keyboardLog = keyboardLog + "link-down,";
+                });
+                link.addEventListener("keyup", function() {
+                    keyboardLog = keyboardLog + "link-up,";
+                });
+                link.addEventListener("click", function() {
+                    keyboardLog = keyboardLog + "link-click,";
+                });
+
+                let button = document.getElementById("button");
+                button.addEventListener("keydown", function() {
+                    keyboardLog = keyboardLog + "button-down,";
+                });
+                button.addEventListener("keyup", function() {
+                    keyboardLog = keyboardLog + "button-up,";
+                });
+                button.addEventListener("click", function() {
+                    buttonClicks = buttonClicks + 1;
+                    keyboardLog = keyboardLog + "button-click,";
+                });
+
+                let blocked = document.getElementById("blocked");
+                blocked.addEventListener("keydown", function(event) {
+                    event.preventDefault();
+                });
+                blocked.addEventListener("click", function() {
+                    blockedClicks = blockedClicks + 1;
+                });
+
+                let cancelLink = document.getElementById("cancel-link");
+                cancelLink.addEventListener("click", function(event) {
+                    event.preventDefault();
+                });
+                "#,
+            )
+            .unwrap();
+
+        let mut pending = HashMap::new();
+
+        // Enter on a focused link dispatches keydown, then click.
+        let link = session_element_id(&session, "link");
+        session.runtime_mut().unwrap().focus_element(link).unwrap();
+
+        let destination = dispatch_keyboard_activation_key_down(
+            &mut session,
+            KeyboardActivationKey::Enter,
+            &mut pending,
+        )
+        .unwrap()
+        .expect("Enter should activate the focused link");
+
+        assert!(
+            destination.ends_with("/destination.html"),
+            "unexpected keyboard link destination: {destination}"
+        );
+
+        assert_eq!(
+            dispatch_keyboard_activation_key_up(
+                &mut session,
+                KeyboardActivationKey::Enter,
+                &mut pending,
+            )
+            .unwrap(),
+            None,
+        );
+
+        assert_eq!(
+            session.evaluate("keyboardLog").unwrap(),
+            JsValue::String("link-down,link-click,link-up,".into()),
+            "Enter should dispatch keydown, click, and keyup in order"
+        );
+
+        // Enter on a button activates on keydown.
+        let button = session_element_id(&session, "button");
+        session
+            .runtime_mut()
+            .unwrap()
+            .focus_element(button)
+            .unwrap();
+
+        assert_eq!(
+            dispatch_keyboard_activation_key_down(
+                &mut session,
+                KeyboardActivationKey::Enter,
+                &mut pending,
+            )
+            .unwrap(),
+            None,
+            "button activation must not navigate"
+        );
+
+        assert_eq!(
+            session.evaluate("buttonClicks").unwrap(),
+            JsValue::Number(1.0)
+        );
+
+        dispatch_keyboard_activation_key_up(
+            &mut session,
+            KeyboardActivationKey::Enter,
+            &mut pending,
+        )
+        .unwrap();
+
+        // Space on a button must wait until keyup before dispatching click.
+        assert_eq!(
+            dispatch_keyboard_activation_key_down(
+                &mut session,
+                KeyboardActivationKey::Space,
+                &mut pending,
+            )
+            .unwrap(),
+            None,
+        );
+
+        assert_eq!(
+            session.evaluate("buttonClicks").unwrap(),
+            JsValue::Number(1.0),
+            "Space must not click on keydown"
+        );
+
+        assert_eq!(
+            dispatch_keyboard_activation_key_up(
+                &mut session,
+                KeyboardActivationKey::Space,
+                &mut pending,
+            )
+            .unwrap(),
+            None,
+        );
+
+        assert_eq!(
+            session.evaluate("buttonClicks").unwrap(),
+            JsValue::Number(2.0),
+            "Space keyup should activate the button exactly once"
+        );
+
+        // A canceled keydown suppresses the button's default activation.
+        let blocked = session_element_id(&session, "blocked");
+        session
+            .runtime_mut()
+            .unwrap()
+            .focus_element(blocked)
+            .unwrap();
+
+        dispatch_keyboard_activation_key_down(
+            &mut session,
+            KeyboardActivationKey::Space,
+            &mut pending,
+        )
+        .unwrap();
+
+        dispatch_keyboard_activation_key_up(
+            &mut session,
+            KeyboardActivationKey::Space,
+            &mut pending,
+        )
+        .unwrap();
+
+        assert_eq!(
+            session.evaluate("blockedClicks").unwrap(),
+            JsValue::Number(0.0),
+            "preventDefault on keydown must suppress Space activation"
+        );
+
+        // A canceled click event suppresses link navigation.
+        let cancel_link = session_element_id(&session, "cancel-link");
+        session
+            .runtime_mut()
+            .unwrap()
+            .focus_element(cancel_link)
+            .unwrap();
+
+        assert_eq!(
+            dispatch_keyboard_activation_key_down(
+                &mut session,
+                KeyboardActivationKey::Enter,
+                &mut pending,
+            )
+            .unwrap(),
+            None,
+            "preventDefault on click must suppress link navigation"
+        );
+
+        dispatch_keyboard_activation_key_up(
+            &mut session,
+            KeyboardActivationKey::Enter,
+            &mut pending,
+        )
+        .unwrap();
+
+        assert!(
+            session.current_url().unwrap().ends_with("/index.html"),
+            "a canceled keyboard click must not navigate"
+        );
+
+        assert_eq!(
+            session.evaluate("keyboardLog").unwrap(),
+            JsValue::String(
+                concat!(
+                    "link-down,link-click,link-up,",
+                    "button-down,button-click,button-up,",
+                    "button-down,button-up,button-click,"
+                )
+                .into()
+            ),
+            "button activation must preserve Enter and Space event ordering"
+        );
+
+        let navigation = session.navigate(&destination).unwrap();
+        assert!(
+            navigation.final_url.ends_with("/destination.html"),
+            "keyboard link destination failed to load"
+        );
+
+        server.join().expect("local test server");
     }
 
     #[test]
