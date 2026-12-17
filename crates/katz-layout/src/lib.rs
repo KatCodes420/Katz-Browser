@@ -585,6 +585,17 @@ impl LayoutBuilder<'_> {
                     child_fragments.extend(self.layout_inline_node(child, cursor, depth + 1));
                 }
 
+                let vertical_align = self.vertical_align_value_for_node(id);
+                let vertical_offset = inline_vertical_alignment_offset(
+                    &vertical_align,
+                    &child_fragments,
+                    &margin,
+                    &padding,
+                    &border,
+                    cursor.line_height,
+                );
+                self.apply_inline_vertical_offset(id, &mut child_fragments, vertical_offset);
+
                 let border_fragments = self.insert_decorated_inline_box(
                     id,
                     &display,
@@ -617,6 +628,132 @@ impl LayoutBuilder<'_> {
             | NodeKind::DocumentType { .. }
             | NodeKind::Comment(_)
             | NodeKind::ProcessingInstruction { .. } => Vec::new(),
+        }
+    }
+
+    fn vertical_align_value_for_node(&self, id: NodeId) -> String {
+        let mut current = Some(id);
+
+        while let Some(node_id) = current {
+            let Some(node) = self.document.get(node_id) else {
+                break;
+            };
+
+            let style = self.style(node_id);
+            if let Some(value) = style.get("vertical-align") {
+                let value = value.trim();
+
+                if value.eq_ignore_ascii_case("inherit") {
+                    current = node.parent();
+                    continue;
+                }
+
+                if value.eq_ignore_ascii_case("initial") || value.eq_ignore_ascii_case("unset") {
+                    return "baseline".to_owned();
+                }
+
+                return value.to_ascii_lowercase();
+            }
+
+            // vertical-align is not inherited by default.
+            return "baseline".to_owned();
+        }
+
+        "baseline".to_owned()
+    }
+
+    fn collect_inline_descendant_ids(&self, id: NodeId, output: &mut Vec<NodeId>, depth: usize) {
+        if depth >= 64 {
+            return;
+        }
+
+        let Some(kind) = self.document.get(id).map(|node| node.kind().clone()) else {
+            return;
+        };
+
+        match kind {
+            NodeKind::Text(_) => output.push(id),
+            NodeKind::DocumentFragment => {
+                output.push(id);
+
+                let children = self
+                    .document
+                    .get(id)
+                    .map(|node| node.children().to_vec())
+                    .unwrap_or_default();
+
+                for child in children {
+                    self.collect_inline_descendant_ids(child, output, depth + 1);
+                }
+            }
+            NodeKind::Element(_) => {
+                let display = self.display(id);
+                if display == "none" || is_block_display(&display) {
+                    // A block descendant starts a separate flow and must not
+                    // move with the surrounding inline fragment.
+                    return;
+                }
+
+                output.push(id);
+
+                let children = self
+                    .document
+                    .get(id)
+                    .map(|node| node.children().to_vec())
+                    .unwrap_or_default();
+
+                for child in children {
+                    self.collect_inline_descendant_ids(child, output, depth + 1);
+                }
+            }
+            NodeKind::Document
+            | NodeKind::DocumentType { .. }
+            | NodeKind::Comment(_)
+            | NodeKind::ProcessingInstruction { .. } => {}
+        }
+    }
+
+    fn apply_inline_vertical_offset(
+        &mut self,
+        id: NodeId,
+        inline_fragments: &mut [InlineFragment],
+        offset: f32,
+    ) {
+        if !offset.is_finite() || offset.abs() < 0.001 {
+            return;
+        }
+
+        // Preserve the original line_y so enclosing inline boxes still group
+        // fragments by their unshifted line.
+        for fragment in inline_fragments.iter_mut() {
+            fragment.rect.y += offset;
+        }
+
+        let children = self
+            .document
+            .get(id)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default();
+
+        let mut descendants = Vec::new();
+        for child in children {
+            self.collect_inline_descendant_ids(child, &mut descendants, 0);
+        }
+
+        // Shift the actual text fragments, not just the temporary inline
+        // geometry returned to the parent.
+        for fragment in &mut self.fragments {
+            if descendants.contains(&fragment.node_id) {
+                fragment.rect.y += offset;
+            }
+        }
+
+        // Keep every already-created descendant LayoutBox in sync with its
+        // shifted text and inline fragments.
+        for descendant_id in descendants {
+            if let Some(layout) = self.boxes.get_mut(&descendant_id) {
+                shift_layout_box_vertically(layout, offset);
+            }
         }
     }
 
@@ -1278,6 +1415,110 @@ fn edge_shorthand_value<'a>(value: &'a str, side: &str) -> Option<&'a str> {
     tokens.get(index).copied()
 }
 
+fn shift_layout_box_vertically(layout: &mut LayoutBox, offset: f32) {
+    layout.margin_box.y += offset;
+    layout.border_box.y += offset;
+    layout.padding_box.y += offset;
+    layout.content_box.y += offset;
+
+    for fragment in &mut layout.fragments {
+        fragment.y += offset;
+    }
+}
+
+fn inline_vertical_alignment_offset(
+    value: &str,
+    fragments: &[InlineFragment],
+    margin: &Edges,
+    padding: &Edges,
+    border: &Edges,
+    line_height: f32,
+) -> f32 {
+    let rects = fragments
+        .iter()
+        .map(|fragment| fragment.rect)
+        .collect::<Vec<_>>();
+
+    let Some(bounds) = union_rects(&rects) else {
+        return 0.0;
+    };
+
+    let lines = group_inline_fragments_by_line(fragments);
+    let Some((first_line_y, _)) = lines.first() else {
+        return 0.0;
+    };
+    let Some((last_line_y, _)) = lines.last() else {
+        return 0.0;
+    };
+
+    let outer_top = bounds.y - margin.top - padding.top - border.top;
+    let outer_bottom = bounds.bottom() + margin.bottom + padding.bottom + border.bottom;
+
+    match value.trim().to_ascii_lowercase().as_str() {
+        "baseline" | "initial" | "unset" => 0.0,
+
+        // These offsets are deliberately approximate until the engine has
+        // real font ascent, descent, and glyph metrics.
+        "sub" => line_height * 0.2,
+        "super" => -line_height * 0.3,
+
+        "middle" => {
+            let parent_baseline = *first_line_y + line_height * 0.8;
+            let approximate_x_height = line_height * 0.5;
+            let target_center = parent_baseline + approximate_x_height * 0.5;
+            target_center - (outer_top + outer_bottom) * 0.5
+        }
+
+        "top" => *first_line_y - outer_top,
+        "bottom" => *last_line_y + line_height - outer_bottom,
+
+        // Approximate the parent's text area as the central 60% of the line.
+        "text-top" => *first_line_y + line_height * 0.2 - outer_top,
+        "text-bottom" => *last_line_y + line_height * 0.8 - outer_bottom,
+
+        // CSS positive vertical-align lengths raise the inline box. Layout
+        // coordinates increase downward, so negate the parsed CSS value.
+        other => parse_vertical_align_length(other, line_height)
+            .map(|length| -length)
+            .unwrap_or(0.0),
+    }
+}
+
+fn parse_vertical_align_length(value: &str, line_height: f32) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+
+    if let Some(number) = value.strip_suffix('%') {
+        let number = number.trim().parse::<f32>().ok()?;
+        let result = number * line_height / 100.0;
+        return result.is_finite().then_some(result);
+    }
+
+    let em_size = line_height / 1.2;
+    let units = [
+        ("rem", em_size),
+        ("em", em_size),
+        ("px", 1.0),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
+    ];
+
+    for (suffix, factor) in units {
+        if let Some(number) = value.strip_suffix(suffix) {
+            let number = number.trim().parse::<f32>().ok()?;
+            let result = number * factor;
+            return result.is_finite().then_some(result);
+        }
+    }
+
+    // CSS permits a unitless zero.
+    let number = value.parse::<f32>().ok()?;
+    (number == 0.0 && number.is_finite()).then_some(0.0)
+}
+
 fn group_inline_fragments_by_line(fragments: &[InlineFragment]) -> Vec<(f32, Rect)> {
     let mut lines: Vec<(f32, Rect)> = Vec::new();
 
@@ -1923,6 +2164,174 @@ mod tests {
         assert_eq!(layout.border.right, 1.0);
         assert_eq!(layout.margin.left, 1.0);
         assert_eq!(layout.margin.right, 1.0);
+    }
+
+    #[test]
+    fn vertical_align_sub_and_super_shift_inline_fragments() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+
+        let before = append_text(&mut document, paragraph, "a");
+
+        let raised = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:super")],
+        );
+        let raised_text = append_text(&mut document, raised, "b");
+
+        let lowered = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:sub")],
+        );
+        let lowered_text = append_text(&mut document, lowered, "c");
+
+        let after = append_text(&mut document, paragraph, "d");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragment_y = |node_id: NodeId| {
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == node_id)
+                .unwrap()
+                .rect
+                .y
+        };
+
+        assert_eq!(fragment_y(before), 0.0);
+        assert_eq!(fragment_y(raised_text), -6.0);
+        assert_eq!(fragment_y(lowered_text), 4.0);
+        assert_eq!(fragment_y(after), 0.0);
+
+        assert_eq!(tree.get(raised).unwrap().content_box.y, -6.0);
+        assert_eq!(tree.get(lowered).unwrap().content_box.y, 4.0);
+
+        // This layout pass positions fragments but retains the configured
+        // fixed line height; dynamic line-box expansion is a later step.
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 20.0);
+    }
+
+    #[test]
+    fn vertical_align_middle_uses_approximate_parent_text_metrics() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+        let span = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:middle")],
+        );
+        let text = append_text(&mut document, span, "mid");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == text)
+            .unwrap();
+
+        // With the current approximate metrics, middle aligns the 20px
+        // inline box center to the baseline plus half the estimated x-height.
+        assert_eq!(fragment.rect.y, 11.0);
+        assert_eq!(tree.get(span).unwrap().content_box.y, 11.0);
+    }
+
+    #[test]
+    fn vertical_align_top_and_bottom_account_for_inline_decorations() {
+        let (mut document, body) = basic_document();
+
+        let top_paragraph = append(&mut document, body, "p", vec![]);
+        let top_span = append(
+            &mut document,
+            top_paragraph,
+            "span",
+            vec![Attribute::new(
+                "style",
+                "vertical-align:top;padding-top:2px;border-width:1px",
+            )],
+        );
+        let top_text = append_text(&mut document, top_span, "top");
+
+        let bottom_paragraph = append(&mut document, body, "p", vec![]);
+        let bottom_span = append(
+            &mut document,
+            bottom_paragraph,
+            "span",
+            vec![Attribute::new(
+                "style",
+                "vertical-align:bottom;padding-bottom:3px;border-width:1px",
+            )],
+        );
+        let bottom_text = append_text(&mut document, bottom_span, "bottom");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let top_fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == top_text)
+            .unwrap();
+        let bottom_fragment = tree
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == bottom_text)
+            .unwrap();
+
+        let top_layout = tree.get(top_span).unwrap();
+        let bottom_layout = tree.get(bottom_span).unwrap();
+
+        assert_eq!(top_fragment.rect.y, 3.0);
+        assert_eq!(top_layout.border_box.y, 0.0);
+
+        // The second paragraph begins after the first 20px line.
+        assert_eq!(bottom_fragment.rect.y, 16.0);
+        assert_eq!(bottom_layout.border_box.bottom(), 40.0);
+    }
+
+    #[test]
+    fn vertical_align_accepts_signed_lengths_and_percentages() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+
+        let lowered = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:-3px")],
+        );
+        let lowered_text = append_text(&mut document, lowered, "low");
+
+        let raised = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:25%")],
+        );
+        let raised_text = append_text(&mut document, raised, "high");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let fragment_y = |node_id: NodeId| {
+            tree.fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == node_id)
+                .unwrap()
+                .rect
+                .y
+        };
+
+        // Negative CSS length lowers; positive percentage raises.
+        assert_eq!(fragment_y(lowered_text), 3.0);
+        assert_eq!(fragment_y(raised_text), -5.0);
     }
 
     #[test]

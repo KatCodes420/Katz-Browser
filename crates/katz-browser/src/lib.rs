@@ -1374,7 +1374,7 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
-    fn browser_session_applies_inline_box_decorations() {
+    fn browser_session_applies_inline_box_decorations_and_vertical_alignment() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -1397,12 +1397,12 @@ mod external_stylesheet_loading_tests {
                             "/index.html" => respond(
                                 &mut stream,
                                 "text/html; charset=utf-8",
-                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail</p></body></html>",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail<span id=\"raised\">up</span></p></body></html>",
                             ),
                             "/inline.css" => respond(
                                 &mut stream,
                                 "text/css; charset=utf-8",
-                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; }",
+                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; } #raised { vertical-align: super; }",
                             ),
                             _ => respond(
                                 &mut stream,
@@ -1444,7 +1444,7 @@ mod external_stylesheet_loading_tests {
         let paragraph_id = find_id(&document, document.root(), "paragraph").unwrap();
         let paragraph_children = document.get(paragraph_id).unwrap().children();
 
-        assert_eq!(paragraph_children.len(), 2);
+        assert_eq!(paragraph_children.len(), 3);
         let trailing_text_id = paragraph_children[1];
 
         let span = layout.get(span_id).unwrap();
@@ -1467,6 +1467,17 @@ mod external_stylesheet_loading_tests {
 
         assert_eq!(trailing_fragment.rect.x, 56.0);
         assert_eq!(trailing_fragment.rect.y, 0.0);
+
+        let raised_id = find_id(&document, document.root(), "raised").unwrap();
+        let raised_text_id = document.get(raised_id).unwrap().children()[0];
+        let raised_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.node_id == raised_text_id)
+            .unwrap();
+
+        assert_eq!(raised_fragment.rect.y, -6.0);
+        assert_eq!(layout.get(raised_id).unwrap().border_box.y, -6.0);
 
         assert_eq!(layout.get(paragraph_id).unwrap().content_box.height, 20.0);
 
