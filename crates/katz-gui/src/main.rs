@@ -7,7 +7,7 @@ use std::{
 };
 
 use katz_browser::KatzBrowserSession;
-use katz_css::{MediaContext, MediaType};
+use katz_css::{ComputedStyles, MediaContext, MediaType};
 use katz_layout::{LayoutOptions, LayoutTree};
 use katz_render::{RenderOptions, Renderer};
 use softbuffer::{Context, Surface};
@@ -30,6 +30,7 @@ struct KatzGui {
     session: KatzBrowserSession,
     renderer: Renderer,
     layout: Option<LayoutTree>,
+    styles: Option<ComputedStyles>,
     scroll_y: f32,
     title: String,
 }
@@ -51,6 +52,7 @@ impl KatzGui {
             session,
             renderer,
             layout: None,
+            styles: None,
             scroll_y: 0.0,
             title: format!("Katz Browser — {final_url}"),
         })
@@ -72,9 +74,10 @@ impl KatzGui {
             viewport_width_px: Some(size.width),
         };
 
-        match self.session.layout_for_media(options, media) {
-            Ok((layout, _report)) => {
-                self.layout = Some(layout);
+        match self.session.layout_for_media_with_styles(options, media) {
+            Ok(styled) => {
+                self.layout = Some(styled.layout);
+                self.styles = Some(styled.styles);
                 self.clamp_scroll();
             }
             Err(error) => {
@@ -97,9 +100,12 @@ impl KatzGui {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
+        let Some(styles) = self.styles.as_ref() else {
+            return;
+        };
 
         let options = RenderOptions::new(size.width, size.height).with_scroll(self.scroll_y);
-        let frame = match self.renderer.render(layout, options) {
+        let frame = match self.renderer.render_with_styles(layout, styles, options) {
             Ok(frame) => frame,
             Err(error) => {
                 eprintln!("Could not render the page: {error}");
@@ -276,6 +282,7 @@ impl ApplicationHandler<()> for KatzGui {
 
         if let Some(reflowed) = self.session.take_reflowed_layout() {
             self.layout = Some(reflowed.layout);
+            self.styles = Some(reflowed.styles);
             self.clamp_scroll();
             page_changed = true;
         }

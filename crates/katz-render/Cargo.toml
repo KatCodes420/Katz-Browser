@@ -6,11 +6,11 @@ rust-version.workspace = true
 
 [dependencies]
 katz-layout = { path = "../katz-layout" }
+katz-css = { path = "../katz-css" }
 fontdue = "0.9.5"
 
 [dev-dependencies]
 katz-core = { path = "../katz-core" }
-katz-css = { path = "../katz-css" }
 
 [lints]
 workspace = true

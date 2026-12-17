@@ -158,11 +158,21 @@ pub struct StylesheetLoadReport {
     pub fonts: FontLoadReport,
 }
 
+/// A layout and the exact computed styles used to produce it.
+#[derive(Debug)]
+pub struct StyledLayout {
+    pub layout: LayoutTree,
+    pub styles: ComputedStyles,
+    pub report: StylesheetLoadReport,
+}
+
 /// A replacement layout generated after an asynchronous font becomes usable.
 #[derive(Debug)]
 pub struct ReflowedLayout {
     /// Updated geometry, text fragments, and document height.
     pub layout: LayoutTree,
+    /// Computed styles used for the replacement layout.
+    pub styles: ComputedStyles,
     /// Stylesheet and font loading report associated with this layout.
     pub report: StylesheetLoadReport,
 }
@@ -1142,7 +1152,11 @@ impl KatzBrowserSession {
             request.fallback_font.as_ref(),
         );
 
-        Ok(Some(ReflowedLayout { layout, report }))
+        Ok(Some(ReflowedLayout {
+            layout,
+            styles,
+            report,
+        }))
     }
 
     /// Lay out the active document using the default screen media context.
@@ -1159,6 +1173,19 @@ impl KatzBrowserSession {
         options: LayoutOptions,
         media_context: MediaContext,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        let styled = self.layout_for_media_with_styles(options, media_context)?;
+        Ok((styled.layout, styled.report))
+    }
+
+    /// Compute a layout and return the exact style snapshot used to create it.
+    ///
+    /// Renderers can use this snapshot to paint CSS without fetching stylesheets
+    /// or recomputing the cascade a second time.
+    pub fn layout_for_media_with_styles(
+        &self,
+        options: LayoutOptions,
+        media_context: MediaContext,
+    ) -> Result<StyledLayout, BrowserError> {
         let _ = self.process_async_font_completions_inner(false);
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
@@ -1168,7 +1195,11 @@ impl KatzBrowserSession {
         report.fonts = font_report;
         let layout = layout_document_with_fonts(&document, &styles, options, &fonts, None);
         self.remember_layout_request(options, styles.clone(), report.clone(), None);
-        Ok((layout, report))
+        Ok(StyledLayout {
+            layout,
+            styles,
+            report,
+        })
     }
 
     /// Lay out the active document with a supplied font using screen media.

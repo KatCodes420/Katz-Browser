@@ -1854,6 +1854,7 @@ pub fn compute_styles_with_external_stylesheets_and_media_and_bases(
         document.root(),
         "visible",
         None,
+        "black",
         &rules,
         &mut computed,
     );
@@ -1976,6 +1977,7 @@ fn compute_node(
     id: NodeId,
     inherited_visibility: &str,
     inherited_display: Option<&str>,
+    inherited_color: &str,
     rules: &[StyleRule],
     output: &mut ComputedStyles,
 ) {
@@ -1987,6 +1989,9 @@ fn compute_node(
     style
         .values
         .insert("visibility".to_owned(), inherited_visibility.to_owned());
+    style
+        .values
+        .insert("color".to_owned(), inherited_color.to_owned());
 
     let mut display_for_children = inherited_display.map(str::to_owned);
 
@@ -2052,6 +2057,18 @@ fn compute_node(
         style.values.insert("display".to_owned(), display.clone());
         display_for_children = Some(display);
 
+        // CSS color is inherited. Resolve CSS-wide keywords before exposing
+        // the computed style to layout and painting.
+        let color = match winners.remove("color") {
+            Some(winner) => match winner.value.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" | "currentcolor" => inherited_color.to_owned(),
+                "initial" => "black".to_owned(),
+                _ => winner.value,
+            },
+            None => inherited_color.to_owned(),
+        };
+        style.values.insert("color".to_owned(), color);
+
         for (property, winner) in winners {
             style.values.insert(property, winner.value);
         }
@@ -2060,6 +2077,7 @@ fn compute_node(
     output.entries.insert(id, style.clone());
 
     let child_visibility = style.visibility().to_owned();
+    let child_color = style.get("color").unwrap_or("black").to_owned();
 
     for child in node.children() {
         compute_node(
@@ -2067,6 +2085,7 @@ fn compute_node(
             *child,
             &child_visibility,
             display_for_children.as_deref(),
+            &child_color,
             rules,
             output,
         );

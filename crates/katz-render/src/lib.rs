@@ -6,7 +6,10 @@
 
 use std::{error::Error, fmt};
 
+mod paint;
+
 use fontdue::{Font, FontSettings};
+use katz_css::ComputedStyles;
 use katz_layout::{LayoutFragment, LayoutTree};
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
@@ -154,9 +157,29 @@ impl Renderer {
     /// The layout's document-space positions are translated by `scroll_y_px`.
     /// Horizontal glyph advances are adjusted to the measured fragment width,
     /// keeping the rasterized text aligned with the layout engine.
+    /// Render text fragments into a clipped CPU frame using default colors.
     pub fn render(
         &self,
         layout: &LayoutTree,
+        options: RenderOptions,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal(layout, None, options)
+    }
+
+    /// Render CSS backgrounds, solid borders, rounded corners and styled text.
+    pub fn render_with_styles(
+        &self,
+        layout: &LayoutTree,
+        styles: &ComputedStyles,
+        options: RenderOptions,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal(layout, Some(styles), options)
+    }
+
+    fn render_internal(
+        &self,
+        layout: &LayoutTree,
+        styles: Option<&ComputedStyles>,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
         if options.width == 0
@@ -191,8 +214,26 @@ impl Renderer {
 
         let scroll_y = options.scroll_y_px.max(0.0);
 
+        // Paint boxes first; later DOM boxes appear above their ancestors.
+        if let Some(styles) = styles {
+            for layout_box in layout.boxes() {
+                if let Some(style) = styles.get(layout_box.node_id) {
+                    paint::paint_layout_box(&mut frame, layout_box, style, scroll_y);
+                }
+            }
+        }
+
+        // Text is painted after box decorations.
         for fragment in layout.fragments() {
-            self.draw_fragment(&mut frame, fragment, options, scroll_y);
+            let mut fragment_options = options;
+
+            if let Some(style) = styles.and_then(|styles| styles.get(fragment.node_id)) {
+                if let Some(color) = paint::text_color(style) {
+                    fragment_options.foreground = color;
+                }
+            }
+
+            self.draw_fragment(&mut frame, fragment, fragment_options, scroll_y);
         }
 
         Ok(frame)
@@ -430,6 +471,100 @@ mod tests {
             unscrolled.pixels(),
             scrolled.pixels(),
             "scroll offset should change which document pixels are visible"
+        );
+    }
+
+    #[test]
+    fn renders_css_background_borders_rounded_corners_and_inherited_text_color() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping styled rendering test.");
+            return;
+        };
+
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; }
+                  #card {
+                    width: 80px;
+                    height: 60px;
+                    margin: 0;
+                    background-color: #ff0000;
+                    border-width: 4px;
+                    border-style: solid;
+                    border-color: #0000ff;
+                    border-radius: 16px;
+                    color: #00aa00;
+                  }
+                </style>
+              </head>
+              <body><div id="card"><span>Green</span></div></body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(160.0));
+        let card = layout
+            .boxes()
+            .into_iter()
+            .find(|item| {
+                styles
+                    .get(item.node_id)
+                    .and_then(|style| style.get("background-color"))
+                    == Some("#ff0000")
+            })
+            .expect("styled card should have a layout box");
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let frame = renderer
+            .render_with_styles(&layout, &styles, RenderOptions::new(160, 120))
+            .unwrap();
+
+        let x = card.border_box.x.floor() as u32;
+        let y = card.border_box.y.floor() as u32;
+        let middle_y = y + (card.border_box.height / 2.0).floor() as u32;
+
+        assert_eq!(
+            frame.pixel_at(x + 1, middle_y),
+            Some(Rgb::new(0, 0, 255).packed()),
+            "left border should be blue"
+        );
+        assert_eq!(
+            frame.pixel_at(x + 8, middle_y),
+            Some(Rgb::new(255, 0, 0).packed()),
+            "card interior should be red"
+        );
+        assert_eq!(
+            frame.pixel_at(x + 1, y + 1),
+            Some(Rgb::WHITE.packed()),
+            "rounded outer corner should leave the page background visible"
+        );
+
+        let green_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.text.contains("Green"))
+            .expect("text fragment should exist");
+
+        assert_eq!(
+            styles
+                .get(green_fragment.node_id)
+                .and_then(|style| style.get("color")),
+            Some("#00aa00"),
+            "child text should inherit its parent's CSS color"
+        );
+
+        assert!(
+            frame.pixels().iter().any(|pixel| {
+                let red = (pixel >> 16) & 0xff;
+                let green = (pixel >> 8) & 0xff;
+                let blue = pixel & 0xff;
+                green > red && green > blue
+            }),
+            "styled glyphs should contribute green pixels"
         );
     }
 
