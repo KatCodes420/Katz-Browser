@@ -1107,6 +1107,46 @@ fn reveal_focused_element(
     changed
 }
 
+fn focus_next_element(
+    session: &mut KatzBrowserSession,
+    styles: &ComputedStyles,
+    layout: &LayoutTree,
+    backwards: bool,
+    page_scroll_y: &mut f32,
+    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
+    viewport: Rect,
+) -> Result<Option<bool>, String> {
+    let target = {
+        let Some(runtime) = session.runtime() else {
+            return Ok(None);
+        };
+
+        let document = runtime.document();
+        let stops = collect_tab_stops(&document, styles, layout);
+        next_tab_stop(&stops, document.active_element(), backwards)
+    };
+
+    let Some(target) = target else {
+        return Ok(None);
+    };
+
+    session
+        .runtime_mut()
+        .ok_or_else(|| "browser runtime is unavailable".to_owned())?
+        .focus_element(target)
+        .map_err(|error| format!("{error:?}"))?;
+
+    Ok(Some(reveal_focused_element(
+        layout,
+        styles,
+        target,
+        page_scroll_y,
+        scroll_offsets,
+        viewport.width,
+        viewport.height,
+    )))
+}
+
 fn begin_scrollbar_drag_at(
     layout: &LayoutTree,
     styles: &ComputedStyles,
@@ -1719,40 +1759,39 @@ impl KatzGui {
     }
 
     fn focus_next(&mut self, backwards: bool) {
-        let target = {
-            let Some(styles) = self.styles.as_ref() else {
-                return;
-            };
-            let Some(layout) = self.layout.as_ref() else {
-                return;
-            };
-            let Some(runtime) = self.session.runtime() else {
-                return;
-            };
-
-            let document = runtime.document();
-            let stops = collect_tab_stops(&document, styles, layout);
-            next_tab_stop(&stops, document.active_element(), backwards)
-        };
-
-        let Some(target) = target else {
+        let (Some(styles), Some(layout)) = (self.styles.as_ref(), self.layout.as_ref()) else {
             return;
         };
 
-        let result = self
-            .session
-            .runtime_mut()
-            .map(|runtime| runtime.focus_element(target));
+        let viewport_width = self.viewport_width();
+        let viewport_height = self.viewport_height();
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport_width,
+            height: viewport_height,
+        };
 
-        match result {
-            Some(Ok(())) => {
-                self.scroll_focused_element_into_view(target);
+        match focus_next_element(
+            &mut self.session,
+            styles,
+            layout,
+            backwards,
+            &mut self.scroll_y,
+            &mut self.scroll_offsets,
+            viewport,
+        ) {
+            Ok(Some(changed)) => {
+                if changed {
+                    self.clamp_scroll();
+                    self.clamp_nested_scroll();
+                }
                 self.request_redraw();
             }
-            Some(Err(error)) => {
-                eprintln!("Could not focus the next tab stop: {error:?}");
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Could not focus the next tab stop: {error}");
             }
-            None => {}
         }
     }
 
@@ -2546,6 +2585,269 @@ mod scrollbar_drag_tests {
         }
 
         visit(document, document.root(), wanted)
+    }
+
+    #[test]
+    fn tab_navigation_dispatches_focus_events_wraps_and_reveals_controls() {
+        let page = r#"
+            <!doctype html>
+            <html>
+              <head>
+                <title>Automated Keyboard Focus Test</title>
+                <style>
+                  html, body {
+                    margin: 0;
+                    padding: 0;
+                  }
+                  #scroller {
+                    width: 160px;
+                    height: 48px;
+                    margin: 0;
+                    padding: 0;
+                    overflow-y: auto;
+                  }
+                  #spacer {
+                    height: 120px;
+                  }
+                  button {
+                    display: block;
+                    width: 80px;
+                    height: 20px;
+                    margin: 0;
+                    padding: 0;
+                    border: 0;
+                  }
+                </style>
+              </head>
+              <body>
+                <div id="scroller">
+                  <button id="first">First</button>
+                  <div id="spacer"></div>
+                  <button id="second">Second</button>
+                </div>
+              </body>
+            </html>
+        "#;
+
+        let (start_url, server) = start_local_click_server(vec![("/index.html", page)], 1);
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session.navigate(&start_url).unwrap();
+
+        session
+            .evaluate(
+                r#"
+                let focusLog = "";
+
+                let first = document.getElementById("first");
+                first.addEventListener("focus", function() {
+                    focusLog = focusLog + "first-focus,";
+                });
+                first.addEventListener("blur", function() {
+                    focusLog = focusLog + "first-blur,";
+                });
+
+                let second = document.getElementById("second");
+                second.addEventListener("focus", function() {
+                    focusLog = focusLog + "second-focus,";
+                });
+                second.addEventListener("blur", function() {
+                    focusLog = focusLog + "second-blur,";
+                });
+                "#,
+            )
+            .unwrap();
+
+        let (styles, layout, first, second, scroller, scroll_container) = {
+            let document = session.runtime().unwrap().document();
+            let styles = compute_styles(&document);
+            let layout = layout_document(
+                &document,
+                &styles,
+                LayoutOptions::new(220.0).with_viewport_height(80.0),
+            );
+
+            let first = find_element_by_id(&document, "first").unwrap();
+            let second = find_element_by_id(&document, "second").unwrap();
+            let scroller = find_element_by_id(&document, "scroller").unwrap();
+
+            let scroll_container = layout
+                .scroll_containers(&styles)
+                .into_iter()
+                .find(|container| container.node_index == scroller.index())
+                .expect("fixture scroll container");
+
+            (styles, layout, first, second, scroller, scroll_container)
+        };
+
+        assert!(
+            scroll_container.max_scroll_y > 0.0,
+            "fixture must have a vertical scroll range"
+        );
+
+        let second_box = layout.get(second).expect("second button layout box");
+        assert!(
+            second_box.border_box.bottom() > scroll_container.scrollport.bottom(),
+            "second button must initially be below the scrollport"
+        );
+
+        let mut page_scroll_y = 0.0;
+        let mut scroll_offsets = HashMap::new();
+
+        // Tab from the unfocused document selects the first button.
+        assert_eq!(
+            focus_next_element(
+                &mut session,
+                &styles,
+                &layout,
+                false,
+                &mut page_scroll_y,
+                &mut scroll_offsets,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 220.0,
+                    height: 80.0,
+                },
+            )
+            .unwrap(),
+            Some(false),
+        );
+        assert_eq!(
+            session.runtime().unwrap().document().active_element(),
+            Some(first),
+        );
+
+        // The next Tab selects the off-screen button and scrolls it into view.
+        assert_eq!(
+            focus_next_element(
+                &mut session,
+                &styles,
+                &layout,
+                false,
+                &mut page_scroll_y,
+                &mut scroll_offsets,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 220.0,
+                    height: 80.0,
+                },
+            )
+            .unwrap(),
+            Some(true),
+        );
+        assert_eq!(
+            session.runtime().unwrap().document().active_element(),
+            Some(second),
+        );
+
+        let second_scroll = scroll_offsets
+            .get(&scroller.index())
+            .expect("scroller offset after focusing second button")
+            .y;
+
+        assert!(second_scroll > 0.0);
+        assert!(second_scroll <= scroll_container.max_scroll_y);
+
+        let second_screen_y = second_box.border_box.y - second_scroll;
+        assert!(
+            second_screen_y >= scroll_container.scrollport.y - 0.001,
+            "focused button should not remain above the scrollport"
+        );
+        assert!(
+            second_screen_y + second_box.border_box.height
+                <= scroll_container.scrollport.bottom() + 0.001,
+            "focused button should fit inside the scrollport"
+        );
+
+        // Tab wraps from the final stop to the first stop.
+        assert_eq!(
+            focus_next_element(
+                &mut session,
+                &styles,
+                &layout,
+                false,
+                &mut page_scroll_y,
+                &mut scroll_offsets,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 220.0,
+                    height: 80.0,
+                },
+            )
+            .unwrap(),
+            Some(true),
+        );
+        assert_eq!(
+            session.runtime().unwrap().document().active_element(),
+            Some(first),
+        );
+
+        // Shift+Tab moves backwards and wraps from first to last.
+        assert_eq!(
+            focus_next_element(
+                &mut session,
+                &styles,
+                &layout,
+                true,
+                &mut page_scroll_y,
+                &mut scroll_offsets,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 220.0,
+                    height: 80.0,
+                },
+            )
+            .unwrap(),
+            Some(true),
+        );
+        assert_eq!(
+            session.runtime().unwrap().document().active_element(),
+            Some(second),
+        );
+
+        assert_eq!(
+            focus_next_element(
+                &mut session,
+                &styles,
+                &layout,
+                true,
+                &mut page_scroll_y,
+                &mut scroll_offsets,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 220.0,
+                    height: 80.0,
+                },
+            )
+            .unwrap(),
+            Some(true),
+        );
+        assert_eq!(
+            session.runtime().unwrap().document().active_element(),
+            Some(first),
+        );
+
+        assert_eq!(
+            session.evaluate("focusLog").unwrap(),
+            JsValue::String(
+                concat!(
+                    "first-focus,",
+                    "first-blur,second-focus,",
+                    "second-blur,first-focus,",
+                    "first-blur,second-focus,",
+                    "second-blur,first-focus,"
+                )
+                .into()
+            ),
+            "focus and blur listeners must run in order for every traversal"
+        );
+
+        server.join().expect("local test server");
     }
 
     #[test]
