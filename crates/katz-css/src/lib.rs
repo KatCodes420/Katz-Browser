@@ -169,6 +169,10 @@ fn parse_stylesheet_rules(source: &str, media_context: &MediaContext) -> Vec<Sty
             if media_query_matches(query, media_context) {
                 rules.extend(parse_stylesheet_rules(block, media_context));
             }
+        } else if let Some(condition) = supports_rule_condition(prelude) {
+            if supports_condition_matches(condition) {
+                rules.extend(parse_stylesheet_rules(block, media_context));
+            }
         } else if !prelude.starts_with('@') {
             let selectors = parse_selector_list(prelude);
             let declarations = parse_declarations(block);
@@ -205,6 +209,250 @@ fn media_rule_query(prelude: &str) -> Option<&str> {
     }
 
     Some(rest.trim())
+}
+
+fn supports_rule_condition(prelude: &str) -> Option<&str> {
+    let prelude = prelude.trim();
+    let name = prelude.get(..9)?;
+
+    if !name.eq_ignore_ascii_case("@supports") {
+        return None;
+    }
+
+    let rest = prelude.get(9..)?;
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_whitespace() || character == '(')
+    {
+        return None;
+    }
+
+    Some(rest.trim())
+}
+
+/// Evaluate the declaration-based subset of CSS supports conditions
+/// implemented by Katz. Unsupported properties, values, and syntax return false.
+pub fn supports_condition_matches(condition: &str) -> bool {
+    supports_condition_matches_at_depth(condition.trim(), 0)
+}
+
+fn supports_condition_matches_at_depth(condition: &str, depth: usize) -> bool {
+    if condition.is_empty() || depth >= 64 {
+        return false;
+    }
+
+    let and_parts = split_top_level_keyword(condition, "and");
+    let or_parts = split_top_level_keyword(condition, "or");
+
+    // CSS requires explicit parentheses when combining `and` and `or`.
+    if and_parts.len() > 1 && or_parts.len() > 1 {
+        return false;
+    }
+
+    if or_parts.len() > 1 {
+        if or_parts.iter().any(|part| part.trim().is_empty()) {
+            return false;
+        }
+
+        return or_parts
+            .iter()
+            .any(|part| supports_condition_matches_at_depth(part.trim(), depth + 1));
+    }
+
+    if and_parts.len() > 1 {
+        return and_parts
+            .iter()
+            .all(|part| supports_condition_matches_at_depth(part.trim(), depth + 1));
+    }
+
+    let condition = condition.trim();
+
+    if condition
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("not"))
+    {
+        let remainder = condition.get(3..).unwrap_or("");
+        if remainder
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_whitespace())
+        {
+            let nested = remainder.trim();
+
+            let begins_with_not = nested
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("not"))
+                && nested
+                    .get(3..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|character| character.is_ascii_whitespace());
+
+            if nested.is_empty() || begins_with_not || !supports_condition_is_well_formed(nested) {
+                return false;
+            }
+
+            return !supports_condition_matches_at_depth(nested, depth + 1);
+        }
+    }
+
+    if let Some(inner) = strip_outer_parentheses(condition) {
+        if find_top_level_colon(inner).is_some() {
+            return supports_declaration_matches(inner);
+        }
+
+        return supports_condition_matches_at_depth(inner.trim(), depth + 1);
+    }
+
+    false
+}
+
+fn supports_condition_is_well_formed(condition: &str) -> bool {
+    strip_outer_parentheses(condition).is_some()
+}
+
+fn supports_declaration_matches(source: &str) -> bool {
+    let declarations = parse_declarations(source);
+
+    if declarations.len() != 1 {
+        return false;
+    }
+
+    let declaration = &declarations[0];
+    if declaration.important {
+        return false;
+    }
+
+    let value = declaration.value.trim().to_ascii_lowercase();
+    let css_wide_keyword = matches!(value.as_str(), "inherit" | "initial" | "unset");
+
+    match declaration.property.as_str() {
+        "display" => {
+            css_wide_keyword
+                || matches!(
+                    value.as_str(),
+                    "none"
+                        | "block"
+                        | "inline"
+                        | "inline-block"
+                        | "list-item"
+                        | "table"
+                        | "table-row"
+                        | "table-cell"
+                        | "table-row-group"
+                        | "table-header-group"
+                        | "table-footer-group"
+                        | "table-caption"
+                        | "table-column"
+                        | "table-column-group"
+                )
+        }
+        "visibility" => {
+            css_wide_keyword || matches!(value.as_str(), "visible" | "hidden" | "collapse")
+        }
+        _ => false,
+    }
+}
+
+fn strip_outer_parentheses(source: &str) -> Option<&str> {
+    let bytes = source.as_bytes();
+
+    if bytes.first().copied()? != b'(' || bytes.last().copied()? != b')' {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+
+                if depth == 0 && index != bytes.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if depth == 0 && quote.is_none() {
+        Some(&source[1..source.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn split_top_level_keyword<'a>(source: &'a str, keyword: &str) -> Vec<&'a str> {
+    let bytes = source.as_bytes();
+    let keyword = keyword.as_bytes();
+
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    while index < bytes.len() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if bytes[index] == b'\\' {
+                escaped = true;
+            } else if bytes[index] == active_quote {
+                quote = None;
+            }
+
+            index += 1;
+            continue;
+        }
+
+        match bytes[index] {
+            b'"' | b'\'' => {
+                quote = Some(bytes[index]);
+                index += 1;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+
+        let end = index + keyword.len();
+
+        let matches_keyword = depth == 0
+            && end <= bytes.len()
+            && bytes[index..end].eq_ignore_ascii_case(keyword)
+            && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+            && (end == bytes.len() || bytes[end].is_ascii_whitespace());
+
+        if matches_keyword {
+            pieces.push(&source[start..index]);
+            index = end;
+            start = end;
+        } else {
+            index += 1;
+        }
+    }
+
+    pieces.push(&source[start..]);
+    pieces
 }
 
 /// Evaluate a supported CSS media query against an explicit environment.
@@ -1791,6 +2039,114 @@ mod tests {
         assert_eq!(style.get("--wide"), None);
         assert_eq!(style.get("--combined"), Some("yes"));
         assert_eq!(style.get("--nested"), None);
+    }
+
+    #[test]
+    fn supports_conditions_match_only_recognized_declarations() {
+        assert!(supports_condition_matches("(display: block)"));
+        assert!(supports_condition_matches("(display: none)"));
+        assert!(supports_condition_matches("(visibility: hidden)"));
+        assert!(supports_condition_matches("(display: inherit)"));
+
+        assert!(!supports_condition_matches("(display: grid)"));
+        assert!(!supports_condition_matches("(color: red)"));
+        assert!(!supports_condition_matches("selector(p)"));
+        assert!(!supports_condition_matches("display: block"));
+        assert!(!supports_condition_matches("(display: block"));
+        assert!(!supports_condition_matches(
+            "(display: block) and (visibility: hidden) or (display: none)"
+        ));
+
+        assert!(supports_condition_matches("not (display: grid)"));
+        assert!(!supports_condition_matches("not (display: block)"));
+
+        assert!(supports_condition_matches(
+            "(display: block) and (visibility: hidden)"
+        ));
+        assert!(!supports_condition_matches(
+            "(display: grid) and (visibility: hidden)"
+        ));
+        assert!(supports_condition_matches(
+            "(display: grid) or (visibility: hidden)"
+        ));
+        assert!(supports_condition_matches(
+            "((display: block) and (visibility: hidden))"
+        ));
+    }
+
+    #[test]
+    fn supports_rules_apply_conditionally_and_nest_with_media_rules() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(&mut document, body, "p", Vec::new());
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                @supports (display: block) {
+                    p { --display-supported: yes; }
+
+                    @supports (visibility: hidden) {
+                        p { --nested-supported: yes; }
+                    }
+
+                    @supports (display: grid) {
+                        p { --nested-unsupported: yes; }
+                    }
+
+                    @media screen {
+                        p { --screen-inside-supports: yes; }
+                    }
+
+                    @media print {
+                        p { --print-inside-supports: yes; }
+                    }
+                }
+
+                @supports (display: grid) {
+                    p { --unsupported: yes; }
+                }
+
+                @supports not (display: grid) {
+                    p { --not-supported: yes; }
+                }
+
+                @supports (display: grid) or (visibility: hidden) {
+                    p { --or-supported: yes; }
+                }
+
+                @supports (display: block) and (visibility: hidden) {
+                    p { --and-supported: yes; }
+                }
+
+                @supports (color: red) {
+                    p { --unknown-property: yes; }
+                }
+            "#,
+        );
+
+        let styles = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: Some(1024),
+            },
+        );
+
+        let style = styles.get(paragraph).unwrap();
+
+        assert_eq!(style.get("--display-supported"), Some("yes"));
+        assert_eq!(style.get("--nested-supported"), Some("yes"));
+        assert_eq!(style.get("--nested-unsupported"), None);
+        assert_eq!(style.get("--screen-inside-supports"), Some("yes"));
+        assert_eq!(style.get("--print-inside-supports"), None);
+        assert_eq!(style.get("--unsupported"), None);
+        assert_eq!(style.get("--not-supported"), Some("yes"));
+        assert_eq!(style.get("--or-supported"), Some("yes"));
+        assert_eq!(style.get("--and-supported"), Some("yes"));
+        assert_eq!(style.get("--unknown-property"), None);
     }
 
     #[test]
