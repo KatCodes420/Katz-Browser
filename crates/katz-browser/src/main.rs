@@ -7,6 +7,10 @@ use std::{
 
 use katz_browser::KatzBrowserSession;
 use katz_core::ScriptExecutionReport;
+use katz_css::ComputedStyles;
+
+#[cfg(test)]
+use katz_css::compute_styles;
 use katz_dom::{Document, NodeId, NodeKind};
 
 const DEFAULT_WAIT_MS: u64 = 1_000;
@@ -98,9 +102,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     // One final pump catches completions received at the end of the window.
     pump_session(&mut session);
 
+    let (styles, stylesheet_report) = session.computed_styles()?;
+    eprintln!(
+        "Stylesheets: {} discovered, {} loaded, {} skipped",
+        stylesheet_report.discovered, stylesheet_report.loaded, stylesheet_report.skipped
+    );
+    for error in &stylesheet_report.errors {
+        eprintln!("Stylesheet warning: {error}");
+    }
+
     let page_text = session
         .runtime()
-        .map(|runtime| extract_document_text(&runtime.document()))
+        .map(|runtime| extract_document_text_with_styles(&runtime.document(), &styles))
         .unwrap_or_default();
 
     if !page_text.is_empty() {
@@ -110,19 +123,28 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(test)]
 fn extract_document_text(document: &Document) -> String {
+    let styles = compute_styles(document);
+    extract_document_text_with_styles(document, &styles)
+}
+
+fn extract_document_text_with_styles(document: &Document, styles: &ComputedStyles) -> String {
     let Some(body_id) = find_body(document, document.root()) else {
         return String::new();
     };
 
     let mut raw = String::new();
-    append_visible_text(document, body_id, &mut raw);
+    append_visible_text(document, body_id, styles, &mut raw);
 
     raw.lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("\n")
+        .join(
+            "
+",
+        )
 }
 
 fn find_body(document: &Document, id: NodeId) -> Option<NodeId> {
@@ -143,34 +165,46 @@ fn find_body(document: &Document, id: NodeId) -> Option<NodeId> {
     None
 }
 
-fn append_visible_text(document: &Document, id: NodeId, output: &mut String) {
+fn append_visible_text(
+    document: &Document,
+    id: NodeId,
+    styles: &katz_css::ComputedStyles,
+    output: &mut String,
+) {
     let Some(node) = document.get(id) else {
         return;
     };
 
+    // display:none and the HTML hidden attribute suppress the entire subtree.
+    // visibility:hidden is checked on individual nodes so descendants may
+    // explicitly restore visibility.
+    if !styles.is_displayed(document, id) {
+        return;
+    }
+
     match node.kind() {
-        NodeKind::Text(text) => output.push_str(text),
+        NodeKind::Text(text) => {
+            if styles.is_visible(document, id) {
+                output.push_str(text);
+            }
+        }
 
         NodeKind::Element(element) => {
             let tag = element.tag_name.to_ascii_lowercase();
 
-            if matches!(tag.as_str(), "script" | "style" | "template" | "noscript")
-                || element
-                    .attributes
-                    .iter()
-                    .any(|attribute| attribute.name.eq_ignore_ascii_case("hidden"))
-            {
+            if matches!(tag.as_str(), "script" | "style" | "template" | "noscript") {
                 return;
             }
 
             if tag == "br" || tag == "hr" {
-                if !output.is_empty() && !output.ends_with('\n') {
+                if styles.is_visible(document, id) && !output.is_empty() && !output.ends_with('\n')
+                {
                     output.push('\n');
                 }
                 return;
             }
 
-            let block = matches!(
+            let default_block = matches!(
                 tag.as_str(),
                 "address"
                     | "article"
@@ -209,12 +243,30 @@ fn append_visible_text(document: &Document, id: NodeId, output: &mut String) {
                     | "ul"
             );
 
+            let block = match styles.get(id).and_then(|style| style.display()) {
+                Some(display) => matches!(
+                    display.trim().to_ascii_lowercase().as_str(),
+                    "block"
+                        | "flow-root"
+                        | "flex"
+                        | "grid"
+                        | "list-item"
+                        | "table"
+                        | "table-row"
+                        | "table-cell"
+                        | "table-caption"
+                        | "table-header-group"
+                        | "table-footer-group"
+                ),
+                None => default_block,
+            };
+
             if block && !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
             }
 
             for child in node.children() {
-                append_visible_text(document, *child, output);
+                append_visible_text(document, *child, styles, output);
             }
 
             if block && !output.ends_with('\n') {
@@ -224,7 +276,7 @@ fn append_visible_text(document: &Document, id: NodeId, output: &mut String) {
 
         NodeKind::Document | NodeKind::DocumentFragment => {
             for child in node.children() {
-                append_visible_text(document, *child, output);
+                append_visible_text(document, *child, styles, output);
             }
         }
 
@@ -314,6 +366,44 @@ mod tests {
         assert_eq!(
             extract_document_text(&document),
             "Visible heading\nFirst paragraph\nSecond paragraph"
+        );
+    }
+
+    #[test]
+    fn text_extraction_respects_css_visibility_and_descendant_overrides() {
+        let document = KatzEngine::new().parse_html(
+            r#"
+            <html>
+              <head>
+                <style>
+                  .display-hidden { display: none; }
+                  .visibility-hidden { visibility: hidden; }
+                  .reveal { visibility: visible; }
+                  #inline-hidden { display: none; }
+                </style>
+              </head>
+              <body>
+                <p>Visible one</p>
+                <p class="display-hidden">DISPLAY-HIDDEN</p>
+                <div class="display-hidden">
+                  <p>ANCESTOR-HIDDEN</p>
+                </div>
+                <p class="visibility-hidden">VISIBILITY-HIDDEN</p>
+                <div class="visibility-hidden">
+                  <span class="reveal">Visible descendant</span>
+                </div>
+                <p id="inline-hidden">INLINE-HIDDEN</p>
+                <p style="visibility: hidden">INLINE-VISIBILITY-HIDDEN</p>
+                <p hidden>ATTRIBUTE-HIDDEN</p>
+                <p>Visible two</p>
+              </body>
+            </html>
+            "#,
+        );
+
+        assert_eq!(
+            extract_document_text(&document),
+            "Visible one\nVisible descendant\nVisible two"
         );
     }
 

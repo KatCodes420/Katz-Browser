@@ -1,0 +1,1775 @@
+//! A small, independent CSS parser, selector matcher, and computed-style engine.
+//!
+//! The initial implementation supports ordinary style rules, declarations,
+//! cascade importance/specificity/source order, inline styles, and a bounded
+//! selector subset. Unsupported at-rules and pseudo-classes are ignored.
+
+use std::collections::HashMap;
+
+use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub property: String,
+    pub value: String,
+    pub important: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Specificity([u32; 4]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Combinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
+#[derive(Clone, Debug)]
+struct AttributeSelector {
+    name: String,
+    operator: AttributeOperator,
+    value: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttributeOperator {
+    Exists,
+    Equals,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Clone, Debug)]
+struct CompoundSelector {
+    tag_name: Option<String>,
+    ids: Vec<String>,
+    classes: Vec<String>,
+    attributes: Vec<AttributeSelector>,
+    pseudo_classes: Vec<PseudoClass>,
+}
+
+#[derive(Clone, Debug)]
+enum PseudoClass {
+    Root,
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    NthChild(NthExpression),
+    NthLastChild(NthExpression),
+    Empty,
+    Not(Box<CompoundSelector>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NthExpression {
+    a: i64,
+    b: i64,
+}
+
+#[derive(Clone, Debug)]
+struct Selector {
+    compounds: Vec<CompoundSelector>,
+    combinators: Vec<Combinator>,
+    specificity: Specificity,
+}
+
+#[derive(Clone, Debug)]
+struct StyleRule {
+    selectors: Vec<Selector>,
+    declarations: Vec<Declaration>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stylesheet {
+    rules: Vec<StyleRule>,
+}
+
+impl Stylesheet {
+    pub fn parse(source: &str) -> Self {
+        parse_stylesheet(source)
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+}
+
+/// Parse ordinary CSS style rules. At-rules such as @media and @supports are
+/// skipped as complete blocks in this initial version.
+pub fn parse_stylesheet(source: &str) -> Stylesheet {
+    let source = strip_comments(source);
+    let bytes = source.as_bytes();
+    let mut cursor = 0;
+    let mut rules = Vec::new();
+
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b';')
+        {
+            cursor += 1;
+        }
+
+        if cursor >= bytes.len() {
+            break;
+        }
+
+        let Some((delimiter, is_block)) = find_rule_delimiter(bytes, cursor) else {
+            break;
+        };
+
+        if !is_block {
+            cursor = delimiter + 1;
+            continue;
+        }
+
+        let prelude = source[cursor..delimiter].trim();
+        let Some(close) = find_matching_brace(bytes, delimiter) else {
+            break;
+        };
+
+        if !prelude.starts_with('@') {
+            let selectors = parse_selector_list(prelude);
+            let declarations = parse_declarations(&source[delimiter + 1..close]);
+
+            if !selectors.is_empty() && !declarations.is_empty() {
+                rules.push(StyleRule {
+                    selectors,
+                    declarations,
+                });
+            }
+        }
+
+        cursor = close + 1;
+    }
+
+    Stylesheet { rules }
+}
+
+/// Parse declarations from an inline style attribute or a rule block.
+pub fn parse_style_attribute(source: &str) -> Vec<Declaration> {
+    parse_declarations(source)
+}
+
+fn strip_comments(source: &str) -> String {
+    let chars = source.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(source.len());
+    let mut index = 0;
+    let mut quote = None;
+    let mut escaped = false;
+
+    while index < chars.len() {
+        let character = chars[index];
+
+        if let Some(active_quote) = quote {
+            output.push(character);
+
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active_quote {
+                quote = None;
+            }
+
+            index += 1;
+            continue;
+        }
+
+        if character == '"' || character == '\'' {
+            quote = Some(character);
+            output.push(character);
+            index += 1;
+            continue;
+        }
+
+        if character == '/' && chars.get(index + 1).copied() == Some('*') {
+            index += 2;
+
+            while index + 1 < chars.len() && !(chars[index] == '*' && chars[index + 1] == '/') {
+                index += 1;
+            }
+
+            index = (index + 2).min(chars.len());
+            continue;
+        }
+
+        output.push(character);
+        index += 1;
+    }
+
+    output
+}
+
+fn find_rule_delimiter(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut parentheses = 0usize;
+    let mut brackets = 0usize;
+
+    for (index, byte) in bytes.iter().copied().enumerate().skip(start) {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'(' => parentheses += 1,
+            b')' => parentheses = parentheses.saturating_sub(1),
+            b'[' => brackets += 1,
+            b']' => brackets = brackets.saturating_sub(1),
+            b'{' if parentheses == 0 && brackets == 0 => {
+                return Some((index, true));
+            }
+            b';' if parentheses == 0 && brackets == 0 => {
+                return Some((index, false));
+            }
+            b'}' if parentheses == 0 && brackets == 0 => {
+                return Some((index, false));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, byte) in bytes.iter().copied().enumerate().skip(open + 1) {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn split_top_level(source: &str, delimiter: char) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut parentheses = 0usize;
+    let mut brackets = 0usize;
+
+    for (index, character) in source.char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' => parentheses += 1,
+            ')' => parentheses = parentheses.saturating_sub(1),
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            _ if character == delimiter && parentheses == 0 && brackets == 0 => {
+                pieces.push(&source[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    pieces.push(&source[start..]);
+    pieces
+}
+
+fn find_top_level_colon(source: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut parentheses = 0usize;
+    let mut brackets = 0usize;
+
+    for (index, character) in source.char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '(' => parentheses += 1,
+            ')' => parentheses = parentheses.saturating_sub(1),
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            ':' if parentheses == 0 && brackets == 0 => return Some(index),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn parse_declarations(source: &str) -> Vec<Declaration> {
+    let source = strip_comments(source);
+    let mut declarations = Vec::new();
+
+    for part in split_top_level(&source, ';') {
+        let part = part.trim();
+
+        let Some(colon) = find_top_level_colon(part) else {
+            continue;
+        };
+
+        let property = part[..colon].trim().to_ascii_lowercase();
+        let mut value = part[colon + 1..].trim().to_owned();
+
+        if property.is_empty()
+            || !property
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            continue;
+        }
+
+        let lower_value = value.to_ascii_lowercase();
+        let important = lower_value.trim_end().ends_with("!important");
+
+        if important {
+            if let Some(position) = lower_value.rfind("!important") {
+                value.truncate(position);
+                value = value.trim().to_owned();
+            }
+        }
+
+        if !value.is_empty() {
+            declarations.push(Declaration {
+                property,
+                value,
+                important,
+            });
+        }
+    }
+
+    declarations
+}
+
+fn parse_selector_list(source: &str) -> Vec<Selector> {
+    split_top_level(source, ',')
+        .into_iter()
+        .filter_map(parse_selector)
+        .collect()
+}
+
+fn is_name_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'-')
+}
+
+fn is_name_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn consume_name(bytes: &[u8], position: &mut usize) -> Option<String> {
+    if !bytes.get(*position).copied().is_some_and(is_name_start) {
+        return None;
+    }
+
+    let start = *position;
+    *position += 1;
+
+    while bytes.get(*position).copied().is_some_and(is_name_continue) {
+        *position += 1;
+    }
+
+    std::str::from_utf8(&bytes[start..*position])
+        .ok()
+        .map(str::to_owned)
+}
+
+fn parse_attribute_selector(input: &str) -> Option<AttributeSelector> {
+    let input = input.trim();
+    let operators = [
+        ("~=", AttributeOperator::Includes),
+        ("|=", AttributeOperator::DashMatch),
+        ("^=", AttributeOperator::Prefix),
+        ("$=", AttributeOperator::Suffix),
+        ("*=", AttributeOperator::Substring),
+        ("=", AttributeOperator::Equals),
+    ];
+
+    for (token, operator) in operators {
+        if let Some(position) = input.find(token) {
+            let name = input[..position].trim();
+            let raw_value = input[position + token.len()..].trim();
+
+            if name.is_empty() || raw_value.is_empty() {
+                return None;
+            }
+
+            let value = raw_value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    raw_value
+                        .strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+                .unwrap_or(raw_value)
+                .to_owned();
+
+            return Some(AttributeSelector {
+                name: name.to_ascii_lowercase(),
+                operator,
+                value: Some(value),
+            });
+        }
+    }
+
+    if input.is_empty() || !input.bytes().all(is_name_continue) {
+        return None;
+    }
+
+    Some(AttributeSelector {
+        name: input.to_ascii_lowercase(),
+        operator: AttributeOperator::Exists,
+        value: None,
+    })
+}
+
+fn consume_parenthesized<'a>(bytes: &'a [u8], position: &mut usize) -> Option<&'a [u8]> {
+    if bytes.get(*position) != Some(&b'(') {
+        return None;
+    }
+
+    *position += 1;
+    let start = *position;
+    let mut depth = 1usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    while let Some(byte) = bytes.get(*position).copied() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+
+            *position += 1;
+            continue;
+        }
+
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = *position;
+                    *position += 1;
+                    return Some(&bytes[start..end]);
+                }
+            }
+            _ => {}
+        }
+
+        *position += 1;
+    }
+
+    None
+}
+
+fn parse_nth_expression(input: &str) -> Option<NthExpression> {
+    let compact = input
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
+
+    match compact.as_str() {
+        "odd" => return Some(NthExpression { a: 2, b: 1 }),
+        "even" => return Some(NthExpression { a: 2, b: 0 }),
+        _ => {}
+    }
+
+    if let Some(n_position) = compact.find('n') {
+        if compact[n_position + 1..].contains('n') {
+            return None;
+        }
+
+        let coefficient = &compact[..n_position];
+        let offset = &compact[n_position + 1..];
+
+        let a = match coefficient {
+            "" | "+" => 1,
+            "-" => -1,
+            value => value.parse::<i64>().ok()?,
+        };
+
+        let b = if offset.is_empty() {
+            0
+        } else {
+            offset.parse::<i64>().ok()?
+        };
+
+        Some(NthExpression { a, b })
+    } else {
+        Some(NthExpression {
+            a: 0,
+            b: compact.parse::<i64>().ok()?,
+        })
+    }
+}
+
+fn nth_expression_matches(expression: NthExpression, index: usize) -> bool {
+    let index = index as i64;
+
+    if expression.a == 0 {
+        return index == expression.b;
+    }
+
+    let Some(difference) = index.checked_sub(expression.b) else {
+        return false;
+    };
+
+    difference.checked_rem(expression.a) == Some(0)
+        && difference
+            .checked_div(expression.a)
+            .is_some_and(|quotient| quotient >= 0)
+}
+
+fn parse_pseudo_class(name: &str, argument: Option<&[u8]>) -> Option<PseudoClass> {
+    match name {
+        "root" if argument.is_none() => Some(PseudoClass::Root),
+        "first-child" if argument.is_none() => Some(PseudoClass::FirstChild),
+        "last-child" if argument.is_none() => Some(PseudoClass::LastChild),
+        "only-child" if argument.is_none() => Some(PseudoClass::OnlyChild),
+        "empty" if argument.is_none() => Some(PseudoClass::Empty),
+
+        "nth-child" | "nth-last-child" => {
+            let input = std::str::from_utf8(argument?).ok()?;
+            let expression = parse_nth_expression(input)?;
+
+            if name == "nth-child" {
+                Some(PseudoClass::NthChild(expression))
+            } else {
+                Some(PseudoClass::NthLastChild(expression))
+            }
+        }
+
+        "not" => {
+            let input = std::str::from_utf8(argument?).ok()?.trim();
+            let bytes = input.as_bytes();
+            let mut cursor = 0;
+            let compound = parse_compound_selector(bytes, &mut cursor)?;
+
+            if cursor != bytes.len() {
+                return None;
+            }
+
+            Some(PseudoClass::Not(Box::new(compound)))
+        }
+
+        _ => None,
+    }
+}
+
+fn parse_compound_selector(bytes: &[u8], position: &mut usize) -> Option<CompoundSelector> {
+    let mut result = CompoundSelector {
+        tag_name: None,
+        ids: Vec::new(),
+        classes: Vec::new(),
+        attributes: Vec::new(),
+        pseudo_classes: Vec::new(),
+    };
+
+    if bytes.get(*position) == Some(&b'*') {
+        result.tag_name = Some("*".to_owned());
+        *position += 1;
+    } else if bytes.get(*position).copied().is_some_and(is_name_start) {
+        result.tag_name = Some(consume_name(bytes, position)?);
+    }
+
+    while let Some(byte) = bytes.get(*position).copied() {
+        match byte {
+            b'#' | b'.' => {
+                *position += 1;
+                let name = consume_name(bytes, position)?;
+
+                if byte == b'#' {
+                    result.ids.push(name);
+                } else {
+                    result.classes.push(name);
+                }
+            }
+            b'[' => {
+                *position += 1;
+                let start = *position;
+                let mut quote = None;
+
+                while let Some(byte) = bytes.get(*position).copied() {
+                    if let Some(active_quote) = quote {
+                        if byte == active_quote {
+                            quote = None;
+                        }
+                    } else if byte == b'"' || byte == b'\'' {
+                        quote = Some(byte);
+                    } else if byte == b']' {
+                        break;
+                    }
+                    *position += 1;
+                }
+
+                if bytes.get(*position) != Some(&b']') {
+                    return None;
+                }
+
+                let content = std::str::from_utf8(&bytes[start..*position]).ok()?;
+                result.attributes.push(parse_attribute_selector(content)?);
+                *position += 1;
+            }
+            b':' => {
+                *position += 1;
+                let name = consume_name(bytes, position)?.to_ascii_lowercase();
+
+                let argument = if bytes.get(*position) == Some(&b'(') {
+                    Some(consume_parenthesized(bytes, position)?)
+                } else {
+                    None
+                };
+
+                result
+                    .pseudo_classes
+                    .push(parse_pseudo_class(&name, argument)?);
+            }
+            byte if byte.is_ascii_whitespace() || byte == b'>' => break,
+            _ => return None,
+        }
+    }
+
+    if result.tag_name.is_none()
+        && result.ids.is_empty()
+        && result.classes.is_empty()
+        && result.attributes.is_empty()
+        && result.pseudo_classes.is_empty()
+    {
+        return None;
+    }
+
+    Some(result)
+}
+
+fn parse_selector(source: &str) -> Option<Selector> {
+    let source = source.trim();
+    if source.is_empty() {
+        return None;
+    }
+
+    let bytes = source.as_bytes();
+    let mut position = 0;
+    let mut compounds = Vec::new();
+    let mut combinators = Vec::new();
+
+    while position < bytes.len() {
+        let mut had_whitespace = false;
+
+        while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
+            position += 1;
+            had_whitespace = true;
+        }
+
+        if position >= bytes.len() {
+            break;
+        }
+
+        if !compounds.is_empty() {
+            if bytes[position] == b'>' {
+                position += 1;
+
+                while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
+                    position += 1;
+                }
+
+                combinators.push(Combinator::Child);
+            } else if bytes[position] == b'+' {
+                position += 1;
+
+                while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
+                    position += 1;
+                }
+
+                combinators.push(Combinator::AdjacentSibling);
+            } else if bytes[position] == b'~' {
+                position += 1;
+
+                while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
+                    position += 1;
+                }
+
+                combinators.push(Combinator::GeneralSibling);
+            } else if had_whitespace {
+                combinators.push(Combinator::Descendant);
+            } else {
+                return None;
+            }
+
+            if position >= bytes.len() {
+                return None;
+            }
+        }
+
+        let start = position;
+        let compound = parse_compound_selector(bytes, &mut position)?;
+        if position == start {
+            return None;
+        }
+        compounds.push(compound);
+    }
+
+    if compounds.is_empty() || combinators.len() + 1 != compounds.len() {
+        return None;
+    }
+
+    let mut specificity = Specificity::default();
+
+    for compound in &compounds {
+        let contribution = compound_specificity(compound);
+
+        for index in 0..specificity.0.len() {
+            specificity.0[index] = specificity.0[index].saturating_add(contribution.0[index]);
+        }
+    }
+
+    Some(Selector {
+        compounds,
+        combinators,
+        specificity,
+    })
+}
+
+fn compound_specificity(compound: &CompoundSelector) -> Specificity {
+    let mut result = Specificity([
+        0,
+        compound.ids.len() as u32,
+        (compound.classes.len() + compound.attributes.len()) as u32,
+        u32::from(compound.tag_name.as_deref().is_some_and(|tag| tag != "*")),
+    ]);
+
+    for pseudo in &compound.pseudo_classes {
+        match pseudo {
+            PseudoClass::Not(argument) => {
+                let contribution = compound_specificity(argument);
+
+                for index in 0..result.0.len() {
+                    result.0[index] = result.0[index].saturating_add(contribution.0[index]);
+                }
+            }
+            _ => result.0[2] = result.0[2].saturating_add(1),
+        }
+    }
+
+    result
+}
+
+fn attribute_value<'a>(document: &'a Document, id: NodeId, name: &str) -> Option<&'a str> {
+    let element = document.get(id)?.element()?;
+
+    element
+        .attributes
+        .iter()
+        .find(|attribute| {
+            if element.namespace == ElementNamespace::Html {
+                attribute.name.eq_ignore_ascii_case(name)
+            } else {
+                attribute.name == name
+            }
+        })
+        .map(|attribute| attribute.value.as_str())
+}
+
+fn matches_attribute(actual: Option<&str>, selector: &AttributeSelector) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+
+    let Some(expected) = selector.value.as_deref() else {
+        return selector.operator == AttributeOperator::Exists;
+    };
+
+    match selector.operator {
+        AttributeOperator::Exists => true,
+        AttributeOperator::Equals => actual == expected,
+        AttributeOperator::Includes => actual
+            .split_ascii_whitespace()
+            .any(|token| token == expected),
+        AttributeOperator::DashMatch => {
+            actual == expected
+                || actual
+                    .strip_prefix(expected)
+                    .is_some_and(|tail| tail.starts_with('-'))
+        }
+        AttributeOperator::Prefix => actual.starts_with(expected),
+        AttributeOperator::Suffix => actual.ends_with(expected),
+        AttributeOperator::Substring => actual.contains(expected),
+    }
+}
+
+fn element_sibling_position(document: &Document, id: NodeId) -> Option<(usize, usize)> {
+    let node = document.get(id)?;
+    let parent_id = node.parent()?;
+    let parent = document.get(parent_id)?;
+
+    let elements = parent
+        .children()
+        .iter()
+        .copied()
+        .filter(|child_id| {
+            document
+                .get(*child_id)
+                .is_some_and(|child| child.element().is_some())
+        })
+        .collect::<Vec<_>>();
+
+    let position = elements.iter().position(|child_id| *child_id == id)?;
+    Some((position + 1, elements.len()))
+}
+
+fn matches_pseudo_class(document: &Document, id: NodeId, pseudo: &PseudoClass) -> bool {
+    let Some(node) = document.get(id) else {
+        return false;
+    };
+
+    match pseudo {
+        PseudoClass::Root => node
+            .parent()
+            .and_then(|parent| document.get(parent))
+            .is_some_and(|parent| matches!(parent.kind(), NodeKind::Document)),
+
+        PseudoClass::FirstChild => {
+            element_sibling_position(document, id).is_some_and(|(position, _)| position == 1)
+        }
+
+        PseudoClass::LastChild => element_sibling_position(document, id)
+            .is_some_and(|(position, count)| position == count),
+
+        PseudoClass::OnlyChild => {
+            element_sibling_position(document, id).is_some_and(|(_, count)| count == 1)
+        }
+
+        PseudoClass::NthChild(expression) => element_sibling_position(document, id)
+            .is_some_and(|(position, _)| nth_expression_matches(*expression, position)),
+
+        PseudoClass::NthLastChild(expression) => element_sibling_position(document, id)
+            .is_some_and(|(position, count)| {
+                nth_expression_matches(*expression, count - position + 1)
+            }),
+
+        PseudoClass::Empty => node.children().iter().all(|child_id| {
+            document
+                .get(*child_id)
+                .is_some_and(|child| match child.kind() {
+                    NodeKind::Element(_) => false,
+                    NodeKind::Text(text) => text.is_empty(),
+                    _ => true,
+                })
+        }),
+
+        PseudoClass::Not(argument) => !matches_compound(document, id, argument),
+    }
+}
+
+fn matches_compound(document: &Document, id: NodeId, selector: &CompoundSelector) -> bool {
+    let Some(element) = document.get(id).and_then(|node| node.element()) else {
+        return false;
+    };
+
+    if let Some(tag) = selector.tag_name.as_deref() {
+        if tag != "*" {
+            let tag_matches = if element.namespace == ElementNamespace::Html {
+                element.tag_name.eq_ignore_ascii_case(tag)
+            } else {
+                element.tag_name == tag
+            };
+
+            if !tag_matches {
+                return false;
+            }
+        }
+    }
+
+    if !selector.ids.is_empty() {
+        let Some(actual_id) = attribute_value(document, id, "id") else {
+            return false;
+        };
+
+        if !selector.ids.iter().all(|expected| actual_id == expected) {
+            return false;
+        }
+    }
+
+    if !selector.classes.is_empty() {
+        let Some(actual_classes) = attribute_value(document, id, "class") else {
+            return false;
+        };
+
+        if !selector.classes.iter().all(|expected| {
+            actual_classes
+                .split_ascii_whitespace()
+                .any(|actual| actual == expected)
+        }) {
+            return false;
+        }
+    }
+
+    selector.attributes.iter().all(|attribute| {
+        matches_attribute(attribute_value(document, id, &attribute.name), attribute)
+    }) && selector
+        .pseudo_classes
+        .iter()
+        .all(|pseudo| matches_pseudo_class(document, id, pseudo))
+}
+
+fn previous_element_siblings(document: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(node) = document.get(id) else {
+        return Vec::new();
+    };
+    let Some(parent_id) = node.parent() else {
+        return Vec::new();
+    };
+    let Some(parent) = document.get(parent_id) else {
+        return Vec::new();
+    };
+
+    let mut siblings = Vec::new();
+
+    for sibling_id in parent.children() {
+        if *sibling_id == id {
+            break;
+        }
+
+        if document
+            .get(*sibling_id)
+            .is_some_and(|sibling| sibling.element().is_some())
+        {
+            siblings.push(*sibling_id);
+        }
+    }
+
+    siblings.reverse();
+    siblings
+}
+
+fn matches_selector_at(
+    document: &Document,
+    id: NodeId,
+    selector: &Selector,
+    compound_index: usize,
+) -> bool {
+    if !matches_compound(document, id, &selector.compounds[compound_index]) {
+        return false;
+    }
+
+    if compound_index == 0 {
+        return true;
+    }
+
+    let Some(node) = document.get(id) else {
+        return false;
+    };
+
+    match selector.combinators[compound_index - 1] {
+        Combinator::Child => node.parent().is_some_and(|parent| {
+            matches_selector_at(document, parent, selector, compound_index - 1)
+        }),
+        Combinator::Descendant => {
+            let mut ancestor = node.parent();
+
+            while let Some(parent) = ancestor {
+                if matches_selector_at(document, parent, selector, compound_index - 1) {
+                    return true;
+                }
+
+                ancestor = document
+                    .get(parent)
+                    .and_then(|parent_node| parent_node.parent());
+            }
+
+            false
+        }
+        Combinator::AdjacentSibling => {
+            previous_element_siblings(document, id)
+                .first()
+                .is_some_and(|sibling| {
+                    matches_selector_at(document, *sibling, selector, compound_index - 1)
+                })
+        }
+        Combinator::GeneralSibling => previous_element_siblings(document, id)
+            .into_iter()
+            .any(|sibling| matches_selector_at(document, sibling, selector, compound_index - 1)),
+    }
+}
+
+fn matching_specificity(document: &Document, id: NodeId, rule: &StyleRule) -> Option<Specificity> {
+    rule.selectors
+        .iter()
+        .filter(|selector| {
+            matches_selector_at(document, id, selector, selector.compounds.len() - 1)
+        })
+        .map(|selector| selector.specificity)
+        .max()
+}
+
+#[derive(Clone, Debug)]
+struct CascadeWinner {
+    important: bool,
+    specificity: Specificity,
+    order: usize,
+    value: String,
+}
+
+fn consider_declaration(
+    winners: &mut HashMap<String, CascadeWinner>,
+    declaration: &Declaration,
+    specificity: Specificity,
+    order: usize,
+) {
+    let candidate = CascadeWinner {
+        important: declaration.important,
+        specificity,
+        order,
+        value: declaration.value.clone(),
+    };
+
+    let replace = winners.get(&declaration.property).is_none_or(|current| {
+        (candidate.important, candidate.specificity, candidate.order)
+            > (current.important, current.specificity, current.order)
+    });
+
+    if replace {
+        winners.insert(declaration.property.clone(), candidate);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ComputedStyle {
+    values: HashMap<String, String>,
+}
+
+impl ComputedStyle {
+    pub fn get(&self, property: &str) -> Option<&str> {
+        self.values
+            .get(&property.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn display(&self) -> Option<&str> {
+        self.get("display")
+    }
+
+    pub fn visibility(&self) -> &str {
+        self.get("visibility").unwrap_or("visible")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ComputedStyles {
+    entries: HashMap<NodeId, ComputedStyle>,
+}
+
+impl ComputedStyles {
+    pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
+        self.entries.get(&id)
+    }
+
+    /// Check visibility on the node and all display:none ancestors.
+    pub fn is_visible(&self, document: &Document, id: NodeId) -> bool {
+        let Some(style) = self.entries.get(&id) else {
+            return false;
+        };
+
+        if matches!(
+            style.visibility().to_ascii_lowercase().as_str(),
+            "hidden" | "collapse"
+        ) {
+            return false;
+        }
+
+        self.is_displayed(document, id)
+    }
+
+    /// Check display-tree participation and the HTML hidden attribute,
+    /// independently of visibility. Descendants can override visibility.
+    pub fn is_displayed(&self, document: &Document, id: NodeId) -> bool {
+        let mut current = Some(id);
+
+        while let Some(current_id) = current {
+            let Some(node) = document.get(current_id) else {
+                return false;
+            };
+
+            if self
+                .entries
+                .get(&current_id)
+                .and_then(ComputedStyle::display)
+                .is_some_and(|display| display.eq_ignore_ascii_case("none"))
+            {
+                return false;
+            }
+
+            current = node.parent();
+        }
+
+        true
+    }
+}
+
+/// Gather embedded style elements, then calculate the cascade for each node.
+/// External linked stylesheets and media-query evaluation are not yet included.
+pub fn compute_styles(document: &Document) -> ComputedStyles {
+    compute_styles_with_external_stylesheets(document, &[])
+}
+
+/// Compute styles using externally fetched stylesheets keyed by their link
+/// element NodeId. Stylesheet source order follows document order.
+pub fn compute_styles_with_external_stylesheets(
+    document: &Document,
+    external_stylesheets: &[(NodeId, String)],
+) -> ComputedStyles {
+    let stylesheets = collect_stylesheets(document, external_stylesheets);
+    let rules = stylesheets
+        .into_iter()
+        .flat_map(|stylesheet| stylesheet.rules)
+        .collect::<Vec<_>>();
+
+    let mut computed = ComputedStyles::default();
+    compute_node(
+        document,
+        document.root(),
+        "visible",
+        None,
+        &rules,
+        &mut computed,
+    );
+
+    computed
+}
+
+fn collect_stylesheets(
+    document: &Document,
+    external_stylesheets: &[(NodeId, String)],
+) -> Vec<Stylesheet> {
+    let mut sheets = Vec::new();
+    let mut pending = vec![document.root()];
+
+    while let Some(id) = pending.pop() {
+        let Some(node) = document.get(id) else {
+            continue;
+        };
+
+        if let Some(element) = node.element() {
+            if element.namespace == ElementNamespace::Html {
+                let disabled = attribute_value(document, id, "disabled").is_some();
+                let media = attribute_value(document, id, "media")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+
+                if !disabled && matches!(media.as_str(), "" | "all" | "screen") {
+                    if element.tag_name.eq_ignore_ascii_case("style") {
+                        let mut source = String::new();
+                        let mut style_pending =
+                            node.children().iter().rev().copied().collect::<Vec<_>>();
+
+                        while let Some(style_child) = style_pending.pop() {
+                            let Some(style_node) = document.get(style_child) else {
+                                continue;
+                            };
+
+                            match style_node.kind() {
+                                NodeKind::Text(text) => source.push_str(text),
+                                NodeKind::Element(_) => {
+                                    style_pending
+                                        .extend(style_node.children().iter().rev().copied());
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        sheets.push(parse_stylesheet(&source));
+                    } else if element.tag_name.eq_ignore_ascii_case("link") {
+                        let is_stylesheet = attribute_value(document, id, "rel")
+                            .unwrap_or("")
+                            .split_ascii_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+
+                        if is_stylesheet {
+                            if let Some((_, source)) = external_stylesheets
+                                .iter()
+                                .find(|(stylesheet_id, _)| *stylesheet_id == id)
+                            {
+                                sheets.push(parse_stylesheet(source));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    sheets
+}
+
+fn default_display(document: &Document, id: NodeId) -> String {
+    let Some(element) = document.get(id).and_then(|node| node.element()) else {
+        return "inline".to_owned();
+    };
+
+    if element.namespace != ElementNamespace::Html {
+        return "inline".to_owned();
+    }
+
+    if attribute_value(document, id, "hidden").is_some() {
+        return "none".to_owned();
+    }
+
+    match element.tag_name.to_ascii_lowercase().as_str() {
+        "head" | "title" | "meta" | "link" | "base" | "script" | "style" | "template"
+        | "noscript" => "none",
+
+        "html" | "body" | "address" | "article" | "aside" | "blockquote" | "details" | "dialog"
+        | "div" | "dl" | "dt" | "dd" | "fieldset" | "figcaption" | "figure" | "footer" | "form"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "main" | "nav"
+        | "ol" | "p" | "pre" | "section" | "summary" | "ul" | "menu" => "block",
+
+        "li" => "list-item",
+
+        "table" => "table",
+        "thead" => "table-header-group",
+        "tbody" => "table-row-group",
+        "tfoot" => "table-footer-group",
+        "tr" => "table-row",
+        "td" | "th" => "table-cell",
+        "caption" => "table-caption",
+        "colgroup" => "table-column-group",
+        "col" => "table-column",
+
+        "input" | "button" | "select" | "textarea" => "inline-block",
+
+        _ => "inline",
+    }
+    .to_owned()
+}
+
+fn compute_node(
+    document: &Document,
+    id: NodeId,
+    inherited_visibility: &str,
+    inherited_display: Option<&str>,
+    rules: &[StyleRule],
+    output: &mut ComputedStyles,
+) {
+    let Some(node) = document.get(id) else {
+        return;
+    };
+
+    let mut style = ComputedStyle::default();
+    style
+        .values
+        .insert("visibility".to_owned(), inherited_visibility.to_owned());
+
+    let mut display_for_children = inherited_display.map(str::to_owned);
+
+    if node.element().is_some() {
+        let mut winners = HashMap::new();
+        let mut source_order = 0usize;
+
+        for rule in rules {
+            let specificity = matching_specificity(document, id, rule);
+
+            for declaration in &rule.declarations {
+                if let Some(specificity) = specificity {
+                    consider_declaration(&mut winners, declaration, specificity, source_order);
+                }
+
+                source_order += 1;
+            }
+        }
+
+        if let Some(inline_style) = attribute_value(document, id, "style") {
+            let inline_specificity = Specificity([1, 0, 0, 0]);
+
+            for declaration in parse_declarations(inline_style) {
+                consider_declaration(&mut winners, &declaration, inline_specificity, source_order);
+
+                source_order += 1;
+            }
+        }
+
+        let visibility_winner = winners.remove("visibility");
+        let visibility = match visibility_winner {
+            Some(winner) => match winner.value.trim().to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => inherited_visibility.to_owned(),
+                "initial" => "visible".to_owned(),
+                _ => winner.value,
+            },
+            None => inherited_visibility.to_owned(),
+        };
+
+        style.values.insert("visibility".to_owned(), visibility);
+
+        // CSS display is not inherited. The default below represents a
+        // small HTML user-agent stylesheet, not CSS property inheritance.
+        let initial_display = default_display(document, id);
+        let display_winner = winners.remove("display");
+
+        let display = match display_winner {
+            Some(winner) => match winner.value.trim().to_ascii_lowercase().as_str() {
+                "inherit" => inherited_display
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "inline".to_owned()),
+
+                // display is non-inherited; initial and unset therefore
+                // resolve to its initial value, inline.
+                "initial" | "unset" => "inline".to_owned(),
+
+                _ => winner.value,
+            },
+
+            None => initial_display,
+        };
+
+        style.values.insert("display".to_owned(), display.clone());
+        display_for_children = Some(display);
+
+        for (property, winner) in winners {
+            style.values.insert(property, winner.value);
+        }
+    }
+
+    output.entries.insert(id, style.clone());
+
+    let child_visibility = style.visibility().to_owned();
+
+    for child in node.children() {
+        compute_node(
+            document,
+            *child,
+            &child_visibility,
+            display_for_children.as_deref(),
+            rules,
+            output,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use katz_dom::{Attribute, Document};
+
+    fn append(
+        document: &mut Document,
+        parent: NodeId,
+        tag: &str,
+        attributes: Vec<Attribute>,
+    ) -> NodeId {
+        let id = document.create_element(tag, attributes);
+        document
+            .insert_node_before(parent, id, None)
+            .expect("DOM append should succeed");
+        id
+    }
+
+    fn set_style_text(document: &mut Document, parent: NodeId, css: &str) {
+        let style = append(document, parent, "style", Vec::new());
+        let text = document.create_text(css);
+        document
+            .insert_node_before(style, text, None)
+            .expect("style text should be inserted");
+    }
+
+    #[test]
+    fn parses_rules_declarations_and_important_flags() {
+        let sheet = Stylesheet::parse(
+            r#"
+                /* comment */
+                p, .note {
+                    display: none;
+                    color: rgb(1, 2, 3);
+                    visibility: hidden !important;
+                }
+            "#,
+        );
+
+        assert_eq!(sheet.rule_count(), 1);
+        let declarations = &sheet.rules[0].declarations;
+        assert_eq!(declarations.len(), 3);
+        assert_eq!(declarations[0].property, "display");
+        assert_eq!(declarations[0].value, "none");
+        assert!(!declarations[0].important);
+        assert_eq!(declarations[2].property, "visibility");
+        assert!(declarations[2].important);
+    }
+
+    #[test]
+    fn applies_selector_specificity_child_and_descendant_matching() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let main = append(
+            &mut document,
+            body,
+            "main",
+            vec![Attribute::new("class", "layout")],
+        );
+        let paragraph = append(
+            &mut document,
+            main,
+            "p",
+            vec![
+                Attribute::new("id", "target"),
+                Attribute::new("class", "note"),
+                Attribute::new("data-kind", "summary"),
+            ],
+        );
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                p { display: none; }
+                main .note { display: block; }
+                main.layout > p.note[data-kind="summary"] { visibility: hidden; }
+                #target { display: inline-block; }
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+        let computed = styles.get(paragraph).unwrap();
+
+        assert_eq!(computed.display(), Some("inline-block"));
+        assert_eq!(computed.visibility(), "hidden");
+        assert!(!styles.is_visible(&document, paragraph));
+    }
+
+    #[test]
+    fn important_declarations_override_normal_inline_styles() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![
+                Attribute::new("id", "target"),
+                Attribute::new("style", "display: none"),
+            ],
+        );
+
+        set_style_text(
+            &mut document,
+            body,
+            "#target { display: block !important; }",
+        );
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.get(paragraph).unwrap().display(), Some("block"));
+        assert!(styles.is_visible(&document, paragraph));
+    }
+
+    #[test]
+    fn visibility_inherits_but_descendants_can_override_it() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let parent = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("class", "parent")],
+        );
+        let child = append(
+            &mut document,
+            parent,
+            "span",
+            vec![Attribute::new("class", "child")],
+        );
+
+        set_style_text(
+            &mut document,
+            body,
+            ".parent { visibility: hidden; } .child { visibility: visible; }",
+        );
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.get(parent).unwrap().visibility(), "hidden");
+        assert_eq!(styles.get(child).unwrap().visibility(), "visible");
+        assert!(!styles.is_visible(&document, parent));
+        assert!(styles.is_visible(&document, child));
+    }
+
+    #[test]
+    fn display_none_on_an_ancestor_hides_descendants() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let parent = append(
+            &mut document,
+            body,
+            "section",
+            vec![Attribute::new("class", "hidden-parent")],
+        );
+        let child = append(&mut document, parent, "p", Vec::new());
+
+        set_style_text(
+            &mut document,
+            body,
+            ".hidden-parent { display: none; } p { display: block; }",
+        );
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.get(parent).unwrap().display(), Some("none"));
+        assert_eq!(styles.get(child).unwrap().display(), Some("block"));
+        assert!(!styles.is_visible(&document, child));
+    }
+
+    #[test]
+    fn display_does_not_inherit_and_html_elements_have_default_displays() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let parent = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("class", "parent")],
+        );
+        let child = append(&mut document, parent, "span", Vec::new());
+        let paragraph = append(&mut document, body, "p", Vec::new());
+
+        set_style_text(&mut document, body, ".parent { display: flex; }");
+
+        let styles = compute_styles(&document);
+
+        assert_eq!(styles.get(parent).unwrap().display(), Some("flex"));
+        assert_eq!(styles.get(child).unwrap().display(), Some("inline"));
+        assert_eq!(styles.get(paragraph).unwrap().display(), Some("block"));
+    }
+
+    #[test]
+    fn later_declarations_in_the_same_rule_win() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("class", "target")],
+        );
+
+        set_style_text(
+            &mut document,
+            body,
+            ".target { display: none; display: block; }",
+        );
+
+        let styles = compute_styles(&document);
+
+        assert_eq!(styles.get(paragraph).unwrap().display(), Some("block"));
+        assert!(styles.is_visible(&document, paragraph));
+    }
+
+    #[test]
+    fn author_css_can_override_the_hidden_attribute_default() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(&mut document, body, "p", vec![Attribute::new("hidden", "")]);
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.get(paragraph).unwrap().display(), Some("none"));
+        assert!(!styles.is_displayed(&document, paragraph));
+
+        set_style_text(&mut document, body, "[hidden] { display: block; }");
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.get(paragraph).unwrap().display(), Some("block"));
+        assert!(styles.is_displayed(&document, paragraph));
+    }
+
+    #[test]
+    fn structural_pseudo_classes_match_element_children() {
+        let mut document = Document::new();
+        let root = document.root();
+        let html = append(&mut document, root, "html", Vec::new());
+        let body = append(&mut document, html, "body", Vec::new());
+        let list = append(&mut document, body, "ul", Vec::new());
+
+        let first = append(&mut document, list, "li", Vec::new());
+        let second = append(&mut document, list, "li", Vec::new());
+        let third = append(&mut document, list, "li", Vec::new());
+        let fourth = append(&mut document, list, "li", Vec::new());
+
+        let empty = append(&mut document, body, "div", Vec::new());
+        let comment = document.create_comment("comments do not make :empty false");
+        document.insert_node_before(empty, comment, None).unwrap();
+
+        let only_parent = append(&mut document, body, "section", Vec::new());
+        let only_child = append(&mut document, only_parent, "p", Vec::new());
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                :root { --root-match: yes; }
+                li:first-child { --first: yes; }
+                li:last-child { --last: yes; }
+                li:nth-child(2n + 1) { --odd: yes; }
+                li:nth-child(even) { --even: yes; }
+                li:nth-last-child(2) { --second-from-end: yes; }
+                li:first-child + li { --adjacent: yes; }
+                li:first-child ~ li { --following: yes; }
+                div:empty { --empty: yes; }
+                p:only-child { --only: yes; }
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+
+        assert_eq!(styles.get(html).unwrap().get("--root-match"), Some("yes"));
+        assert_eq!(styles.get(first).unwrap().get("--first"), Some("yes"));
+        assert_eq!(styles.get(first).unwrap().get("--odd"), Some("yes"));
+        assert_eq!(styles.get(second).unwrap().get("--even"), Some("yes"));
+        assert_eq!(styles.get(second).unwrap().get("--adjacent"), Some("yes"));
+        assert_eq!(styles.get(third).unwrap().get("--adjacent"), None);
+        assert_eq!(styles.get(second).unwrap().get("--following"), Some("yes"));
+        assert_eq!(styles.get(third).unwrap().get("--following"), Some("yes"));
+        assert_eq!(styles.get(fourth).unwrap().get("--following"), Some("yes"));
+        assert_eq!(
+            styles.get(third).unwrap().get("--second-from-end"),
+            Some("yes")
+        );
+        assert_eq!(styles.get(fourth).unwrap().get("--last"), Some("yes"));
+        assert_eq!(styles.get(empty).unwrap().get("--empty"), Some("yes"));
+        assert_eq!(styles.get(only_child).unwrap().get("--only"), Some("yes"));
+    }
+
+    #[test]
+    fn not_pseudo_class_matches_and_uses_argument_specificity() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+
+        let ordinary = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("class", "item")],
+        );
+        let muted = append(
+            &mut document,
+            body,
+            "div",
+            vec![Attribute::new("class", "item muted")],
+        );
+        let special = append(
+            &mut document,
+            body,
+            "div",
+            vec![
+                Attribute::new("class", "item"),
+                Attribute::new("id", "special"),
+            ],
+        );
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                div { --winner: type; }
+                .item { --winner: class; }
+                div:not(.muted) { --winner: not-muted; }
+                div:not(#special) { --winner: not-id; }
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+
+        assert_eq!(
+            styles.get(ordinary).unwrap().get("--winner"),
+            Some("not-id")
+        );
+        assert_eq!(styles.get(muted).unwrap().get("--winner"), Some("not-id"));
+        assert_eq!(
+            styles.get(special).unwrap().get("--winner"),
+            Some("not-muted")
+        );
+
+        let mut cursor = 0;
+        let parsed = parse_compound_selector(b"div:not(#special)", &mut cursor).unwrap();
+
+        assert_eq!(compound_specificity(&parsed), Specificity([0, 1, 0, 1]));
+    }
+
+    #[test]
+    fn inline_important_style_wins_over_author_important_rule() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "display: none !important")],
+        );
+
+        set_style_text(&mut document, body, "p { display: block !important; }");
+
+        let styles = compute_styles(&document);
+        assert_eq!(styles.get(paragraph).unwrap().display(), Some("none"));
+        assert!(!styles.is_visible(&document, paragraph));
+    }
+}

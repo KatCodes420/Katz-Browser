@@ -721,6 +721,7 @@ name = "katz-browser"
 version = "0.1.0"
 dependencies = [
  "katz-core",
+ "katz-css",
  "katz-dom",
  "katz-net",
  "url",
@@ -737,6 +738,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "url",
+]
+
+[[package]]
+name = "katz-css"
+version = "0.1.0"
+dependencies = [
+ "katz-dom",
 ]
 
 [[package]]

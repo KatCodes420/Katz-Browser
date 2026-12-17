@@ -9,9 +9,12 @@
 use std::{fmt, rc::Rc};
 
 use katz_core::{
-    JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport, ScriptResourceError,
-    ScriptResourceLoader,
+    JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
+    ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
+    ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode,
 };
+use katz_css::{ComputedStyles, compute_styles_with_external_stylesheets};
+use katz_dom::{Document, ElementNamespace, NodeId};
 use katz_net::KatzNetworkLoader;
 use url::Url;
 
@@ -81,6 +84,18 @@ pub struct NavigationReport {
     /// Scripts encountered and executed while parsing this document.
     pub scripts: ScriptExecutionReport,
 }
+
+/// Summary of external stylesheet loading performed for a document.
+#[derive(Debug, Default)]
+pub struct StylesheetLoadReport {
+    pub discovered: usize,
+    pub loaded: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Maximum response body size accepted for one external stylesheet.
+const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
 
 /// One browser page and its isolated network/storage context.
 ///
@@ -163,6 +178,83 @@ impl KatzBrowserSession {
         })
     }
 
+    /// Fetch linked stylesheets and compute the document's current styles.
+    ///
+    /// Dynamically inserted and modified links are observed each time this
+    /// method is called. Failed or unsupported sheets are skipped and
+    /// reported; they do not fail document navigation.
+    pub fn computed_styles(&self) -> Result<(ComputedStyles, StylesheetLoadReport), BrowserError> {
+        let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
+        let document = runtime.document();
+
+        let document_url = self
+            .current_url
+            .as_deref()
+            .ok_or(BrowserError::NoDocument)
+            .and_then(|value| {
+                Url::parse(value).map_err(|error| BrowserError::InvalidUrl(error.to_string()))
+            })?;
+
+        let base_url = document_base_url(&document, &document_url);
+        let origin = document_url.origin().ascii_serialization();
+        let links = collect_linked_stylesheets(&document);
+
+        let mut report = StylesheetLoadReport {
+            discovered: links.len(),
+            ..StylesheetLoadReport::default()
+        };
+        let mut external_stylesheets = Vec::new();
+
+        for link in links {
+            let options = match link.crossorigin.as_deref() {
+                Some(value) if value.eq_ignore_ascii_case("use-credentials") => {
+                    ScriptResourceFetchOptions {
+                        mode: ScriptResourceRequestMode::Cors,
+                        credentials_mode: ScriptResourceCredentialsMode::Include,
+                    }
+                }
+                Some(value) if value.is_empty() || value.eq_ignore_ascii_case("anonymous") => {
+                    ScriptResourceFetchOptions {
+                        mode: ScriptResourceRequestMode::Cors,
+                        credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                    }
+                }
+                _ => ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::NoCors,
+                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                },
+            };
+
+            let request = ScriptResourceRequest {
+                src: link.href.clone(),
+                origin: origin.clone(),
+                base_url: Some(base_url.as_str().to_owned()),
+                max_bytes: MAX_STYLESHEET_BYTES,
+            };
+
+            match self.network.load_with_options(&request, &options) {
+                Ok(fetched) => {
+                    if let Err(reason) = validate_css_response(&fetched.response.content_type) {
+                        report.skipped += 1;
+                        report.errors.push(format!("{}: {reason}", link.href));
+                        continue;
+                    }
+
+                    external_stylesheets.push((link.node_id, fetched.response.body));
+                    report.loaded += 1;
+                }
+                Err(error) => {
+                    report.skipped += 1;
+                    report.errors.push(format!("{}: {error:?}", link.href));
+                }
+            }
+        }
+
+        let styles = compute_styles_with_external_stylesheets(&document, &external_stylesheets);
+
+        Ok((styles, report))
+    }
+
     /// URL of the active document, including any redirects.
     pub fn current_url(&self) -> Option<&str> {
         self.current_url.as_deref()
@@ -205,6 +297,134 @@ impl KatzBrowserSession {
             .map(|runtime| runtime.take_dynamic_script_report())
             .unwrap_or_default()
     }
+}
+
+struct LinkedStylesheet {
+    node_id: NodeId,
+    href: String,
+    crossorigin: Option<String>,
+}
+
+fn html_attribute<'a>(document: &'a Document, id: NodeId, name: &str) -> Option<&'a str> {
+    let element = document.get(id)?.element()?;
+
+    element
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name.eq_ignore_ascii_case(name))
+        .map(|attribute| attribute.value.as_str())
+}
+
+fn collect_linked_stylesheets(document: &Document) -> Vec<LinkedStylesheet> {
+    let mut links = Vec::new();
+    let mut pending = vec![document.root()];
+
+    while let Some(id) = pending.pop() {
+        let Some(node) = document.get(id) else {
+            continue;
+        };
+
+        if let Some(element) = node.element() {
+            if element.namespace == ElementNamespace::Html
+                && element.tag_name.eq_ignore_ascii_case("link")
+            {
+                let rel_is_stylesheet = html_attribute(document, id, "rel")
+                    .unwrap_or("")
+                    .split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("stylesheet"));
+
+                let disabled = html_attribute(document, id, "disabled").is_some();
+                let media = html_attribute(document, id, "media")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+
+                let type_is_css = html_attribute(document, id, "type")
+                    .map(|value| {
+                        let essence = value.split(';').next().unwrap_or("").trim();
+                        essence.is_empty() || essence.eq_ignore_ascii_case("text/css")
+                    })
+                    .unwrap_or(true);
+
+                if rel_is_stylesheet
+                    && !disabled
+                    && type_is_css
+                    && matches!(media.as_str(), "" | "all" | "screen")
+                {
+                    if let Some(href) = html_attribute(document, id, "href")
+                        .map(str::trim)
+                        .filter(|href| !href.is_empty())
+                    {
+                        links.push(LinkedStylesheet {
+                            node_id: id,
+                            href: href.to_owned(),
+                            crossorigin: html_attribute(document, id, "crossorigin")
+                                .map(str::to_owned),
+                        });
+                    }
+                }
+            }
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    links
+}
+
+fn document_base_url(document: &Document, document_url: &Url) -> Url {
+    let mut pending = vec![document.root()];
+
+    while let Some(id) = pending.pop() {
+        let Some(node) = document.get(id) else {
+            continue;
+        };
+
+        if let Some(element) = node.element() {
+            if element.namespace == ElementNamespace::Html
+                && element.tag_name.eq_ignore_ascii_case("base")
+            {
+                if let Some(href) = html_attribute(document, id, "href") {
+                    if let Ok(base) = document_url.join(href.trim()) {
+                        return base;
+                    }
+                }
+            }
+        }
+
+        pending.extend(node.children().iter().rev().copied());
+    }
+
+    document_url.clone()
+}
+
+fn validate_css_response(content_type: &str) -> Result<(), String> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next().unwrap_or_default().trim();
+
+    if !media_type.eq_ignore_ascii_case("text/css") {
+        return Err(format!(
+            "unsupported stylesheet Content-Type: {content_type}"
+        ));
+    }
+
+    for parameter in parts {
+        let Some((name, value)) = parameter.trim().split_once('=') else {
+            continue;
+        };
+
+        if name.trim().eq_ignore_ascii_case("charset") {
+            let charset = value.trim().trim_matches('"').trim_matches(char::from(39));
+
+            if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
+                return Err(format!(
+                    "unsupported stylesheet character encoding: {charset}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_html_response(content_type: &str) -> Result<(), BrowserError> {
@@ -528,5 +748,137 @@ mod tests {
         );
 
         server.join().expect("HTTP test server panicked");
+    }
+}
+
+#[cfg(test)]
+mod external_stylesheet_loading_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(error) => panic!("Could not read test HTTP request: {error}"),
+            }
+        }
+
+        String::from_utf8(request).expect("HTTP request should be UTF-8")
+    }
+
+    fn respond(stream: &mut TcpStream, content_type: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    }
+
+    fn find_id(document: &Document, id: NodeId, wanted: &str) -> Option<NodeId> {
+        let node = document.get(id)?;
+
+        if let Some(element) = node.element() {
+            if element.attributes.iter().any(|attribute| {
+                attribute.name.eq_ignore_ascii_case("id") && attribute.value == wanted
+            }) {
+                return Some(id);
+            }
+        }
+
+        for child in node.children() {
+            if let Some(found) = find_id(document, *child, wanted) {
+                return Some(found);
+            }
+        }
+
+        None
+    }
+
+    #[test]
+    fn fetches_external_stylesheet_and_preserves_cascade_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut served = 0;
+
+            while served < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+
+                        if request.starts_with("GET /theme.css ") {
+                            respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#target { display: none; visibility: hidden; }",
+                            );
+                        } else {
+                            respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/theme.css\"><style>#target { display: block; }</style></head><body><p id=\"target\">external css works</p></body></html>",
+                            );
+                        }
+
+                        served += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            served
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let (styles, report) = session.computed_styles().unwrap();
+        let served = server.join().unwrap();
+
+        assert_eq!(served, 2, "expected document and stylesheet requests");
+        assert_eq!(report.discovered, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.skipped, 0);
+        assert!(report.errors.is_empty());
+
+        let document = session.runtime().unwrap().document();
+        let target = find_id(&document, document.root(), "target").unwrap();
+        let computed = styles.get(target).unwrap();
+
+        assert_eq!(computed.display(), Some("block"));
+        assert_eq!(computed.visibility(), "hidden");
     }
 }

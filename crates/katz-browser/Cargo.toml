@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+katz-css = { path = "../katz-css" }
 katz-core = { path = "../katz-core" }
 katz-dom = { path = "../katz-dom" }
 katz-net = { path = "../katz-net" }
