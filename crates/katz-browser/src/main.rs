@@ -1,16 +1,20 @@
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
-    io, thread,
+    io::{self, IsTerminal, Write},
+    thread,
     time::{Duration, Instant},
 };
 
 use katz_browser::KatzBrowserSession;
 use katz_core::ScriptExecutionReport;
-use katz_css::{ComputedStyles, MediaContext, MediaType};
+use katz_css::{MediaContext, MediaType};
+use katz_layout::{LayoutFragment, LayoutOptions, LayoutTree};
 
 #[cfg(test)]
-use katz_css::compute_styles;
+use katz_css::{ComputedStyles, compute_styles};
+#[cfg(test)]
 use katz_dom::{Document, NodeId, NodeKind};
 
 const DEFAULT_WAIT_MS: u64 = 1_000;
@@ -136,10 +140,25 @@ fn run() -> Result<(), Box<dyn Error>> {
     // One final pump catches completions received at the end of the window.
     pump_session(&mut session);
 
-    let (styles, stylesheet_report) = session.computed_styles_for_media(MediaContext {
+    let layout_width_px = viewport_width_px.unwrap_or(800);
+    if layout_width_px == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--viewport-width must be greater than zero",
+        )
+        .into());
+    }
+
+    let media_context = MediaContext {
         media_type,
-        viewport_width_px,
-    })?;
+        viewport_width_px: Some(layout_width_px),
+    };
+
+    // The first layout discovers visible @font-face resources and schedules
+    // their asynchronous downloads.
+    let (mut layout, stylesheet_report) =
+        session.layout_for_media(LayoutOptions::new(layout_width_px as f32), media_context)?;
+
     eprintln!(
         "Stylesheets: {} discovered, {} loaded, {} skipped",
         stylesheet_report.discovered, stylesheet_report.loaded, stylesheet_report.skipped
@@ -148,13 +167,50 @@ fn run() -> Result<(), Box<dyn Error>> {
         eprintln!("Stylesheet warning: {error}");
     }
 
-    let page_text = session
-        .runtime()
-        .map(|runtime| extract_document_text_with_styles(&runtime.document(), &styles))
-        .unwrap_or_default();
+    let font_report = &stylesheet_report.fonts;
+    eprintln!(
+        "Web fonts: {} discovered, {} loaded, {} cached, {} pending, {} unused, {} skipped",
+        font_report.discovered,
+        font_report.loaded,
+        font_report.cache_hits,
+        font_report.pending,
+        font_report.unused,
+        font_report.skipped
+    );
+    for error in &font_report.errors {
+        eprintln!("Font warning: {error}");
+    }
 
-    if !page_text.is_empty() {
-        println!("{page_text}");
+    // Show the fallback layout immediately in an interactive terminal.
+    // Replacements are drawn as soon as asynchronous fonts become usable.
+    // Redirected output remains plain text and receives only the final page.
+    let live_terminal = io::stdout().is_terminal();
+
+    if live_terminal {
+        write_layout_to_terminal(&layout, false)?;
+    }
+
+    if font_report.pending > 0 {
+        wait_for_web_fonts(
+            &session,
+            &mut layout,
+            font_report.pending,
+            wait_ms,
+            live_terminal,
+        )?;
+    }
+
+    eprintln!(
+        "Layout: {} text fragments, {:.1}px document height",
+        layout.fragments().len(),
+        layout.document_height
+    );
+
+    if !live_terminal {
+        let page_text = render_layout_text(&layout);
+        if !page_text.is_empty() {
+            println!("{page_text}");
+        }
     }
 
     Ok(())
@@ -166,6 +222,7 @@ fn extract_document_text(document: &Document) -> String {
     extract_document_text_with_styles(document, &styles)
 }
 
+#[cfg(test)]
 fn extract_document_text_with_styles(document: &Document, styles: &ComputedStyles) -> String {
     let Some(body_id) = find_body(document, document.root()) else {
         return String::new();
@@ -184,6 +241,7 @@ fn extract_document_text_with_styles(document: &Document, styles: &ComputedStyle
         )
 }
 
+#[cfg(test)]
 fn find_body(document: &Document, id: NodeId) -> Option<NodeId> {
     let node = document.get(id)?;
 
@@ -202,6 +260,7 @@ fn find_body(document: &Document, id: NodeId) -> Option<NodeId> {
     None
 }
 
+#[cfg(test)]
 fn append_visible_text(
     document: &Document,
     id: NodeId,
@@ -335,6 +394,164 @@ fn pump_session(session: &mut KatzBrowserSession) {
     }
 }
 
+/// Wait for pending web fonts while installing every replacement layout.
+fn wait_for_web_fonts(
+    session: &KatzBrowserSession,
+    layout: &mut LayoutTree,
+    pending_faces: usize,
+    wait_ms: u64,
+    live_terminal: bool,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut remaining = pending_faces;
+
+    loop {
+        let completion = session.process_async_font_completions();
+        remaining = remaining.saturating_sub(completion.completed);
+
+        if completion.completed > 0 {
+            eprintln!(
+                "Web fonts completed: {}, loaded: {}, failed: {}, pending faces: {}",
+                completion.completed, completion.loaded, completion.failed, remaining
+            );
+        }
+
+        for error in &completion.errors {
+            eprintln!("Font loading error: {error}");
+        }
+
+        for error in &completion.reflow_errors {
+            eprintln!("Font reflow error: {error}");
+        }
+
+        if completion.reflowed {
+            match session.take_reflowed_layout() {
+                Some(reflowed) => {
+                    *layout = reflowed.layout;
+                    eprintln!(
+                        "Layout refreshed after web-font completion: {} fragments, {:.1}px document height",
+                        layout.fragments().len(),
+                        layout.document_height
+                    );
+
+                    if live_terminal {
+                        write_layout_to_terminal(layout, true)?;
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "Warning: font completion reported a reflow, but no replacement layout was available"
+                    );
+                }
+            }
+        }
+
+        if remaining == 0 || Instant::now() >= deadline {
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    Ok(())
+}
+
+/// Draw the current layout to standard output.
+fn write_layout_to_terminal(layout: &LayoutTree, clear_screen: bool) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    write_layout_to_writer(layout, clear_screen, &mut output)
+}
+
+/// Shared output implementation, also used to test redraw behavior.
+fn write_layout_to_writer<W: Write>(
+    layout: &LayoutTree,
+    clear_screen: bool,
+    output: &mut W,
+) -> io::Result<()> {
+    if clear_screen {
+        output.write_all(b"\x1B[2J\x1B[H")?;
+    }
+
+    let rendered = render_layout_text(layout);
+    if !rendered.is_empty() {
+        writeln!(output, "{rendered}")?;
+    }
+
+    output.flush()
+}
+
+/// Render positioned layout fragments as approximate terminal cells.
+///
+/// One terminal column represents eight CSS pixels and one terminal row
+/// represents twenty CSS pixels. This preserves the layout engine's line
+/// breaks and approximate indentation, not graphical font appearance.
+fn render_layout_text(layout: &LayoutTree) -> String {
+    const CELL_WIDTH_PX: f32 = 8.0;
+    const ROW_HEIGHT_PX: f32 = 20.0;
+    const MAX_BLANK_ROWS: usize = 100;
+
+    let mut rows: BTreeMap<usize, Vec<&LayoutFragment>> = BTreeMap::new();
+
+    for fragment in layout.fragments() {
+        if !fragment.rect.x.is_finite() || !fragment.rect.y.is_finite() {
+            continue;
+        }
+
+        let row = (fragment.rect.y.max(0.0) / ROW_HEIGHT_PX).round() as usize;
+        rows.entry(row).or_default().push(fragment);
+    }
+
+    let mut output_lines = Vec::new();
+    let mut previous_row: Option<usize> = None;
+
+    for (row, mut fragments) in rows {
+        if let Some(previous) = previous_row {
+            let blank_rows = row.saturating_sub(previous).saturating_sub(1);
+            output_lines.extend(std::iter::repeat_n(
+                String::new(),
+                blank_rows.min(MAX_BLANK_ROWS),
+            ));
+        }
+
+        fragments.sort_by(|left, right| left.rect.x.total_cmp(&right.rect.x));
+
+        let mut line = String::new();
+        let mut previous_right: Option<f32> = None;
+
+        for fragment in fragments {
+            if fragment.text.is_empty() {
+                continue;
+            }
+
+            let spaces = match previous_right {
+                Some(right) => {
+                    let gap = (fragment.rect.x - right).max(0.0);
+                    if gap < 1.0 {
+                        0
+                    } else {
+                        (gap / CELL_WIDTH_PX).ceil() as usize
+                    }
+                }
+                None => (fragment.rect.x.max(0.0) / CELL_WIDTH_PX).round() as usize,
+            };
+
+            line.extend(std::iter::repeat_n(' ', spaces.min(256)));
+            line.push_str(&fragment.text);
+            previous_right = Some(fragment.rect.x + fragment.rect.width);
+        }
+
+        output_lines.push(line.trim_end().to_owned());
+        previous_row = Some(row);
+    }
+
+    while output_lines.last().is_some_and(String::is_empty) {
+        output_lines.pop();
+    }
+
+    output_lines.join("\n")
+}
+
 fn has_activity(report: &ScriptExecutionReport) -> bool {
     report.discovered > 0 || report.executed > 0 || report.skipped > 0 || !report.errors.is_empty()
 }
@@ -362,16 +579,17 @@ Usage:
 
 Options:
   --media <TYPE>         CSS media type: screen or print (default: screen)
-  --viewport-width <N>   Viewport width in CSS pixels for media queries
-  --wait-ms <N>          Async script completion window in milliseconds (default: 1000, max: 60000)
+  --viewport-width <N>   CSS layout and media-query width in pixels (default: 800)
+  --wait-ms <N>          Async script/font completion window in milliseconds (default: 1000, max: 60000)
   -h, --help     Show this help
 
 Supported documents:
   UTF-8 HTML over HTTP or HTTPS
 
 Output:
-  document.body.textContent is written to standard output.
-  Navigation and script diagnostics are written to standard error."
+  Visible text is rendered using layout fragment positions and line wrapping.
+  Web-font completions can replace the layout before output is written.
+  Navigation, layout, and resource diagnostics are written to standard error."
     );
 }
 
@@ -443,6 +661,43 @@ mod tests {
         assert_eq!(
             extract_document_text(&document),
             "Visible one\nVisible descendant\nVisible two"
+        );
+    }
+
+    #[test]
+    fn terminal_renderer_preserves_layout_wrapping_and_text_order() {
+        let document =
+            KatzEngine::new().parse_html("<html><body><p>alpha beta gamma</p></body></html>");
+        let styles = compute_styles(&document);
+        let layout = katz_layout::layout_document(&document, &styles, LayoutOptions::new(60.0));
+
+        let rendered = render_layout_text(&layout);
+        let words = rendered.split_whitespace().collect::<Vec<_>>();
+
+        assert_eq!(words, vec!["alpha", "beta", "gamma"]);
+        assert!(
+            rendered.lines().count() >= 2,
+            "a narrow viewport should preserve layout line wrapping: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_redraw_clears_screen_before_printing_replacement_layout() {
+        let document = KatzEngine::new().parse_html("<html><body><p>font ready</p></body></html>");
+        let styles = compute_styles(&document);
+        let layout = katz_layout::layout_document(&document, &styles, LayoutOptions::new(400.0));
+
+        let mut output = Vec::new();
+        write_layout_to_writer(&layout, true, &mut output).unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.starts_with("\x1B[2J\x1B[H"),
+            "redraw should clear and home the terminal cursor"
+        );
+        assert!(
+            output.contains("font ready"),
+            "redraw should print the replacement layout"
         );
     }
 
