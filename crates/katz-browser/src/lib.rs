@@ -756,7 +756,11 @@ impl KatzBrowserSession {
     /// Fetch and validate the applicable CSS @font-face resources.
     ///
     /// Font failures are recorded independently and never abort page layout.
-    fn load_font_faces(&self, styles: &ComputedStyles) -> (Vec<LoadedFontFace>, FontLoadReport) {
+    fn load_font_faces(
+        &self,
+        styles: &ComputedStyles,
+        discovery_layout: &LayoutTree,
+    ) -> (Vec<LoadedFontFace>, FontLoadReport) {
         // Drain ready responses before looking at the cache or scheduling more
         // work. This keeps all font decoding on the session owner thread.
         let _ = self.process_async_font_completions();
@@ -788,7 +792,8 @@ impl KatzBrowserSession {
         let document = runtime.document();
         let page_base_url = document_base_url(&document, &document_url);
         let origin = document_url.origin().ascii_serialization();
-        let required_faces = collect_required_font_face_indices(&document, styles);
+        let required_faces =
+            collect_required_font_face_indices(&document, styles, discovery_layout);
 
         for (rule_index, rule) in declarations.iter().take(MAX_FONT_FACES).enumerate() {
             if !required_faces.contains(&rule_index) {
@@ -1032,11 +1037,11 @@ impl KatzBrowserSession {
         media_context: MediaContext,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
-        let (fonts, font_report) = self.load_font_faces(&styles);
-        report.fonts = font_report;
-
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
+        let discovery_layout = layout_document_with_fonts(&document, &styles, options, &[], None);
+        let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
+        report.fonts = font_report;
         let layout = layout_document_with_fonts(&document, &styles, options, &fonts, None);
         Ok((layout, report))
     }
@@ -1058,11 +1063,12 @@ impl KatzBrowserSession {
         font: &FontFace,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
-        let (fonts, font_report) = self.load_font_faces(&styles);
-        report.fonts = font_report;
-
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
+        let discovery_layout =
+            layout_document_with_fonts(&document, &styles, options, &[], Some(font));
+        let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
+        report.fonts = font_report;
         let layout = layout_document_with_fonts(&document, &styles, options, &fonts, Some(font));
         Ok((layout, report))
     }
@@ -1348,6 +1354,32 @@ fn inherited_font_property(
     None
 }
 
+/// Text nodes with fragments in the viewport or a one-viewport prefetch band.
+///
+/// Fragment coordinates remain document-relative. The prefetch band extends
+/// one viewport above and below the current viewport so nearby scrolling does
+/// not have to wait for a new font request to begin.
+fn font_prefetch_text_nodes(layout: &LayoutTree) -> HashSet<NodeId> {
+    let viewport = layout.viewport;
+    let prefetch_distance = viewport.height.max(0.0);
+    let prefetch_top = (viewport.y - prefetch_distance).max(0.0);
+    let prefetch_bottom =
+        (viewport.bottom() + prefetch_distance).min(layout.document_height.max(0.0));
+
+    layout
+        .fragments()
+        .iter()
+        .filter(|fragment| {
+            !fragment.text.is_empty()
+                && fragment.rect.y.is_finite()
+                && fragment.rect.height.is_finite()
+                && fragment.rect.bottom() >= prefetch_top
+                && fragment.rect.y <= prefetch_bottom
+        })
+        .map(|fragment| fragment.node_id)
+        .collect()
+}
+
 /// Find all @font-face declarations that may provide visible text.
 ///
 /// All valid matching faces are retained in the loaded set. The layout engine
@@ -1355,8 +1387,10 @@ fn inherited_font_property(
 fn collect_required_font_face_indices(
     document: &Document,
     styles: &ComputedStyles,
+    layout: &LayoutTree,
 ) -> HashSet<usize> {
     let declarations = styles.font_faces();
+    let required_text_nodes = font_prefetch_text_nodes(layout);
     let mut visible_uses: HashMap<VisibleFontUse, HashSet<char>> = HashMap::new();
     let mut total_unique_characters = 0usize;
     let mut pending_nodes = vec![document.root()];
@@ -1367,7 +1401,10 @@ fn collect_required_font_face_indices(
         };
 
         if let NodeKind::Text(text) = node.kind() {
-            if !text.is_empty() && styles.is_visible(document, id) {
+            if required_text_nodes.contains(&id)
+                && !text.is_empty()
+                && styles.is_visible(document, id)
+            {
                 if let Some(family_value) =
                     inherited_font_property(document, styles, id, "font-family")
                 {
@@ -2205,6 +2242,202 @@ mod external_stylesheet_loading_tests {
 
         assert_eq!(computed.display(), Some("block"));
         assert_eq!(computed.visibility(), "hidden");
+    }
+
+    #[test]
+    fn browser_defers_offscreen_fonts_until_scrolled_into_prefetch_range() {
+        use std::path::Path;
+
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        ];
+
+        let Some(font_path) = candidates
+            .iter()
+            .copied()
+            .find(|candidate| Path::new(candidate).exists())
+        else {
+            eprintln!("No installed test font; skipping viewport font assertions.");
+            return;
+        };
+
+        let font_bytes = std::fs::read(font_path).expect("test font should be readable");
+        let filler = "spacer ".repeat(400);
+        let html = format!(
+            r#"<!doctype html><html><head>
+                <link rel="stylesheet" href="/assets/css/site.css">
+            </head><body>
+                <p id="top-target">top</p>
+                <p id="spacer">{filler}</p>
+                <p id="far-target">far</p>
+                <p id="hidden-target" style="display: none; font-family: 'Hidden Remote'">hidden</p>
+            </body></html>"#
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 7 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/pages/index.html" => {
+                                respond(&mut stream, "text/html; charset=utf-8", &html)
+                            }
+                            "/assets/css/site.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                r#"
+                                    @font-face {
+                                        font-family: "Top Remote";
+                                        src: url("../fonts/top.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
+                                    @font-face {
+                                        font-family: "Far Remote";
+                                        src: url("../fonts/far.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
+                                    @font-face {
+                                        font-family: "Unused Remote";
+                                        src: url("../fonts/unused.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
+                                    @font-face {
+                                        font-family: "Hidden Remote";
+                                        src: url("../fonts/hidden.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
+                                    #top-target { font-family: "Top Remote"; }
+                                    #far-target { font-family: "Far Remote"; }
+                                "#,
+                            ),
+                            "/assets/fonts/top.ttf" | "/assets/fonts/far.ttf" => {
+                                respond_bytes(&mut stream, "font/ttf", &font_bytes)
+                            }
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Viewport font test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/pages/index.html"))
+            .unwrap();
+
+        let initial_options = LayoutOptions::new(400.0).with_viewport_height(100.0);
+        let (_initial_layout, initial_report) = session.layout(initial_options).unwrap();
+        assert_eq!(initial_report.fonts.discovered, 4);
+        assert_eq!(initial_report.fonts.pending, 1);
+        assert_eq!(initial_report.fonts.unused, 3);
+
+        let wait_for_font = |session: &mut KatzBrowserSession| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let completion = session.process_async_font_completions();
+                if completion.completed > 0 {
+                    assert_eq!(completion.failed, 0);
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the expected asynchronous font response did not complete"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        wait_for_font(&mut session);
+
+        let (top_layout, top_report) = session.layout(initial_options).unwrap();
+        assert_eq!(top_report.fonts.cache_hits, 1);
+        assert_eq!(top_report.fonts.pending, 0);
+        assert_eq!(top_report.fonts.unused, 3);
+
+        let far_y = {
+            let document = session.runtime().unwrap().document();
+            let far_element = find_id(&document, document.root(), "far-target").unwrap();
+            let far_text = document.get(far_element).unwrap().children()[0];
+
+            top_layout
+                .fragments()
+                .iter()
+                .find(|fragment| fragment.node_id == far_text && fragment.text == "far")
+                .expect("far text should have a layout fragment")
+                .rect
+                .y
+        };
+        assert!(
+            far_y > 200.0,
+            "far target should begin outside the initial viewport prefetch region; y={far_y}"
+        );
+
+        let scroll_y = (far_y - 50.0)
+            .max(0.0)
+            .min((top_layout.document_height - 100.0).max(0.0));
+        let scrolled_options = LayoutOptions::new(400.0)
+            .with_viewport_height(100.0)
+            .with_scroll_offset(scroll_y);
+        let (scrolled_pending_layout, scrolled_pending_report) =
+            session.layout(scrolled_options).unwrap();
+        assert!((scrolled_pending_layout.viewport.y - scroll_y).abs() < 0.01);
+        assert_eq!(scrolled_pending_report.fonts.pending, 1);
+        assert_eq!(scrolled_pending_report.fonts.unused, 3);
+
+        wait_for_font(&mut session);
+
+        let (scrolled_layout, scrolled_report) = session.layout(scrolled_options).unwrap();
+        assert!((scrolled_layout.viewport.y - scroll_y).abs() < 0.01);
+        assert_eq!(scrolled_report.fonts.cache_hits, 1);
+        assert_eq!(scrolled_report.fonts.pending, 0);
+        assert_eq!(scrolled_report.fonts.unused, 3);
+
+        let requests = server.join().expect("viewport font HTTP server panicked");
+        assert_eq!(
+            requests,
+            vec![
+                "/pages/index.html",
+                "/assets/css/site.css",
+                "/assets/fonts/top.ttf",
+                "/assets/css/site.css",
+                "/assets/css/site.css",
+                "/assets/fonts/far.ttf",
+                "/assets/css/site.css",
+            ],
+            "the far font should only be requested after scrolling near its text"
+        );
     }
 
     #[test]

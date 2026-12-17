@@ -638,6 +638,8 @@ impl Edges {
 pub struct LayoutOptions {
     pub viewport_width_px: f32,
     pub viewport_height_px: Option<f32>,
+    /// Vertical scroll position in document CSS pixels.
+    pub viewport_scroll_y_px: f32,
     pub average_character_width_px: f32,
     pub line_height_px: f32,
     /// Base font size used to resolve font-relative CSS lengths.
@@ -653,6 +655,7 @@ impl LayoutOptions {
         Self {
             viewport_width_px,
             viewport_height_px: None,
+            viewport_scroll_y_px: 0.0,
             average_character_width_px: 8.0,
             line_height_px: 20.0,
             font_size_px: 16.0,
@@ -663,6 +666,19 @@ impl LayoutOptions {
 
     pub fn with_viewport_height(mut self, height_px: f32) -> Self {
         self.viewport_height_px = Some(height_px);
+        self
+    }
+
+    /// Set the vertical scroll offset used for the viewport rectangle.
+    ///
+    /// The offset is clamped to zero here and to the document's maximum scroll
+    /// position after layout has determined the document height.
+    pub fn with_scroll_offset(mut self, scroll_y_px: f32) -> Self {
+        self.viewport_scroll_y_px = if scroll_y_px.is_finite() {
+            scroll_y_px.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -838,11 +854,17 @@ fn layout_document_internal<'a>(
     };
 
     let document_height = builder.layout_children(document.root(), 0.0, 0.0, width);
+    let viewport_y = height
+        .map(|viewport_height| {
+            finite_nonnegative(options.viewport_scroll_y_px, 0.0)
+                .min((document_height - viewport_height).max(0.0))
+        })
+        .unwrap_or(0.0);
 
     LayoutTree {
         viewport: Rect {
             x: 0.0,
-            y: 0.0,
+            y: viewport_y,
             width,
             height: height.unwrap_or(document_height),
         },
