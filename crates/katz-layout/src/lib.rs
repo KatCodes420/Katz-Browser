@@ -298,7 +298,8 @@ pub struct LoadedFontFace {
 type FontMatchRank = (u8, u8, u16, usize);
 type RankedFontFace<'a> = (FontMatchRank, &'a LoadedFontFace);
 
-fn parse_font_family_list(source: &str) -> Vec<String> {
+/// Parse a CSS font-family list while respecting quoted family names.
+pub fn parse_font_family_list(source: &str) -> Vec<String> {
     let mut families = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -455,6 +456,55 @@ fn font_style_match_rank(requested: &str, candidate: &str) -> u8 {
         "oblique" if candidate == "normal" => 2,
         _ => 3,
     }
+}
+
+/// Compute the CSS style and weight matching rank for a font-face candidate.
+///
+/// Lower tuple values are preferred. Invalid font-weight descriptors return
+/// `None`, matching the layout engine's own candidate filtering.
+pub fn font_face_match_rank(
+    requested_weight: &str,
+    requested_style: &str,
+    candidate_weight: &str,
+    candidate_style: &str,
+) -> Option<(u8, u8, u16)> {
+    let candidate_range = css_font_weight_range(candidate_weight)?;
+    let requested_weight = css_font_weight(requested_weight);
+    let requested_style = css_font_style(requested_style);
+    let candidate_style = css_font_style(candidate_style);
+
+    let style_rank = font_style_match_rank(requested_style, candidate_style);
+    let (weight_group, weight_distance) = font_weight_match_rank(requested_weight, candidate_range);
+
+    Some((style_rank, weight_group, weight_distance))
+}
+
+/// Return whether any character belongs to a CSS `unicode-range` descriptor.
+///
+/// The descriptor is parsed once, even when checking many visible characters.
+pub fn font_face_unicode_range_matches_any<I>(descriptor: &str, characters: I) -> bool
+where
+    I: IntoIterator<Item = char>,
+{
+    let ranges: Option<Vec<_>> = descriptor
+        .split(',')
+        .map(parse_unicode_range_token)
+        .collect();
+    let Some(ranges) = ranges else {
+        return false;
+    };
+
+    characters.into_iter().any(|character| {
+        let codepoint = character as u32;
+        ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&codepoint))
+    })
+}
+
+/// Return whether a character belongs to a CSS `unicode-range` descriptor.
+pub fn font_face_unicode_range_contains(descriptor: &str, character: char) -> bool {
+    font_face_unicode_range_matches_any(descriptor, std::iter::once(character))
 }
 
 /// Parse and match CSS Unicode range tokens.

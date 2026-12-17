@@ -24,9 +24,10 @@ use katz_css::{
     ComputedStyles, FontDisplay, MediaContext,
     compute_styles_with_external_stylesheets_and_media_and_bases, media_query_matches,
 };
-use katz_dom::{Document, ElementNamespace, NodeId};
+use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
 use katz_layout::{
-    FontFace, LayoutOptions, LayoutTree, LoadedFontFace, layout_document_with_fonts,
+    FontFace, LayoutOptions, LayoutTree, LoadedFontFace, font_face_match_rank,
+    font_face_unicode_range_matches_any, layout_document_with_fonts, parse_font_family_list,
 };
 use katz_net::{BinaryResourceFetchResponse, KatzNetworkLoader};
 use url::Url;
@@ -109,6 +110,8 @@ pub struct FontLoadReport {
     pub cache_hits: usize,
     /// Font faces whose network requests have not completed yet.
     pub pending: usize,
+    /// Font-face declarations not needed by visible text in this layout.
+    pub unused: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
     /// Current loading state for each processed @font-face declaration.
@@ -121,6 +124,8 @@ pub enum FontFaceLoadState {
     Pending(FontDisplayPhase),
     /// The face's font-display swap period expired; keep using the fallback.
     Expired,
+    /// No visible text currently requires this face.
+    Unused,
     Failed,
 }
 
@@ -164,6 +169,8 @@ fn font_page_total(current: usize, additional: usize) -> Option<usize> {
 }
 /// Maximum number of @font-face declarations processed per layout operation.
 const MAX_FONT_FACES: usize = 64;
+/// Bound distinct visible codepoints considered during font discovery.
+const MAX_FONT_DISCOVERY_CHARACTERS: usize = 65_536;
 
 /// The active phase of an unloaded web font's display timeline.
 ///
@@ -224,22 +231,20 @@ struct FontDisplayUsageKey {
 }
 
 struct PendingFontResource {
-    started_at: Instant,
     reserved_bytes: usize,
-    usages: HashSet<FontDisplayUsageKey>,
+    /// Each face gets its own timer, beginning at its first visible-text use.
+    usages: HashMap<FontDisplayUsageKey, Instant>,
 }
 
-fn expired_font_display_usages(
-    pending: &PendingFontResource,
-    elapsed: Duration,
-) -> Vec<FontDisplayUsageKey> {
+fn expired_font_display_usages(pending: &PendingFontResource) -> Vec<FontDisplayUsageKey> {
     pending
         .usages
         .iter()
-        .filter(|usage| {
-            font_display_phase(usage.font_display, elapsed) == FontDisplayPhase::Failure
+        .filter(|&(usage, started_at)| {
+            font_display_phase(usage.font_display, started_at.elapsed())
+                == FontDisplayPhase::Failure
         })
-        .cloned()
+        .map(|(usage, _)| usage.clone())
         .collect()
 }
 
@@ -589,8 +594,7 @@ impl KatzBrowserSession {
             // the host did not request another layout while it was pending.
             if active_page {
                 if let Some(pending) = pending_resource.as_ref() {
-                    let expired =
-                        expired_font_display_usages(pending, pending.started_at.elapsed());
+                    let expired = expired_font_display_usages(pending);
                     self.expired_font_faces.borrow_mut().extend(expired);
                 }
             }
@@ -784,8 +788,18 @@ impl KatzBrowserSession {
         let document = runtime.document();
         let page_base_url = document_base_url(&document, &document_url);
         let origin = document_url.origin().ascii_serialization();
+        let required_faces = collect_required_font_face_indices(&document, styles);
 
-        for rule in declarations.iter().take(MAX_FONT_FACES) {
+        for (rule_index, rule) in declarations.iter().take(MAX_FONT_FACES).enumerate() {
+            if !required_faces.contains(&rule_index) {
+                report.unused += 1;
+                report.statuses.push(FontFaceLoadStatus {
+                    family: rule.font_family.clone(),
+                    state: FontFaceLoadState::Unused,
+                });
+                continue;
+            }
+
             let candidates = font_source_urls(&rule.src);
             if candidates.is_empty() {
                 report.skipped += 1;
@@ -867,8 +881,11 @@ impl KatzBrowserSession {
                 let existing_phase = {
                     let mut pending = self.pending_fonts.borrow_mut();
                     pending.get_mut(&pending_key).map(|resource| {
-                        resource.usages.insert(display_key.clone());
-                        font_display_phase(rule.font_display, resource.started_at.elapsed())
+                        let started_at = *resource
+                            .usages
+                            .entry(display_key.clone())
+                            .or_insert_with(Instant::now);
+                        font_display_phase(rule.font_display, started_at.elapsed())
                     })
                 };
 
@@ -913,13 +930,12 @@ impl KatzBrowserSession {
                 };
 
                 let started_at = Instant::now();
-                let mut usages = HashSet::new();
-                usages.insert(display_key);
+                let mut usages = HashMap::new();
+                usages.insert(display_key, started_at);
 
                 self.pending_fonts.borrow_mut().insert(
                     pending_key.clone(),
                     PendingFontResource {
-                        started_at,
                         reserved_bytes,
                         usages,
                     },
@@ -1290,6 +1306,137 @@ fn split_css_source_list(source: &str) -> Vec<&str> {
 
     parts.push(source[start..].trim());
     parts
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VisibleFontUse {
+    families: Vec<String>,
+    weight: String,
+    style: String,
+}
+
+/// Resolve inherited font properties using the same ancestor-walking
+/// behavior as the layout engine.
+fn inherited_font_property(
+    document: &Document,
+    styles: &ComputedStyles,
+    id: NodeId,
+    property: &str,
+) -> Option<String> {
+    let mut current = Some(id);
+
+    while let Some(node_id) = current {
+        let node = document.get(node_id)?;
+        let parent = node.parent();
+
+        if node.element().is_some() {
+            if let Some(value) = styles.get(node_id).and_then(|style| style.get(property)) {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "inherit" | "unset" => {
+                        current = parent;
+                        continue;
+                    }
+                    "initial" => return None,
+                    _ => return Some(value.trim().to_owned()),
+                }
+            }
+        }
+
+        current = parent;
+    }
+
+    None
+}
+
+/// Find all @font-face declarations that may provide visible text.
+///
+/// All valid matching faces are retained in the loaded set. The layout engine
+/// applies CSS weight/style ordering and per-glyph fallback when shaping text.
+fn collect_required_font_face_indices(
+    document: &Document,
+    styles: &ComputedStyles,
+) -> HashSet<usize> {
+    let declarations = styles.font_faces();
+    let mut visible_uses: HashMap<VisibleFontUse, HashSet<char>> = HashMap::new();
+    let mut total_unique_characters = 0usize;
+    let mut pending_nodes = vec![document.root()];
+
+    while let Some(id) = pending_nodes.pop() {
+        let Some(node) = document.get(id) else {
+            continue;
+        };
+
+        if let NodeKind::Text(text) = node.kind() {
+            if !text.is_empty() && styles.is_visible(document, id) {
+                if let Some(family_value) =
+                    inherited_font_property(document, styles, id, "font-family")
+                {
+                    let families = parse_font_family_list(&family_value);
+
+                    if !families.is_empty() {
+                        let usage = VisibleFontUse {
+                            families,
+                            weight: inherited_font_property(document, styles, id, "font-weight")
+                                .unwrap_or_else(|| "normal".to_owned()),
+                            style: inherited_font_property(document, styles, id, "font-style")
+                                .unwrap_or_else(|| "normal".to_owned()),
+                        };
+
+                        let characters = visible_uses.entry(usage).or_default();
+
+                        for character in text.chars() {
+                            if characters.contains(&character) {
+                                continue;
+                            }
+
+                            if total_unique_characters >= MAX_FONT_DISCOVERY_CHARACTERS {
+                                break;
+                            }
+
+                            characters.insert(character);
+                            total_unique_characters += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        pending_nodes.extend(node.children().iter().rev().copied());
+    }
+
+    let mut required = HashSet::new();
+
+    for (usage, characters) in visible_uses {
+        for family in &usage.families {
+            for (index, rule) in declarations.iter().take(MAX_FONT_FACES).enumerate() {
+                if !rule.font_family.eq_ignore_ascii_case(family) {
+                    continue;
+                }
+
+                // Keep lower-ranked candidates too: the layout engine may need
+                // them when a preferred face does not contain a particular glyph.
+                if font_face_match_rank(
+                    &usage.weight,
+                    &usage.style,
+                    &rule.font_weight,
+                    &rule.font_style,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+
+                if font_face_unicode_range_matches_any(
+                    &rule.unicode_range,
+                    characters.iter().copied(),
+                ) {
+                    required.insert(index);
+                }
+            }
+        }
+    }
+
+    required
 }
 
 /// Extract URL candidates and skip explicitly unsupported format() entries.
@@ -1928,7 +2075,9 @@ mod external_stylesheet_loading_tests {
 
     #[test]
     fn expired_font_display_is_tracked_per_face_usage() {
-        let mut usages = HashSet::new();
+        let now = Instant::now();
+        let old_started_at = now - Duration::from_secs(4);
+        let mut usages = HashMap::new();
 
         for display in [
             FontDisplay::Auto,
@@ -1937,27 +2086,46 @@ mod external_stylesheet_loading_tests {
             FontDisplay::Fallback,
             FontDisplay::Optional,
         ] {
-            usages.insert(FontDisplayUsageKey {
+            usages.insert(
+                FontDisplayUsageKey {
+                    generation: 7,
+                    resource: (
+                        "https://example.test".to_owned(),
+                        format!("https://example.test/{display:?}.woff2"),
+                    ),
+                    family: format!("{display:?}"),
+                    weight: "400".to_owned(),
+                    style: "normal".to_owned(),
+                    unicode_range: "U+0-10FFFF".to_owned(),
+                    font_display: display,
+                },
+                old_started_at,
+            );
+        }
+
+        // A face that starts using the same resource later gets a fresh timer.
+        usages.insert(
+            FontDisplayUsageKey {
                 generation: 7,
                 resource: (
                     "https://example.test".to_owned(),
-                    format!("https://example.test/{display:?}.woff2"),
+                    "https://example.test/recent.woff2".to_owned(),
                 ),
-                family: format!("{display:?}"),
+                family: "Recent Fallback".to_owned(),
                 weight: "400".to_owned(),
                 style: "normal".to_owned(),
                 unicode_range: "U+0-10FFFF".to_owned(),
-                font_display: display,
-            });
-        }
+                font_display: FontDisplay::Fallback,
+            },
+            now - Duration::from_millis(500),
+        );
 
         let pending = PendingFontResource {
-            started_at: Instant::now(),
             reserved_bytes: MAX_FONT_BYTES,
             usages,
         };
 
-        let expired = expired_font_display_usages(&pending, Duration::from_secs(4));
+        let expired = expired_font_display_usages(&pending);
         let expired_displays = expired
             .iter()
             .map(|usage| usage.font_display)
@@ -1968,6 +2136,12 @@ mod external_stylesheet_loading_tests {
         assert!(!expired_displays.contains(&FontDisplay::Auto));
         assert!(!expired_displays.contains(&FontDisplay::Block));
         assert!(!expired_displays.contains(&FontDisplay::Swap));
+        assert!(
+            !expired
+                .iter()
+                .any(|usage| usage.family == "Recent Fallback"),
+            "a later face use must not inherit another face's elapsed timer"
+        );
     }
 
     #[test]
@@ -2086,6 +2260,7 @@ mod external_stylesheet_loading_tests {
                                         <link rel="stylesheet" href="/assets/css/site.css">
                                     </head><body>
                                         <p id="font-target">iW</p>
+                                        <p id="hidden-font-target" style="display: none; font-family: 'Hidden Remote'">hidden</p>
                                     </body></html>"#,
                             ),
                             "/assets/css/site.css" => respond(
@@ -2098,9 +2273,28 @@ mod external_stylesheet_loading_tests {
                                         font-weight: 400;
                                         font-style: normal;
                                     }
+                                    @font-face {
+                                        font-family: "Katz Remote";
+                                        src: url("../fonts/katz-test.ttf") format("truetype");
+                                        font-weight: 700;
+                                        font-style: normal;
+                                    }
+                                    @font-face {
+                                        font-family: "Unused Remote";
+                                        src: url("../fonts/unused.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
+                                    @font-face {
+                                        font-family: "Hidden Remote";
+                                        src: url("../fonts/hidden.ttf") format("truetype");
+                                        font-weight: 400;
+                                        font-style: normal;
+                                    }
                                     #font-target {
                                         font-family: "Katz Remote";
                                         font-size: 16px;
+                                        font-weight: 400;
                                     }
                                 "#,
                             ),
@@ -2133,9 +2327,10 @@ mod external_stylesheet_loading_tests {
 
         let (_pending_layout, pending_report) = session.layout(LayoutOptions::new(400.0)).unwrap();
 
-        assert_eq!(pending_report.fonts.discovered, 1);
+        assert_eq!(pending_report.fonts.discovered, 4);
         assert_eq!(pending_report.fonts.loaded, 0);
-        assert_eq!(pending_report.fonts.pending, 1);
+        assert_eq!(pending_report.fonts.pending, 2);
+        assert_eq!(pending_report.fonts.unused, 2);
         assert_eq!(pending_report.fonts.skipped, 0);
         assert!(pending_report.fonts.errors.is_empty());
 
@@ -2165,10 +2360,14 @@ mod external_stylesheet_loading_tests {
         assert_eq!(report.skipped, 0);
         assert!(report.errors.is_empty());
 
-        assert_eq!(report.fonts.discovered, 1);
-        assert_eq!(report.fonts.loaded, 1, "the TTF should be accepted");
-        assert_eq!(report.fonts.cache_hits, 1);
+        assert_eq!(report.fonts.discovered, 4);
+        assert_eq!(
+            report.fonts.loaded, 2,
+            "both matching faces should be available"
+        );
+        assert_eq!(report.fonts.cache_hits, 2);
         assert_eq!(report.fonts.pending, 0);
+        assert_eq!(report.fonts.unused, 2);
         assert_eq!(report.fonts.skipped, 0);
         assert!(report.fonts.errors.is_empty());
 
