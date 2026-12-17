@@ -1397,7 +1397,7 @@ mod external_stylesheet_loading_tests {
                             "/index.html" => respond(
                                 &mut stream,
                                 "text/html; charset=utf-8",
-                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail<span id=\"raised\">up</span></p></body></html>",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/inline.css\"></head><body><p id=\"paragraph\"><span id=\"decorated\">hello</span>tail<span id=\"raised\">up</span></p><div id=\"after\">after</div></body></html>",
                             ),
                             "/inline.css" => respond(
                                 &mut stream,
@@ -1479,7 +1479,10 @@ mod external_stylesheet_loading_tests {
         assert_eq!(raised_fragment.rect.y, -6.0);
         assert_eq!(layout.get(raised_id).unwrap().border_box.y, -6.0);
 
-        assert_eq!(layout.get(paragraph_id).unwrap().content_box.height, 20.0);
+        assert_eq!(layout.get(paragraph_id).unwrap().content_box.height, 29.0);
+
+        let after_id = find_id(&document, document.root(), "after").unwrap();
+        assert_eq!(layout.get(after_id).unwrap().border_box.y, 29.0);
 
         let requests = server.join().expect("HTTP test server panicked");
         assert_eq!(

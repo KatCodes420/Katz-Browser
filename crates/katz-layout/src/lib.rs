@@ -188,6 +188,8 @@ pub fn layout_document(
         options: normalized,
         boxes: HashMap::new(),
         fragments: Vec::new(),
+        fragment_line_y: Vec::new(),
+        inline_box_lines: HashMap::new(),
     };
 
     let document_height = builder.layout_children(document.root(), 0.0, 0.0, width);
@@ -212,12 +214,25 @@ struct NormalizedOptions {
     line_height: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InlineBoxLineRects {
+    line_y: f32,
+    content: Rect,
+    padding: Rect,
+    border: Rect,
+    margin: Rect,
+}
+
 struct LayoutBuilder<'a> {
     document: &'a Document,
     styles: &'a ComputedStyles,
     options: NormalizedOptions,
     boxes: HashMap<NodeId, LayoutBox>,
     fragments: Vec<LayoutFragment>,
+    // Original line positions remain stable while vertical alignment changes
+    // fragment coordinates.
+    fragment_line_y: Vec<f32>,
+    inline_box_lines: HashMap<NodeId, Vec<InlineBoxLineRects>>,
 }
 
 impl LayoutBuilder<'_> {
@@ -492,11 +507,16 @@ impl LayoutBuilder<'_> {
             self.options.line_height,
         );
 
+        let mut inline_fragments = Vec::new();
+
         for id in ids {
-            self.layout_inline_node(*id, &mut cursor, 0);
+            inline_fragments.extend(self.layout_inline_node(*id, &mut cursor, 0));
         }
 
-        cursor.height()
+        let base_height = cursor.height();
+        let extra_height = self.expand_inline_lines(&mut inline_fragments, cursor.line_height);
+
+        base_height + extra_height
     }
 
     fn layout_inline_node(
@@ -523,6 +543,12 @@ impl LayoutBuilder<'_> {
                     &mut self.fragments,
                 );
 
+                self.fragment_line_y.extend(
+                    self.fragments[start..]
+                        .iter()
+                        .map(|fragment| fragment.rect.y),
+                );
+
                 let inline_fragments = self.fragments[start..]
                     .iter()
                     .filter(|fragment| fragment.node_id == id)
@@ -537,7 +563,11 @@ impl LayoutBuilder<'_> {
                         .iter()
                         .map(|fragment| fragment.rect)
                         .collect();
-                    self.insert_inline_box(id, "inline", rects);
+                    let line_ys = inline_fragments
+                        .iter()
+                        .map(|fragment| fragment.line_y)
+                        .collect();
+                    self.insert_inline_box(id, "inline", rects, line_ys);
                 }
 
                 inline_fragments
@@ -551,7 +581,8 @@ impl LayoutBuilder<'_> {
                 if element.tag_name.eq_ignore_ascii_case("br") {
                     let line_y = cursor.y;
                     let rect = cursor.hard_break(id, &mut self.fragments);
-                    self.insert_inline_box(id, &display, vec![rect]);
+                    self.fragment_line_y.push(line_y);
+                    self.insert_inline_box(id, &display, vec![rect], vec![line_y]);
                     return vec![InlineFragment { rect, line_y }];
                 }
 
@@ -629,6 +660,111 @@ impl LayoutBuilder<'_> {
             | NodeKind::Comment(_)
             | NodeKind::ProcessingInstruction { .. } => Vec::new(),
         }
+    }
+
+    fn expand_inline_lines(&mut self, fragments: &mut [InlineFragment], line_height: f32) -> f32 {
+        if fragments.is_empty() {
+            return 0.0;
+        }
+
+        debug_assert_eq!(
+            self.fragments.len(),
+            self.fragment_line_y.len(),
+            "every layout fragment must retain its original line position"
+        );
+
+        let mut lines = group_inline_fragments_by_line(fragments);
+        lines.sort_by(|left, right| left.0.total_cmp(&right.0));
+
+        // Use the current approximate baseline: 80% of the nominal line height.
+        // Each line keeps at least its configured nominal ascent and descent.
+        let mut adjustments = Vec::with_capacity(lines.len());
+
+        for (line_y, bounds) in lines {
+            let baseline = line_y + line_height * 0.8;
+            let ascent = (baseline - bounds.y).max(line_height * 0.8);
+            let descent = (bounds.bottom() - baseline).max(line_height * 0.2);
+            let extra = (ascent + descent - line_height).max(0.0);
+
+            adjustments.push((line_y, extra));
+        }
+
+        let mut total_extra = 0.0;
+
+        for (original_line_y, extra) in adjustments {
+            if extra <= 0.001 {
+                continue;
+            }
+
+            // Earlier expansions have already moved this line and everything
+            // below it. The original line key therefore needs the accumulated
+            // previous expansion to find its current position.
+            let current_line_y = original_line_y + total_extra;
+            let next_line_y = current_line_y + line_height;
+
+            // Shift actual text fragments belonging to later lines.
+            for (fragment, line_y) in self
+                .fragments
+                .iter_mut()
+                .zip(self.fragment_line_y.iter_mut())
+            {
+                if *line_y > current_line_y + 0.001 {
+                    fragment.rect.y += extra;
+                    *line_y += extra;
+                }
+            }
+
+            // Shift each saved inline-box layer independently. This preserves
+            // the geometry of wrapped inline boxes across expanded lines.
+            for line_rects in self.inline_box_lines.values_mut() {
+                for line in line_rects {
+                    if line.line_y > current_line_y + 0.001 {
+                        line.content.y += extra;
+                        line.padding.y += extra;
+                        line.border.y += extra;
+                        line.margin.y += extra;
+                        line.line_y += extra;
+                    }
+                }
+            }
+
+            // Block boxes laid out after the current line also move down.
+            // Inline boxes are rebuilt from their per-line records below.
+            let inline_box_lines = &self.inline_box_lines;
+            for (node_id, layout) in &mut self.boxes {
+                if !inline_box_lines.contains_key(node_id)
+                    && layout.margin_box.y >= next_line_y - 0.001
+                {
+                    shift_layout_box_vertically(layout, extra);
+                }
+            }
+
+            // Keep the top-level inline fragments returned by recursive
+            // layout in the same coordinate system as the saved geometry.
+            for fragment in fragments.iter_mut() {
+                if fragment.line_y > current_line_y + 0.001 {
+                    fragment.rect.y += extra;
+                    fragment.line_y += extra;
+                }
+            }
+
+            // Recompute aggregate boxes after shifting individual fragments.
+            let updates = self
+                .inline_box_lines
+                .iter()
+                .map(|(node_id, line_rects)| (*node_id, line_rects.clone()))
+                .collect::<Vec<_>>();
+
+            for (node_id, line_rects) in updates {
+                if let Some(layout) = self.boxes.get_mut(&node_id) {
+                    refresh_inline_layout_box(layout, &line_rects);
+                }
+            }
+
+            total_extra += extra;
+        }
+
+        total_extra
     }
 
     fn vertical_align_value_for_node(&self, id: NodeId) -> String {
@@ -751,6 +887,15 @@ impl LayoutBuilder<'_> {
         // Keep every already-created descendant LayoutBox in sync with its
         // shifted text and inline fragments.
         for descendant_id in descendants {
+            if let Some(lines) = self.inline_box_lines.get_mut(&descendant_id) {
+                for line in lines {
+                    line.content.y += offset;
+                    line.padding.y += offset;
+                    line.border.y += offset;
+                    line.margin.y += offset;
+                }
+            }
+
             if let Some(layout) = self.boxes.get_mut(&descendant_id) {
                 shift_layout_box_vertically(layout, offset);
             }
@@ -777,6 +922,7 @@ impl LayoutBuilder<'_> {
         let mut border_rects = Vec::with_capacity(lines.len());
         let mut margin_rects = Vec::with_capacity(lines.len());
         let mut output_fragments = Vec::with_capacity(lines.len());
+        let mut line_rects = Vec::with_capacity(lines.len());
 
         for (index, (line_y, content)) in lines.iter().enumerate() {
             let first_line = index == 0;
@@ -818,6 +964,13 @@ impl LayoutBuilder<'_> {
             padding_rects.push(padding_box);
             border_rects.push(border_box);
             margin_rects.push(margin_box);
+            line_rects.push(InlineBoxLineRects {
+                line_y: *line_y,
+                content: *content,
+                padding: padding_box,
+                border: border_box,
+                margin: margin_box,
+            });
             output_fragments.push(InlineFragment {
                 rect: border_box,
                 line_y: *line_y,
@@ -863,13 +1016,25 @@ impl LayoutBuilder<'_> {
             },
         );
 
+        self.inline_box_lines.insert(id, line_rects);
+
         output_fragments
     }
 
-    fn insert_inline_box(&mut self, id: NodeId, display: &str, rects: Vec<Rect>) {
+    fn insert_inline_box(
+        &mut self,
+        id: NodeId,
+        display: &str,
+        rects: Vec<Rect>,
+        line_ys: Vec<f32>,
+    ) {
         let Some(bounds) = union_rects(&rects) else {
             return;
         };
+
+        if rects.len() != line_ys.len() {
+            return;
+        }
 
         let visible = !matches!(
             self.style(id)
@@ -879,6 +1044,19 @@ impl LayoutBuilder<'_> {
                 .as_str(),
             "hidden" | "collapse"
         );
+
+        let line_rects = rects
+            .iter()
+            .copied()
+            .zip(line_ys.iter().copied())
+            .map(|(rect, line_y)| InlineBoxLineRects {
+                line_y,
+                content: rect,
+                padding: rect,
+                border: rect,
+                margin: rect,
+            })
+            .collect();
 
         self.boxes.insert(
             id,
@@ -896,6 +1074,8 @@ impl LayoutBuilder<'_> {
                 fragments: rects,
             },
         );
+
+        self.inline_box_lines.insert(id, line_rects);
     }
 }
 
@@ -1413,6 +1593,40 @@ fn edge_shorthand_value<'a>(value: &'a str, side: &str) -> Option<&'a str> {
     };
 
     tokens.get(index).copied()
+}
+
+fn refresh_inline_layout_box(layout: &mut LayoutBox, line_rects: &[InlineBoxLineRects]) {
+    let content = line_rects
+        .iter()
+        .map(|line| line.content)
+        .collect::<Vec<_>>();
+    let padding = line_rects
+        .iter()
+        .map(|line| line.padding)
+        .collect::<Vec<_>>();
+    let border = line_rects
+        .iter()
+        .map(|line| line.border)
+        .collect::<Vec<_>>();
+    let margin = line_rects
+        .iter()
+        .map(|line| line.margin)
+        .collect::<Vec<_>>();
+
+    if let Some(bounds) = union_rects(&content) {
+        layout.content_box = bounds;
+    }
+    if let Some(bounds) = union_rects(&padding) {
+        layout.padding_box = bounds;
+    }
+    if let Some(bounds) = union_rects(&border) {
+        layout.border_box = bounds;
+    }
+    if let Some(bounds) = union_rects(&margin) {
+        layout.margin_box = bounds;
+    }
+
+    layout.fragments = border;
 }
 
 fn shift_layout_box_vertically(layout: &mut LayoutBox, offset: f32) {
@@ -2108,9 +2322,8 @@ mod tests {
         assert_eq!(following_fragment.rect.x, 56.0);
         assert_eq!(following_fragment.rect.y, 0.0);
 
-        // Inline vertical decorations extend the box but do not change
-        // the approximate line height in this layout model.
-        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 20.0);
+        // The line box now expands to contain inline border overflow.
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 26.0);
     }
 
     #[test]
@@ -2154,7 +2367,7 @@ mod tests {
 
         // End-side padding and border appear on the final line.
         assert_eq!(last.x, 0.0);
-        assert_eq!(last.y, 18.0);
+        assert_eq!(last.y, 22.0);
         assert_eq!(last.width, 43.0);
         assert_eq!(last.height, 24.0);
 
@@ -2211,9 +2424,8 @@ mod tests {
         assert_eq!(tree.get(raised).unwrap().content_box.y, -6.0);
         assert_eq!(tree.get(lowered).unwrap().content_box.y, 4.0);
 
-        // This layout pass positions fragments but retains the configured
-        // fixed line height; dynamic line-box expansion is a later step.
-        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 20.0);
+        // The raised and lowered fragments expand the shared line box.
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 30.0);
     }
 
     #[test]
@@ -2241,6 +2453,7 @@ mod tests {
         // inline box center to the baseline plus half the estimated x-height.
         assert_eq!(fragment.rect.y, 11.0);
         assert_eq!(tree.get(span).unwrap().content_box.y, 11.0);
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 31.0);
     }
 
     #[test]
@@ -2291,9 +2504,12 @@ mod tests {
         assert_eq!(top_fragment.rect.y, 3.0);
         assert_eq!(top_layout.border_box.y, 0.0);
 
-        // The second paragraph begins after the first 20px line.
-        assert_eq!(bottom_fragment.rect.y, 16.0);
-        assert_eq!(bottom_layout.border_box.bottom(), 40.0);
+        // The first paragraph expands to 24px; bottom alignment then shifts
+        // the second paragraph's text upward within its own line box.
+        assert_eq!(bottom_fragment.rect.y, 20.0);
+        assert_eq!(bottom_layout.border_box.bottom(), 44.0);
+        assert_eq!(tree.get(top_paragraph).unwrap().content_box.height, 24.0);
+        assert_eq!(tree.get(bottom_paragraph).unwrap().content_box.height, 25.0);
     }
 
     #[test]
@@ -2332,6 +2548,74 @@ mod tests {
         // Negative CSS length lowers; positive percentage raises.
         assert_eq!(fragment_y(lowered_text), 3.0);
         assert_eq!(fragment_y(raised_text), -5.0);
+    }
+
+    #[test]
+    fn vertical_align_expansion_reflows_wrapped_inline_lines() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(
+            &mut document,
+            body,
+            "p",
+            vec![Attribute::new("style", "width:40px")],
+        );
+        let span = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:super")],
+        );
+        let text = append_text(&mut document, span, "aa bb cc dd");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(40.0).with_text_metrics(8.0, 20.0),
+        );
+
+        let text_fragments = tree
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.node_id == text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(text_fragments.len(), 4);
+        assert_eq!(text_fragments[0].rect.y, -6.0);
+        assert_eq!(text_fragments[1].rect.y, -6.0);
+        assert_eq!(text_fragments[2].rect.y, 20.0);
+        assert_eq!(text_fragments[3].rect.y, 20.0);
+
+        let span_layout = tree.get(span).unwrap();
+        assert_eq!(span_layout.fragments.len(), 2);
+        assert_eq!(span_layout.fragments[0].y, -6.0);
+        assert_eq!(span_layout.fragments[1].y, 20.0);
+
+        // Both wrapped lines require six additional pixels.
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 52.0);
+    }
+
+    #[test]
+    fn vertical_align_expansion_moves_following_block_content() {
+        let (mut document, body) = basic_document();
+        let paragraph = append(&mut document, body, "p", vec![]);
+
+        let raised = append(
+            &mut document,
+            paragraph,
+            "span",
+            vec![Attribute::new("style", "vertical-align:super")],
+        );
+        append_text(&mut document, raised, "raised");
+
+        let following = append(&mut document, body, "div", vec![]);
+        append_text(&mut document, following, "following");
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        assert_eq!(tree.get(paragraph).unwrap().content_box.height, 26.0);
+        assert_eq!(tree.get(following).unwrap().border_box.y, 26.0);
     }
 
     #[test]
