@@ -1107,6 +1107,59 @@ fn reveal_focused_element(
     changed
 }
 
+fn begin_scrollbar_drag_at(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
+    page_scroll_y: f32,
+    x: f64,
+    y: f64,
+) -> Option<ScrollbarDrag> {
+    let hit = scrollbar_drag_hit_at(layout, styles, scroll_offsets, page_scroll_y, x, y)?;
+
+    let offset = scroll_offsets.entry(hit.drag.node_index).or_default();
+
+    match hit.drag.axis {
+        ScrollbarAxis::Horizontal => offset.x = hit.target,
+        ScrollbarAxis::Vertical => offset.y = hit.target,
+    }
+
+    Some(hit.drag)
+}
+
+fn update_scrollbar_drag_at(
+    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
+    drag: ScrollbarDrag,
+    x: f64,
+    y: f64,
+) -> bool {
+    let pointer = scrollbar_pointer(drag.axis, x, y);
+
+    if !pointer.is_finite() || drag.thumb_travel <= 0.0 {
+        return false;
+    }
+
+    let movement = (pointer - drag.pointer_start) as f32;
+
+    let Some(value) = scrollbar_drag_offset(
+        drag.initial_offset,
+        movement,
+        drag.max_scroll,
+        drag.thumb_travel,
+    ) else {
+        return false;
+    };
+
+    let offset = scroll_offsets.entry(drag.node_index).or_default();
+
+    match drag.axis {
+        ScrollbarAxis::Horizontal => offset.x = value,
+        ScrollbarAxis::Vertical => offset.y = value,
+    }
+
+    true
+}
+
 fn scroll_candidates_at_cursor(
     layout: &LayoutTree,
     styles: &ComputedStyles,
@@ -1537,20 +1590,18 @@ impl KatzGui {
             return false;
         };
 
-        let Some(hit) =
-            scrollbar_drag_hit_at(layout, styles, &self.scroll_offsets, self.scroll_y, x, y)
-        else {
+        let Some(drag) = begin_scrollbar_drag_at(
+            layout,
+            styles,
+            &mut self.scroll_offsets,
+            self.scroll_y,
+            x,
+            y,
+        ) else {
             return false;
         };
 
-        let offset = self.scroll_offsets.entry(hit.drag.node_index).or_default();
-
-        match hit.drag.axis {
-            ScrollbarAxis::Horizontal => offset.x = hit.target,
-            ScrollbarAxis::Vertical => offset.y = hit.target,
-        }
-
-        self.dragging_scrollbar = Some(hit.drag);
+        self.dragging_scrollbar = Some(drag);
         self.request_redraw();
         true
     }
@@ -1560,28 +1611,9 @@ impl KatzGui {
             return;
         };
 
-        let pointer = scrollbar_pointer(drag.axis, x, y);
-
-        if !pointer.is_finite() || drag.thumb_travel <= 0.0 {
-            return;
+        if update_scrollbar_drag_at(&mut self.scroll_offsets, drag, x, y) {
+            self.request_redraw();
         }
-
-        let movement = (pointer - drag.pointer_start) as f32;
-        let Some(value) = scrollbar_drag_offset(
-            drag.initial_offset,
-            movement,
-            drag.max_scroll,
-            drag.thumb_travel,
-        ) else {
-            return;
-        };
-
-        let offset = self.scroll_offsets.entry(drag.node_index).or_default();
-        match drag.axis {
-            ScrollbarAxis::Horizontal => offset.x = value,
-            ScrollbarAxis::Vertical => offset.y = value,
-        }
-        self.request_redraw();
     }
 
     fn set_scroll(&mut self, offset: f32) {
@@ -3007,6 +3039,171 @@ mod scrollbar_drag_tests {
         assert!(inner.max_scroll_x > 0.0 && inner.max_scroll_y > 0.0);
 
         (layout, styles, outer.node_index, inner.node_index)
+    }
+
+    #[test]
+    fn automated_nested_scrollbar_and_wheel_interactions() {
+        let (layout, styles, outer_id, inner_id) = nested_layout_fixture();
+
+        let containers = layout.scroll_containers(&styles);
+        let outer = containers
+            .iter()
+            .find(|item| item.node_index == outer_id)
+            .unwrap();
+        let inner = containers
+            .iter()
+            .find(|item| item.node_index == inner_id)
+            .unwrap();
+
+        // Start with the outer container offset so scrollbar hit-testing
+        // must account for the parent's transformed screen coordinates.
+        let mut offsets = HashMap::from([(outer_id, ScrollOffset { x: 5.0, y: 10.0 })]);
+
+        // Vertical track click followed by a vertical thumb drag.
+        let vertical_track_x = inner.scrollport.right() - 8.0 - 5.0;
+        let vertical_track_y = inner.scrollport.y - 10.0;
+        let vertical_track_height = inner.scrollport.height - 8.0;
+
+        let vertical_click_x = vertical_track_x + 3.0;
+        let vertical_click_y = vertical_track_y + vertical_track_height * 0.75;
+
+        let vertical_drag = begin_scrollbar_drag_at(
+            &layout,
+            &styles,
+            &mut offsets,
+            0.0,
+            vertical_click_x as f64,
+            vertical_click_y as f64,
+        )
+        .expect("vertical scrollbar track click");
+
+        assert!(matches!(vertical_drag.axis, ScrollbarAxis::Vertical));
+        assert_eq!(vertical_drag.node_index, inner_id);
+
+        let after_vertical_track_click = offsets[&inner_id].y;
+        assert!(
+            after_vertical_track_click > inner.max_scroll_y * 0.5,
+            "track click should move the vertical thumb toward the clicked position"
+        );
+
+        assert!(update_scrollbar_drag_at(
+            &mut offsets,
+            vertical_drag,
+            vertical_click_x as f64,
+            (vertical_click_y + vertical_drag.thumb_travel * 0.1) as f64,
+        ));
+
+        let after_vertical_drag = offsets[&inner_id].y;
+        assert!(after_vertical_drag > after_vertical_track_click);
+        assert!(after_vertical_drag <= inner.max_scroll_y);
+
+        // Horizontal track click followed by a horizontal thumb drag.
+        let horizontal_track_x = inner.scrollport.x - 5.0;
+        let horizontal_track_y = inner.scrollport.bottom() - 10.0 - 8.0;
+        let horizontal_track_width = inner.scrollport.width - 8.0;
+
+        let horizontal_click_x = horizontal_track_x + horizontal_track_width * 0.75;
+        let horizontal_click_y = horizontal_track_y + 4.0;
+
+        let horizontal_drag = begin_scrollbar_drag_at(
+            &layout,
+            &styles,
+            &mut offsets,
+            0.0,
+            horizontal_click_x as f64,
+            horizontal_click_y as f64,
+        )
+        .expect("horizontal scrollbar track click");
+
+        assert!(matches!(horizontal_drag.axis, ScrollbarAxis::Horizontal));
+        assert_eq!(horizontal_drag.node_index, inner_id);
+
+        let after_horizontal_track_click = offsets[&inner_id].x;
+        assert!(
+            after_horizontal_track_click > inner.max_scroll_x * 0.5,
+            "horizontal track click should move the thumb toward the clicked position"
+        );
+
+        assert!(update_scrollbar_drag_at(
+            &mut offsets,
+            horizontal_drag,
+            (horizontal_click_x + horizontal_drag.thumb_travel * 0.1) as f64,
+            horizontal_click_y as f64,
+        ));
+
+        let after_horizontal_drag = offsets[&inner_id].x;
+        assert!(after_horizontal_drag > after_horizontal_track_click);
+        assert!(after_horizontal_drag <= inner.max_scroll_x);
+
+        // A wheel gesture over the inner scrollport must consume movement
+        // there first, then hand the unconsumed portion to the outer port.
+        let mut wheel_offsets = HashMap::from([(
+            inner_id,
+            ScrollOffset {
+                x: inner.max_scroll_x - 5.0,
+                y: inner.max_scroll_y - 7.0,
+            },
+        )]);
+
+        let candidates = scroll_candidates_at_cursor(
+            &layout,
+            &styles,
+            &wheel_offsets,
+            0.0,
+            (inner.scrollport.x + 20.0) as f64,
+            (inner.scrollport.y + 20.0) as f64,
+        );
+
+        assert_eq!(candidates.len(), 2);
+
+        let remainder = consume_nested_scroll_deltas(&mut wheel_offsets, candidates, 20.0, 30.0);
+
+        assert!(remainder.changed);
+        close(remainder.x, 0.0);
+        close(remainder.y, 0.0);
+
+        let inner_after_wheel = wheel_offsets[&inner_id];
+        close(inner_after_wheel.x, inner.max_scroll_x);
+        close(inner_after_wheel.y, inner.max_scroll_y);
+
+        let outer_after_wheel = wheel_offsets[&outer_id];
+        close(outer_after_wheel.x, 15.0);
+        close(outer_after_wheel.y, 23.0);
+
+        // Once the inner and outer containers are at their limits, the
+        // unconsumed remainder must be returned rather than discarded.
+        let mut edge_offsets = HashMap::from([
+            (
+                inner_id,
+                ScrollOffset {
+                    x: inner.max_scroll_x,
+                    y: inner.max_scroll_y,
+                },
+            ),
+            (
+                outer_id,
+                ScrollOffset {
+                    x: outer.max_scroll_x,
+                    y: outer.max_scroll_y,
+                },
+            ),
+        ]);
+
+        let edge_candidates = scroll_candidates_at_cursor(
+            &layout,
+            &styles,
+            &edge_offsets,
+            0.0,
+            (inner.scrollport.x + 20.0) as f64,
+            (inner.scrollport.y + 20.0) as f64,
+        );
+
+        let edge_remainder =
+            consume_nested_scroll_deltas(&mut edge_offsets, edge_candidates, 12.0, 14.0);
+
+        close(edge_remainder.x, 12.0);
+        close(edge_remainder.y, 14.0);
+        assert!(!edge_remainder.changed);
     }
 
     #[test]
