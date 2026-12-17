@@ -169,7 +169,7 @@ impl Renderer {
         layout: &LayoutTree,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, None, options, &HashMap::new())
+        self.render_internal(layout, None, options, &HashMap::new(), None)
     }
 
     /// Render CSS backgrounds, borders, rounded corners and styled text.
@@ -179,7 +179,7 @@ impl Renderer {
         styles: &ComputedStyles,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, Some(styles), options, &HashMap::new())
+        self.render_internal(layout, Some(styles), options, &HashMap::new(), None)
     }
 
     /// Render with independent vertical scroll offsets for CSS scroll containers.
@@ -197,7 +197,7 @@ impl Renderer {
             .iter()
             .map(|(node, y)| (*node, ScrollOffset { x: 0.0, y: *y }))
             .collect::<HashMap<_, _>>();
-        self.render_internal(layout, Some(styles), options, &offsets)
+        self.render_internal(layout, Some(styles), options, &offsets, None)
     }
 
     pub fn render_with_styles_and_two_axis_scroll_offsets(
@@ -207,7 +207,27 @@ impl Renderer {
         options: RenderOptions,
         scroll_offsets: &HashMap<usize, ScrollOffset>,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, Some(styles), options, scroll_offsets)
+        self.render_internal(layout, Some(styles), options, scroll_offsets, None)
+    }
+
+    /// Render with nested scrolling and a visible keyboard focus indicator.
+    ///
+    /// The focused node is identified by its DOM node index.
+    pub fn render_with_styles_and_two_axis_scroll_offsets_and_focus(
+        &self,
+        layout: &LayoutTree,
+        styles: &ComputedStyles,
+        options: RenderOptions,
+        scroll_offsets: &HashMap<usize, ScrollOffset>,
+        focused_node_index: Option<usize>,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal(
+            layout,
+            Some(styles),
+            options,
+            scroll_offsets,
+            focused_node_index,
+        )
     }
 
     fn render_internal(
@@ -216,6 +236,7 @@ impl Renderer {
         styles: Option<&ComputedStyles>,
         options: RenderOptions,
         scroll_offsets: &HashMap<usize, ScrollOffset>,
+        focused_node_index: Option<usize>,
     ) -> Result<RenderedFrame, RenderError> {
         if options.width == 0
             || options.height == 0
@@ -309,6 +330,17 @@ impl Renderer {
 
         if let Some(styles) = styles {
             paint::paint_scrollbars(&mut frame, layout, styles, scroll_y, scroll_offsets);
+
+            if let Some(node_index) = focused_node_index {
+                paint::paint_focus_outline(
+                    &mut frame,
+                    layout,
+                    styles,
+                    node_index,
+                    scroll_y,
+                    scroll_offsets,
+                );
+            }
         }
 
         Ok(frame)
@@ -577,6 +609,79 @@ mod tests {
             unscrolled.pixels(),
             scrolled.pixels(),
             "scroll offset should change which document pixels are visible"
+        );
+    }
+
+    #[test]
+    fn renders_focus_outline_around_focused_layout_box() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping focus outline test.");
+            return;
+        };
+
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #focus-target {
+                    display: block;
+                    width: 48px;
+                    height: 32px;
+                    margin: 24px;
+                    padding: 0;
+                    border: 0;
+                    border-radius: 8px;
+                    background-color: #ff0000;
+                  }
+                </style>
+              </head>
+              <body><button id="focus-target">Focus</button></body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(120.0));
+
+        let target = layout
+            .boxes()
+            .into_iter()
+            .find(|item| {
+                document.get_attribute(item.node_id, "id").ok().flatten() == Some("focus-target")
+            })
+            .expect("focus target layout box");
+
+        let target_rect = target.border_box;
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+
+        let frame = renderer
+            .render_with_styles_and_two_axis_scroll_offsets_and_focus(
+                &layout,
+                &styles,
+                RenderOptions::new(120, 100),
+                &HashMap::new(),
+                Some(target.node_id.index()),
+            )
+            .unwrap();
+
+        let ring_x = (target_rect.x + target_rect.width * 0.5).floor() as u32;
+        let ring_y = (target_rect.y - 3.0).floor() as u32;
+
+        assert_eq!(
+            frame.pixel_at(ring_x, ring_y),
+            Some(Rgb::new(37, 99, 235).packed()),
+            "focused element should have a blue outline"
+        );
+
+        let inside_x = (target_rect.x + 5.0).floor() as u32;
+        let inside_y = (target_rect.y + 5.0).floor() as u32;
+
+        assert_eq!(
+            frame.pixel_at(inside_x, inside_y),
+            Some(Rgb::new(255, 0, 0).packed()),
+            "focus outline must not cover the element background"
         );
     }
 

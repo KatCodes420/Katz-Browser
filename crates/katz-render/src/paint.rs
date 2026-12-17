@@ -503,6 +503,111 @@ fn parse_radius(value: &str, reference: f32) -> Option<f32> {
     (result.is_finite() && result >= 0.0).then_some(result)
 }
 
+pub(super) fn paint_focus_outline(
+    frame: &mut RenderedFrame,
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    node_index: usize,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+) {
+    let Some(layout_box) = layout
+        .boxes()
+        .into_iter()
+        .find(|item| item.node_id.index() == node_index)
+    else {
+        return;
+    };
+
+    if !layout_box.visible {
+        return;
+    }
+
+    let Some(style) = styles.get(layout_box.node_id) else {
+        return;
+    };
+
+    let scroll = screen_scroll_for_box(layout, layout_box, page_scroll_y, scroll_offsets);
+    let clips = overflow_clips_for_box(layout, styles, layout_box, page_scroll_y, scroll_offsets);
+
+    let mut fragments = layout_box.fragments.clone();
+    if fragments.is_empty() {
+        fragments.push(layout_box.border_box);
+    }
+
+    let color = Rgb::new(37, 99, 235);
+
+    for rect in fragments {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            continue;
+        }
+
+        let screen = Rect {
+            x: rect.x - scroll.x,
+            y: rect.y - scroll.y,
+            ..rect
+        };
+
+        // A 2px blue ring with a 2px gap around the focused element.
+        let outer = Rect {
+            x: screen.x - 4.0,
+            y: screen.y - 4.0,
+            width: screen.width + 8.0,
+            height: screen.height + 8.0,
+        };
+
+        let inner = Rect {
+            x: screen.x - 2.0,
+            y: screen.y - 2.0,
+            width: screen.width + 4.0,
+            height: screen.height + 4.0,
+        };
+
+        let radii = border_radii(style, rect);
+        let outer_radii = radii.map(|radius| radius + 4.0);
+        let inner_radii = radii.map(|radius| radius + 2.0);
+
+        draw_focus_ring(frame, outer, inner, outer_radii, inner_radii, color, &clips);
+    }
+}
+
+fn draw_focus_ring(
+    frame: &mut RenderedFrame,
+    outer: Rect,
+    inner: Rect,
+    outer_radii: [f32; 4],
+    inner_radii: [f32; 4],
+    color: Rgb,
+    clips: &[ClipRegion],
+) {
+    let Some((left, top, right, bottom)) = clipped_bounds(frame, outer) else {
+        return;
+    };
+
+    for y in top..bottom {
+        for x in left..right {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            if !rounded_contains(px, py, outer, outer_radii)
+                || rounded_contains(px, py, inner, inner_radii)
+                || !point_passes_clips(clips, px, py)
+            {
+                continue;
+            }
+
+            let index = y as usize * frame.width as usize + x as usize;
+            blend_pixel(&mut frame.pixels[index], color, 255);
+        }
+    }
+}
+
 fn fill_rounded_rect(
     frame: &mut RenderedFrame,
     rect: Rect,

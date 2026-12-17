@@ -10,7 +10,7 @@ use std::{
 use katz_browser::KatzBrowserSession;
 use katz_css::{ComputedStyles, MediaContext, MediaType};
 use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
-use katz_layout::{LayoutOptions, LayoutTree};
+use katz_layout::{LayoutBox, LayoutOptions, LayoutTree, Rect};
 use katz_render::{RenderOptions, Renderer, ScrollOffset};
 use softbuffer::{Context, Surface};
 use winit::{
@@ -557,6 +557,204 @@ fn scrollbar_drag_hit_at(
     candidates.into_iter().next()
 }
 
+fn effective_gui_scroll<'a>(
+    ancestors: impl IntoIterator<Item = &'a LayoutBox>,
+    page_scroll_y: f32,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+) -> ScrollOffset {
+    let mut total = ScrollOffset {
+        x: 0.0,
+        y: if page_scroll_y.is_finite() {
+            page_scroll_y.max(0.0)
+        } else {
+            0.0
+        },
+    };
+
+    for ancestor in ancestors {
+        if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
+            if offset.x.is_finite() {
+                total.x += offset.x.max(0.0);
+            }
+            if offset.y.is_finite() {
+                total.y += offset.y.max(0.0);
+            }
+        }
+    }
+
+    total
+}
+
+fn reveal_axis_delta(target_start: f32, target_end: f32, port_start: f32, port_end: f32) -> f32 {
+    if ![target_start, target_end, port_start, port_end]
+        .iter()
+        .all(|value| value.is_finite())
+        || target_end <= target_start
+        || port_end <= port_start
+    {
+        return 0.0;
+    }
+
+    if target_start < port_start {
+        target_start - port_start
+    } else if target_end > port_end {
+        target_end - port_end
+    } else {
+        0.0
+    }
+}
+
+fn reveal_rect_delta(target: Rect, port: Rect) -> ScrollOffset {
+    ScrollOffset {
+        x: reveal_axis_delta(target.x, target.right(), port.x, port.right()),
+        y: reveal_axis_delta(target.y, target.bottom(), port.y, port.bottom()),
+    }
+}
+
+/// Reveal a focused layout box inside its nearest scroll containers first,
+/// then its outer scroll containers, and finally the page viewport.
+fn reveal_focused_element(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    target: NodeId,
+    page_scroll_y: &mut f32,
+    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> bool {
+    let Some(target_box) = layout.get(target) else {
+        return false;
+    };
+
+    let target_rect = target_box.border_box;
+
+    if ![
+        target_rect.x,
+        target_rect.y,
+        target_rect.width,
+        target_rect.height,
+        viewport_width,
+        viewport_height,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+        || target_rect.width <= 0.0
+        || target_rect.height <= 0.0
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+    {
+        return false;
+    }
+
+    let initial_scroll = effective_gui_scroll(
+        layout.ancestor_boxes(target),
+        *page_scroll_y,
+        scroll_offsets,
+    );
+
+    let mut target_screen = Rect {
+        x: target_rect.x - initial_scroll.x,
+        y: target_rect.y - initial_scroll.y,
+        ..target_rect
+    };
+
+    let containers = layout.scroll_containers(styles);
+    let mut changed = false;
+
+    // LayoutTree returns ancestors nearest-first, which is the order needed
+    // to reveal the target through nested scrollports.
+    for ancestor in layout.ancestor_boxes(target) {
+        let Some(container) = containers
+            .iter()
+            .find(|container| container.node_index == ancestor.node_id.index())
+        else {
+            continue;
+        };
+
+        if container.max_scroll_x <= 0.0 && container.max_scroll_y <= 0.0 {
+            continue;
+        }
+
+        // A scrollport moves with its parents, but not with its own offset.
+        let parent_scroll = effective_gui_scroll(
+            layout.ancestor_boxes(ancestor.node_id),
+            *page_scroll_y,
+            scroll_offsets,
+        );
+
+        let screen_port = Rect {
+            x: container.scrollport.x - parent_scroll.x,
+            y: container.scrollport.y - parent_scroll.y,
+            ..container.scrollport
+        };
+
+        let delta = reveal_rect_delta(target_screen, screen_port);
+        let offset = scroll_offsets.entry(container.node_index).or_default();
+
+        if container.max_scroll_x.is_finite() && container.max_scroll_x > 0.0 {
+            let current = if offset.x.is_finite() {
+                offset.x.clamp(0.0, container.max_scroll_x)
+            } else {
+                0.0
+            };
+            let next = (current + delta.x).clamp(0.0, container.max_scroll_x);
+            let applied = next - current;
+
+            if applied.abs() > 0.001 {
+                offset.x = next;
+                target_screen.x -= applied;
+                changed = true;
+            } else if !offset.x.is_finite() {
+                offset.x = current;
+            }
+        }
+
+        if container.max_scroll_y.is_finite() && container.max_scroll_y > 0.0 {
+            let current = if offset.y.is_finite() {
+                offset.y.clamp(0.0, container.max_scroll_y)
+            } else {
+                0.0
+            };
+            let next = (current + delta.y).clamp(0.0, container.max_scroll_y);
+            let applied = next - current;
+
+            if applied.abs() > 0.001 {
+                offset.y = next;
+                target_screen.y -= applied;
+                changed = true;
+            } else if !offset.y.is_finite() {
+                offset.y = current;
+            }
+        }
+    }
+
+    // CSS page scrolling is currently vertical-only in Katz Browser.
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport_width,
+        height: viewport_height,
+    };
+    let page_delta = reveal_rect_delta(target_screen, viewport).y;
+    let max_page_scroll = (layout.document_height - viewport_height).max(0.0);
+    let current_page_scroll = if page_scroll_y.is_finite() {
+        page_scroll_y.clamp(0.0, max_page_scroll)
+    } else {
+        0.0
+    };
+    let next_page_scroll = (current_page_scroll + page_delta).clamp(0.0, max_page_scroll);
+    let applied_page_scroll = next_page_scroll - current_page_scroll;
+
+    if applied_page_scroll.abs() > 0.001 {
+        *page_scroll_y = next_page_scroll;
+        changed = true;
+    } else if !page_scroll_y.is_finite() {
+        *page_scroll_y = current_page_scroll;
+    }
+
+    changed
+}
+
 fn scroll_candidates_at_cursor(
     layout: &LayoutTree,
     styles: &ComputedStyles,
@@ -713,14 +911,20 @@ impl KatzGui {
             return;
         };
 
+        let focused_node_index = self.session.runtime().and_then(|runtime| {
+            let document = runtime.document();
+            document.active_element().map(|node| node.index())
+        });
+
         let options = RenderOptions::new(size.width, size.height).with_scroll(self.scroll_y);
         let frame = match self
             .renderer
-            .render_with_styles_and_two_axis_scroll_offsets(
+            .render_with_styles_and_two_axis_scroll_offsets_and_focus(
                 layout,
                 styles,
                 options,
                 &self.scroll_offsets,
+                focused_node_index,
             ) {
             Ok(frame) => frame,
             Err(error) => {
@@ -766,6 +970,13 @@ impl KatzGui {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    fn viewport_width(&self) -> f32 {
+        self.window
+            .as_ref()
+            .map(|window| window.inner_size().width as f32)
+            .unwrap_or(0.0)
     }
 
     fn viewport_height(&self) -> f32 {
@@ -954,6 +1165,30 @@ impl KatzGui {
         }
     }
 
+    fn scroll_focused_element_into_view(&mut self, target: NodeId) {
+        let (Some(layout), Some(styles)) = (self.layout.as_ref(), self.styles.as_ref()) else {
+            return;
+        };
+
+        let viewport_width = self.viewport_width();
+        let viewport_height = self.viewport_height();
+
+        let changed = reveal_focused_element(
+            layout,
+            styles,
+            target,
+            &mut self.scroll_y,
+            &mut self.scroll_offsets,
+            viewport_width,
+            viewport_height,
+        );
+
+        if changed {
+            self.clamp_scroll();
+            self.clamp_nested_scroll();
+        }
+    }
+
     fn focus_next(&mut self, backwards: bool) {
         let target = {
             let Some(styles) = self.styles.as_ref() else {
@@ -981,7 +1216,10 @@ impl KatzGui {
             .map(|runtime| runtime.focus_element(target));
 
         match result {
-            Some(Ok(())) => self.request_redraw(),
+            Some(Ok(())) => {
+                self.scroll_focused_element_into_view(target);
+                self.request_redraw();
+            }
             Some(Err(error)) => {
                 eprintln!("Could not focus the next tab stop: {error:?}");
             }
@@ -1544,6 +1782,165 @@ mod scrollbar_drag_tests {
     fn empty_tab_order_has_no_next_focus_target() {
         assert_eq!(next_tab_stop(&[], None, false), None);
         assert_eq!(next_tab_stop(&[], None, true), None);
+    }
+
+    fn find_element_by_id(document: &Document, wanted: &str) -> Option<NodeId> {
+        fn visit(document: &Document, id: NodeId, wanted: &str) -> Option<NodeId> {
+            if document.get_attribute(id, "id").ok().flatten() == Some(wanted) {
+                return Some(id);
+            }
+
+            let node = document.get(id)?;
+            for child in node.children() {
+                if let Some(found) = visit(document, *child, wanted) {
+                    return Some(found);
+                }
+            }
+
+            None
+        }
+
+        visit(document, document.root(), wanted)
+    }
+
+    #[test]
+    fn focusing_offscreen_nested_element_reveals_inner_and_outer_scrollports() {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #outer {
+                    width: 120px;
+                    height: 80px;
+                    margin: 0;
+                    padding: 0;
+                    overflow: auto;
+                  }
+                  #inner {
+                    display: block;
+                    width: 80px;
+                    height: 50px;
+                    margin-left: 180px;
+                    margin-top: 160px;
+                    padding: 0;
+                    overflow: auto;
+                  }
+                  #inner-content {
+                    width: 260px;
+                    height: 240px;
+                    margin: 0;
+                    padding: 0;
+                  }
+                  #focus-target {
+                    display: block;
+                    width: 20px;
+                    height: 16px;
+                    margin-left: 230px;
+                    margin-top: 210px;
+                    padding: 0;
+                    border: 0;
+                  }
+                </style>
+              </head>
+              <body>
+                <div id="outer">
+                  <div id="inner">
+                    <div id="inner-content">
+                      <button id="focus-target">Continue</button>
+                    </div>
+                  </div>
+                </div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(
+            &document,
+            &styles,
+            LayoutOptions::new(120.0).with_viewport_height(80.0),
+        );
+
+        let target = find_element_by_id(&document, "focus-target").unwrap();
+        let outer_id = find_element_by_id(&document, "outer").unwrap();
+        let inner_id = find_element_by_id(&document, "inner").unwrap();
+
+        let containers = layout.scroll_containers(&styles);
+        let outer = containers
+            .iter()
+            .find(|item| item.node_index == outer_id.index())
+            .expect("outer scroll container");
+        let inner = containers
+            .iter()
+            .find(|item| item.node_index == inner_id.index())
+            .expect("inner scroll container");
+
+        assert!(outer.max_scroll_x > 0.0 && outer.max_scroll_y > 0.0);
+        assert!(inner.max_scroll_x > 0.0 && inner.max_scroll_y > 0.0);
+
+        let mut page_scroll = 0.0;
+        let mut offsets = HashMap::new();
+
+        assert!(reveal_focused_element(
+            &layout,
+            &styles,
+            target,
+            &mut page_scroll,
+            &mut offsets,
+            120.0,
+            80.0,
+        ));
+
+        let inner_offset = offsets.get(&inner_id.index()).copied().unwrap();
+        let outer_offset = offsets.get(&outer_id.index()).copied().unwrap();
+
+        assert!(inner_offset.x > 0.0 && inner_offset.y > 0.0);
+        assert!(outer_offset.x > 0.0 && outer_offset.y > 0.0);
+
+        let target_rect = layout.get(target).unwrap().border_box;
+        let target_scroll =
+            effective_gui_scroll(layout.ancestor_boxes(target), page_scroll, &offsets);
+        let target_screen = Rect {
+            x: target_rect.x - target_scroll.x,
+            y: target_rect.y - target_scroll.y,
+            ..target_rect
+        };
+
+        let inner_scroll =
+            effective_gui_scroll(layout.ancestor_boxes(inner_id), page_scroll, &offsets);
+        let inner_screen = Rect {
+            x: inner.scrollport.x - inner_scroll.x,
+            y: inner.scrollport.y - inner_scroll.y,
+            ..inner.scrollport
+        };
+
+        let outer_scroll =
+            effective_gui_scroll(layout.ancestor_boxes(outer_id), page_scroll, &offsets);
+        let outer_screen = Rect {
+            x: outer.scrollport.x - outer_scroll.x,
+            y: outer.scrollport.y - outer_scroll.y,
+            ..outer.scrollport
+        };
+
+        let fits = |target: Rect, port: Rect| {
+            target.x >= port.x - 0.01
+                && target.y >= port.y - 0.01
+                && target.right() <= port.right() + 0.01
+                && target.bottom() <= port.bottom() + 0.01
+        };
+
+        assert!(
+            fits(target_screen, inner_screen),
+            "target should fit inner scrollport"
+        );
+        assert!(
+            fits(target_screen, outer_screen),
+            "target should fit outer scrollport"
+        );
+        assert!(page_scroll.abs() < 0.01);
     }
 
     fn nested_layout_fixture() -> (LayoutTree, ComputedStyles, usize, usize) {
