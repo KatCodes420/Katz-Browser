@@ -1,0 +1,16 @@
+[package]
+name = "katz-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+katz-browser = { path = "../katz-browser" }
+katz-css = { path = "../katz-css" }
+katz-layout = { path = "../katz-layout" }
+katz-render = { path = "../katz-render" }
+softbuffer = "0.4.8"
+winit = "0.30.13"
+
+[lints]
+workspace = true
