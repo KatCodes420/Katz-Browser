@@ -218,7 +218,8 @@ impl Renderer {
         if let Some(styles) = styles {
             for layout_box in layout.boxes() {
                 if let Some(style) = styles.get(layout_box.node_id) {
-                    paint::paint_layout_box(&mut frame, layout_box, style, scroll_y);
+                    let clips = paint::overflow_clips_for_box(layout, styles, layout_box, scroll_y);
+                    paint::paint_layout_box(&mut frame, layout_box, style, scroll_y, &clips);
                 }
             }
         }
@@ -227,13 +228,19 @@ impl Renderer {
         for fragment in layout.fragments() {
             let mut fragment_options = options;
 
+            let clips = styles
+                .map(|styles| {
+                    paint::overflow_clips_for_fragment(layout, styles, fragment, scroll_y)
+                })
+                .unwrap_or_default();
+
             if let Some(style) = styles.and_then(|styles| styles.get(fragment.node_id)) {
                 if let Some(color) = paint::text_color(style) {
                     fragment_options.foreground = color;
                 }
             }
 
-            self.draw_fragment(&mut frame, fragment, fragment_options, scroll_y);
+            self.draw_fragment(&mut frame, fragment, fragment_options, scroll_y, &clips);
         }
 
         Ok(frame)
@@ -245,6 +252,7 @@ impl Renderer {
         fragment: &LayoutFragment,
         options: RenderOptions,
         scroll_y: f32,
+        clips: &[paint::ClipRegion],
     ) {
         if fragment.text.is_empty()
             || !fragment.rect.x.is_finite()
@@ -313,6 +321,7 @@ impl Renderer {
                     &bitmap,
                     scale_x,
                     options.foreground,
+                    clips,
                 );
             }
 
@@ -332,6 +341,7 @@ impl Renderer {
         coverage: &[u8],
         scale_x: f32,
         color: Rgb,
+        clips: &[paint::ClipRegion],
     ) {
         if source_width == 0 || source_height == 0 {
             return;
@@ -354,6 +364,10 @@ impl Renderer {
                 let target_x = origin_x.saturating_add(destination_x as i32);
 
                 if target_x < 0 || target_x >= frame.width as i32 {
+                    continue;
+                }
+
+                if !paint::point_passes_clips(clips, target_x as f32 + 0.5, target_y as f32 + 0.5) {
                     continue;
                 }
 
@@ -583,5 +597,269 @@ mod tests {
             renderer.render(&layout, RenderOptions::new(0, 100)),
             Err(RenderError::InvalidDimensions)
         ));
+    }
+
+    #[test]
+    fn overflow_hidden_and_clip_constrain_descendant_boxes_with_rounded_edges() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping overflow rendering test.");
+            return;
+        };
+
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; }
+                  .wrapper {
+                    width: 40px;
+                    height: 24px;
+                    margin: 0;
+                    padding: 0;
+                    border-radius: 12px;
+                  }
+                  #hidden {
+                    overflow: hidden;
+                    background-color: #ff0000;
+                  }
+                  #clipped {
+                    overflow: clip;
+                    background-color: #00aa00;
+                  }
+                  #visible {
+                    overflow: visible;
+                    background-color: #ffff00;
+                  }
+                  .child {
+                    width: 100px;
+                    height: 24px;
+                    margin: 0;
+                    padding: 0;
+                    background-color: #0000ff;
+                  }
+                </style>
+              </head>
+              <body>
+                <div id="hidden" class="wrapper"><div class="child"></div></div>
+                <div id="clipped" class="wrapper"><div class="child"></div></div>
+                <div id="visible" class="wrapper"><div class="child"></div></div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(180.0));
+
+        let find_wrapper = |overflow: &str| {
+            layout
+                .boxes()
+                .into_iter()
+                .find(|item| {
+                    styles
+                        .get(item.node_id)
+                        .and_then(|style| style.get("overflow"))
+                        == Some(overflow)
+                })
+                .expect("overflow wrapper should have a layout box")
+        };
+
+        let hidden = find_wrapper("hidden");
+        let clipped = find_wrapper("clip");
+        let visible = find_wrapper("visible");
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let frame = renderer
+            .render_with_styles(&layout, &styles, RenderOptions::new(180, 100))
+            .unwrap();
+
+        for container in [hidden, clipped] {
+            let x = container.border_box.x.floor() as u32;
+            let y = container.border_box.y.floor() as u32;
+
+            assert_eq!(
+                frame.pixel_at(x + 1, y + 1),
+                Some(Rgb::WHITE.packed()),
+                "descendant background must respect the rounded overflow corner"
+            );
+            assert_eq!(
+                frame.pixel_at(x + 60, y + 12),
+                Some(Rgb::WHITE.packed()),
+                "descendant background must not escape the horizontal clip edge"
+            );
+            assert_eq!(
+                frame.pixel_at(x + 20, y + 12),
+                Some(Rgb::new(0, 0, 255).packed()),
+                "descendant background should remain visible inside the clip"
+            );
+        }
+
+        let visible_x = visible.border_box.x.floor() as u32;
+        let visible_y = visible.border_box.y.floor() as u32;
+
+        assert_eq!(
+            frame.pixel_at(visible_x + 1, visible_y + 1),
+            Some(Rgb::new(0, 0, 255).packed()),
+            "overflow: visible must not apply rounded descendant clipping"
+        );
+        assert_eq!(
+            frame.pixel_at(visible_x + 60, visible_y + 12),
+            Some(Rgb::new(0, 0, 255).packed()),
+            "overflow: visible must allow descendants beyond the box"
+        );
+    }
+
+    #[test]
+    fn overflow_hidden_clips_text_glyphs_but_visible_does_not() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping text overflow test.");
+            return;
+        };
+
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; }
+                  #hidden, #visible {
+                    width: 24px;
+                    height: 24px;
+                    margin: 0;
+                    padding: 0;
+                    white-space: nowrap;
+                    color: #000000;
+                  }
+                  #hidden { overflow: hidden; }
+                  #visible { overflow: visible; }
+                </style>
+              </head>
+              <body>
+                <div id="hidden">WWWWWWWWWWWWWWWW</div>
+                <div id="visible">WWWWWWWWWWWWWWWW</div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(200.0));
+
+        let hidden_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| {
+                fragment.text.contains("WWWW")
+                    && layout
+                        .ancestor_boxes(fragment.node_id)
+                        .iter()
+                        .any(|ancestor| {
+                            styles
+                                .get(ancestor.node_id)
+                                .and_then(|style| style.get("overflow"))
+                                == Some("hidden")
+                        })
+            })
+            .expect("hidden text fragment should exist");
+
+        let visible_fragment = layout
+            .fragments()
+            .iter()
+            .find(|fragment| {
+                fragment.text.contains("WWWW")
+                    && layout
+                        .ancestor_boxes(fragment.node_id)
+                        .iter()
+                        .any(|ancestor| {
+                            styles
+                                .get(ancestor.node_id)
+                                .and_then(|style| style.get("overflow"))
+                                == Some("visible")
+                        })
+            })
+            .expect("visible text fragment should exist");
+
+        let hidden_owner = layout
+            .ancestor_boxes(hidden_fragment.node_id)
+            .into_iter()
+            .find(|ancestor| {
+                styles
+                    .get(ancestor.node_id)
+                    .and_then(|style| style.get("overflow"))
+                    == Some("hidden")
+            })
+            .unwrap();
+
+        let visible_owner = layout
+            .ancestor_boxes(visible_fragment.node_id)
+            .into_iter()
+            .find(|ancestor| {
+                styles
+                    .get(ancestor.node_id)
+                    .and_then(|style| style.get("overflow"))
+                    == Some("visible")
+            })
+            .unwrap();
+
+        assert!(
+            hidden_fragment.rect.right() > hidden_owner.padding_box.right() + 30.0,
+            "hidden test text must extend beyond its container"
+        );
+        assert!(
+            visible_fragment.rect.right() > visible_owner.padding_box.right() + 30.0,
+            "visible test text must extend beyond its container"
+        );
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let frame = renderer
+            .render_with_styles(&layout, &styles, RenderOptions::new(200, 100))
+            .unwrap();
+
+        let hidden_left = hidden_owner.padding_box.right().ceil() as u32;
+        let hidden_top = hidden_fragment.rect.y.floor().max(0.0) as u32;
+        let hidden_bottom = hidden_fragment
+            .rect
+            .bottom()
+            .ceil()
+            .min(frame.height() as f32) as u32;
+        let hidden_right = (hidden_left + 40).min(frame.width());
+
+        let mut hidden_leaks = 0;
+        for y in hidden_top..hidden_bottom {
+            for x in hidden_left..hidden_right {
+                if frame.pixel_at(x, y) != Some(Rgb::WHITE.packed()) {
+                    hidden_leaks += 1;
+                }
+            }
+        }
+
+        assert_eq!(
+            hidden_leaks, 0,
+            "no glyph pixels should appear outside the hidden container"
+        );
+
+        let visible_left = visible_owner.padding_box.right().ceil() as u32;
+        let visible_top = visible_fragment.rect.y.floor().max(0.0) as u32;
+        let visible_bottom = visible_fragment
+            .rect
+            .bottom()
+            .ceil()
+            .min(frame.height() as f32) as u32;
+        let visible_right = (visible_left + 40).min(frame.width());
+
+        let mut visible_overflow_pixels = 0;
+        for y in visible_top..visible_bottom {
+            for x in visible_left..visible_right {
+                if frame.pixel_at(x, y) != Some(Rgb::WHITE.packed()) {
+                    visible_overflow_pixels += 1;
+                }
+            }
+        }
+
+        assert!(
+            visible_overflow_pixels > 0,
+            "glyph pixels should remain visible beyond an overflow: visible container"
+        );
     }
 }

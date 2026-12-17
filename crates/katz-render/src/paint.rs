@@ -1,5 +1,5 @@
-use katz_css::ComputedStyle;
-use katz_layout::{Edges, LayoutBox, Rect};
+use katz_css::{ComputedStyle, ComputedStyles};
+use katz_layout::{Edges, LayoutBox, LayoutFragment, LayoutTree, Rect};
 
 use super::{RenderedFrame, Rgb, blend_pixel};
 
@@ -10,11 +10,92 @@ pub(super) fn text_color(style: &ComputedStyle) -> Option<Rgb> {
         .map(|(color, _)| color)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ClipRegion {
+    rect: Rect,
+    radii: [f32; 4],
+}
+
+pub(super) fn overflow_clips_for_box(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    layout_box: &LayoutBox,
+    scroll_y: f32,
+) -> Vec<ClipRegion> {
+    overflow_clips_for_ancestors(layout.ancestor_boxes(layout_box.node_id), styles, scroll_y)
+}
+
+pub(super) fn overflow_clips_for_fragment(
+    layout: &LayoutTree,
+    styles: &ComputedStyles,
+    fragment: &LayoutFragment,
+    scroll_y: f32,
+) -> Vec<ClipRegion> {
+    overflow_clips_for_ancestors(layout.ancestor_boxes(fragment.node_id), styles, scroll_y)
+}
+
+fn overflow_clips_for_ancestors<'a>(
+    ancestors: impl IntoIterator<Item = &'a LayoutBox>,
+    styles: &ComputedStyles,
+    scroll_y: f32,
+) -> Vec<ClipRegion> {
+    let mut clips = Vec::new();
+
+    for ancestor in ancestors {
+        let Some(style) = styles.get(ancestor.node_id) else {
+            continue;
+        };
+
+        let overflow = style
+            .get("overflow")
+            .unwrap_or("visible")
+            .trim()
+            .to_ascii_lowercase();
+
+        if !matches!(
+            overflow.as_str(),
+            "hidden" | "clip" | "auto" | "scroll" | "overlay"
+        ) {
+            continue;
+        }
+
+        // CSS overflow does not establish a clip for ordinary inline boxes.
+        if ancestor.display.eq_ignore_ascii_case("inline") {
+            continue;
+        }
+
+        // Overflow clips at the padding edge, not at the outer border edge.
+        let outer_radii = border_radii(style, ancestor.border_box);
+        let radii = [
+            (outer_radii[0] - ancestor.border.left.max(ancestor.border.top)).max(0.0),
+            (outer_radii[1] - ancestor.border.right.max(ancestor.border.top)).max(0.0),
+            (outer_radii[2] - ancestor.border.right.max(ancestor.border.bottom)).max(0.0),
+            (outer_radii[3] - ancestor.border.left.max(ancestor.border.bottom)).max(0.0),
+        ];
+
+        let rect = Rect {
+            y: ancestor.padding_box.y - scroll_y,
+            ..ancestor.padding_box
+        };
+
+        clips.push(ClipRegion { rect, radii });
+    }
+
+    clips
+}
+
+pub(super) fn point_passes_clips(clips: &[ClipRegion], x: f32, y: f32) -> bool {
+    clips
+        .iter()
+        .all(|clip| rounded_contains(x, y, clip.rect, clip.radii))
+}
+
 pub(super) fn paint_layout_box(
     frame: &mut RenderedFrame,
     layout_box: &LayoutBox,
     style: &ComputedStyle,
     scroll_y: f32,
+    clips: &[ClipRegion],
 ) {
     if !layout_box.visible {
         return;
@@ -39,7 +120,7 @@ pub(super) fn paint_layout_box(
         let radii = border_radii(style, rect);
 
         if let Some((color, alpha)) = background {
-            fill_rounded_rect(frame, screen, radii, color, alpha);
+            fill_rounded_rect(frame, screen, radii, color, alpha, clips);
         }
 
         let mut widths = layout_box.border;
@@ -60,7 +141,7 @@ pub(super) fn paint_layout_box(
         ];
 
         if sides.iter().any(Option::is_some) {
-            draw_rounded_border(frame, screen, radii, widths, sides);
+            draw_rounded_border(frame, screen, radii, widths, sides, clips);
         }
     }
 }
@@ -251,6 +332,7 @@ fn fill_rounded_rect(
     radii: [f32; 4],
     color: Rgb,
     alpha: u8,
+    clips: &[ClipRegion],
 ) {
     if alpha == 0 {
         return;
@@ -262,7 +344,10 @@ fn fill_rounded_rect(
 
     for y in top..bottom {
         for x in left..right {
-            if rounded_contains(x as f32 + 0.5, y as f32 + 0.5, rect, radii) {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            if rounded_contains(px, py, rect, radii) && point_passes_clips(clips, px, py) {
                 let index = y as usize * frame.width as usize + x as usize;
                 blend_pixel(&mut frame.pixels[index], color, alpha);
             }
@@ -276,6 +361,7 @@ fn draw_rounded_border(
     radii: [f32; 4],
     widths: Edges,
     sides: [Option<BorderStroke>; 4],
+    clips: &[ClipRegion],
 ) {
     let inner = Rect {
         x: rect.x + widths.left,
@@ -302,6 +388,7 @@ fn draw_rounded_border(
 
             if !rounded_contains(px, py, rect, radii)
                 || rounded_contains(px, py, inner, inner_radii)
+                || !point_passes_clips(clips, px, py)
             {
                 continue;
             }

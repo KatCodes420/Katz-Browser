@@ -767,11 +767,28 @@ pub struct LayoutTree {
     pub document_height: f32,
     boxes: HashMap<NodeId, LayoutBox>,
     fragments: Vec<LayoutFragment>,
+    parent_ids: HashMap<NodeId, NodeId>,
 }
 
 impl LayoutTree {
     pub fn get(&self, id: NodeId) -> Option<&LayoutBox> {
         self.boxes.get(&id)
+    }
+
+    /// Return layout boxes belonging to the DOM ancestors of a node,
+    /// ordered from the nearest ancestor outwards.
+    pub fn ancestor_boxes(&self, id: NodeId) -> Vec<&LayoutBox> {
+        let mut result = Vec::new();
+        let mut current = self.parent_ids.get(&id).copied();
+
+        while let Some(parent_id) = current {
+            if let Some(layout_box) = self.boxes.get(&parent_id) {
+                result.push(layout_box);
+            }
+            current = self.parent_ids.get(&parent_id).copied();
+        }
+
+        result
     }
 
     /// Return all boxes sorted by DOM node ID.
@@ -854,6 +871,28 @@ fn layout_document_internal<'a>(
     };
 
     let document_height = builder.layout_children(document.root(), 0.0, 0.0, width);
+
+    // Keep parent links for every laid-out box and text node, including
+    // intermediate DOM ancestors that do not have their own layout box.
+    let layout_nodes = builder
+        .boxes
+        .keys()
+        .copied()
+        .chain(builder.fragments.iter().map(|fragment| fragment.node_id))
+        .collect::<Vec<_>>();
+
+    let mut parent_ids = HashMap::new();
+    for mut current in layout_nodes {
+        while let Some(node) = document.get(current) {
+            let Some(parent_id) = node.parent() else {
+                break;
+            };
+
+            parent_ids.entry(current).or_insert(parent_id);
+            current = parent_id;
+        }
+    }
+
     let viewport_y = height
         .map(|viewport_height| {
             finite_nonnegative(options.viewport_scroll_y_px, 0.0)
@@ -871,6 +910,7 @@ fn layout_document_internal<'a>(
         document_height,
         boxes: builder.boxes,
         fragments: builder.fragments,
+        parent_ids,
     }
 }
 
