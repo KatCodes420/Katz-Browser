@@ -125,6 +125,11 @@ const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum total font data retained during one layout operation.
 const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
+
+fn font_page_total(current: usize, additional: usize) -> Option<usize> {
+    let total = current.checked_add(additional)?;
+    (total <= MAX_TOTAL_FONT_BYTES).then_some(total)
+}
 /// Maximum number of @font-face declarations processed per layout operation.
 const MAX_FONT_FACES: usize = 64;
 
@@ -380,6 +385,8 @@ impl KatzBrowserSession {
             ..FontLoadReport::default()
         };
         let mut loaded_fonts = Vec::new();
+        // Track compressed download bytes and decoded font bytes separately.
+        let mut total_downloaded_bytes = 0usize;
         let mut total_bytes = 0usize;
         let mut seen_resources: HashSet<FontCacheKey> = HashSet::new();
 
@@ -465,6 +472,7 @@ impl KatzBrowserSession {
                         family: rule.font_family.clone(),
                         weight: rule.font_weight.clone(),
                         style: rule.font_style.clone(),
+                        unicode_range: rule.unicode_range.clone(),
                         face,
                     });
                     report.cache_hits += 1;
@@ -491,38 +499,53 @@ impl KatzBrowserSession {
                     }
                 };
 
+                // Charge every received response body, including unsupported
+                // MIME types and fonts that subsequently fail to decode.
+                let compressed_byte_count = fetched.response.body.len();
+                let Some(next_downloaded_bytes) =
+                    font_page_total(total_downloaded_bytes, compressed_byte_count)
+                else {
+                    last_error = format!(
+                        "total downloaded font data would exceed the {}-byte page limit",
+                        MAX_TOTAL_FONT_BYTES
+                    );
+                    break;
+                };
+                total_downloaded_bytes = next_downloaded_bytes;
+
                 if let Err(reason) = validate_font_response(&fetched.response.content_type) {
                     last_error = reason;
                     continue;
                 }
 
-                let byte_count = fetched.response.body.len();
-                let is_new_resource = !seen_resources.contains(&cache_key);
-
-                if is_new_resource && total_bytes.saturating_add(byte_count) > MAX_TOTAL_FONT_BYTES
-                {
-                    last_error = format!(
-                        "total font data would exceed the {}-byte page limit",
-                        MAX_TOTAL_FONT_BYTES
-                    );
-                    break;
-                }
-
                 match FontFace::from_bytes(fetched.response.body) {
                     Ok(face) => {
-                        if is_new_resource {
-                            total_bytes += byte_count;
-                            seen_resources.insert(cache_key.clone());
-                        }
+                        let decoded_byte_count = face.byte_len();
 
-                        self.font_cache
-                            .borrow_mut()
-                            .insert(cache_key, face.clone(), byte_count);
+                        let Some(next_total_bytes) =
+                            font_page_total(total_bytes, decoded_byte_count)
+                        else {
+                            last_error = format!(
+                                "total decoded font data would exceed the {}-byte page limit",
+                                MAX_TOTAL_FONT_BYTES
+                            );
+                            break;
+                        };
+
+                        total_bytes = next_total_bytes;
+                        seen_resources.insert(cache_key.clone());
+
+                        self.font_cache.borrow_mut().insert(
+                            cache_key,
+                            face.clone(),
+                            decoded_byte_count,
+                        );
 
                         loaded_face = Some(LoadedFontFace {
                             family: rule.font_family.clone(),
                             weight: rule.font_weight.clone(),
                             style: rule.font_style.clone(),
+                            unicode_range: rule.unicode_range.clone(),
                             face,
                         });
                         break;
@@ -792,7 +815,11 @@ fn validate_font_response(content_type: &str) -> Result<(), String> {
         "font/ttf"
         | "font/otf"
         | "font/sfnt"
+        | "font/woff"
+        | "font/woff2"
         | "application/font-sfnt"
+        | "application/font-woff"
+        | "application/font-woff2"
         | "application/x-font-ttf"
         | "application/x-font-opentype"
         | "application/octet-stream" => Ok(()),
@@ -922,7 +949,10 @@ fn font_url_from_source_item(item: &str) -> Option<String> {
             .trim_matches('\'')
             .to_ascii_lowercase();
 
-        if !matches!(format_value.as_str(), "truetype" | "opentype") {
+        if !matches!(
+            format_value.as_str(),
+            "truetype" | "opentype" | "woff" | "woff2"
+        ) {
             return None;
         }
     }
@@ -1330,6 +1360,46 @@ mod external_stylesheet_loading_tests {
         }
 
         None
+    }
+
+    #[test]
+    fn font_source_urls_recognize_woff_and_woff2_format_hints() {
+        let sources = font_source_urls(
+            r#"url("regular.woff2") format("woff2"),
+               url("legacy.woff") format("woff"),
+               url("regular.ttf") format("truetype"),
+               url("unknown.bin") format("future-format")"#,
+        );
+
+        assert_eq!(
+            sources,
+            vec![
+                "regular.woff2".to_owned(),
+                "legacy.woff".to_owned(),
+                "regular.ttf".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn font_response_validation_accepts_woff_mime_types() {
+        assert!(validate_font_response("font/woff").is_ok());
+        assert!(validate_font_response("font/woff2").is_ok());
+        assert!(validate_font_response("application/font-woff").is_ok());
+        assert!(validate_font_response("application/font-woff2").is_ok());
+        assert!(validate_font_response("application/octet-stream").is_ok());
+        assert!(validate_font_response("text/html").is_err());
+    }
+
+    #[test]
+    fn font_page_budget_rejects_excess_and_integer_overflow() {
+        assert_eq!(
+            font_page_total(0, MAX_TOTAL_FONT_BYTES),
+            Some(MAX_TOTAL_FONT_BYTES)
+        );
+        assert_eq!(font_page_total(100, 200), Some(300));
+        assert_eq!(font_page_total(MAX_TOTAL_FONT_BYTES, 1), None);
+        assert_eq!(font_page_total(10, usize::MAX), None);
     }
 
     #[test]

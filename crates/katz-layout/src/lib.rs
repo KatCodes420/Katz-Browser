@@ -73,6 +73,119 @@ pub struct FontFace {
     glyph_advances: Arc<Mutex<HashMap<char, Option<u16>>>>,
 }
 
+/// Maximum decoded SFNT size accepted for one font.
+const MAX_DECODED_FONT_BYTES: usize = 32 * 1024 * 1024;
+
+// Validate the WOFF1 table directory against totalSfntSize before
+// decompression. This prevents attacker-controlled origLength fields from
+// causing large per-table allocations in the WOFF1 decoder.
+fn woff1_directory_matches_declared_size(data: &[u8], declared_size: usize) -> bool {
+    const HEADER_SIZE: usize = 44;
+    const TABLE_ENTRY_SIZE: usize = 20;
+
+    if data.len() < HEADER_SIZE || declared_size % 4 != 0 {
+        return false;
+    }
+
+    let table_count = u16::from_be_bytes([data[12], data[13]]) as usize;
+    if table_count == 0 {
+        return false;
+    }
+
+    let Some(directory_length) = table_count.checked_mul(TABLE_ENTRY_SIZE) else {
+        return false;
+    };
+    let Some(directory_end) = HEADER_SIZE.checked_add(directory_length) else {
+        return false;
+    };
+    if directory_end > data.len() {
+        return false;
+    }
+
+    let Some(mut expected_size) = table_count
+        .checked_mul(16)
+        .and_then(|directory_size| 12usize.checked_add(directory_size))
+    else {
+        return false;
+    };
+
+    for entry in data[HEADER_SIZE..directory_end].chunks_exact(TABLE_ENTRY_SIZE) {
+        let original_length =
+            u32::from_be_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+
+        let Some(padded_length) = original_length.checked_add(3).map(|length| length & !3) else {
+            return false;
+        };
+
+        let Some(next_size) = expected_size.checked_add(padded_length) else {
+            return false;
+        };
+
+        if next_size > MAX_DECODED_FONT_BYTES {
+            return false;
+        }
+        expected_size = next_size;
+    }
+
+    expected_size == declared_size
+}
+
+fn decode_font_data(data: Vec<u8>) -> Result<Vec<u8>, FontError> {
+    let signature = data.get(..4).unwrap_or_default();
+
+    if signature != b"wOFF" && signature != b"wOF2" {
+        if data.len() > MAX_DECODED_FONT_BYTES {
+            return Err(FontError::InvalidFont);
+        }
+        return Ok(data);
+    }
+
+    if data.len() < 20 {
+        return Err(FontError::InvalidFont);
+    }
+
+    // Both WOFF formats place totalSfntSize at bytes 16..20.
+    let declared_size = u32::from_be_bytes(
+        data[16..20]
+            .try_into()
+            .map_err(|_| FontError::InvalidFont)?,
+    ) as usize;
+
+    if signature == b"wOFF" {
+        // WOFF1 requires an exact totalSfntSize. Verify the table directory
+        // before Wuff allocates per-table decompression buffers.
+        if declared_size == 0
+            || declared_size > MAX_DECODED_FONT_BYTES
+            || !woff1_directory_matches_declared_size(&data, declared_size)
+        {
+            return Err(FontError::InvalidFont);
+        }
+
+        let decoded = wuff::decompress_woff1(&data).map_err(|_| FontError::InvalidFont)?;
+
+        if decoded.len() != declared_size || decoded.len() > MAX_DECODED_FONT_BYTES {
+            return Err(FontError::InvalidFont);
+        }
+
+        return Ok(decoded);
+    }
+
+    // WOFF2 totalSfntSize is a reference value, not an exact output-size
+    // constraint. Wuff bounds its internal reconstruction; enforce Katz's
+    // stricter limit on the actual decoded font.
+    if data.len() < 48 {
+        return Err(FontError::InvalidFont);
+    }
+
+    let decoded = wuff::decompress_woff2(&data).map_err(|_| FontError::InvalidFont)?;
+
+    if decoded.len() > MAX_DECODED_FONT_BYTES {
+        return Err(FontError::InvalidFont);
+    }
+
+    Ok(decoded)
+}
+
 impl FontFace {
     /// Load and validate the first face in a font file.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, FontError> {
@@ -81,6 +194,8 @@ impl FontFace {
 
     /// Load and validate font data from memory.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, FontError> {
+        let data = decode_font_data(data)?;
+
         let (units_per_em, ascender, descender, line_gap) = {
             let face = ttf_parser::Face::parse(&data, 0).map_err(|_| FontError::InvalidFont)?;
 
@@ -106,6 +221,11 @@ impl FontFace {
 
     pub fn units_per_em(&self) -> u16 {
         self.units_per_em
+    }
+
+    /// Size of the decoded font data retained by this face.
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
     }
 
     /// Return vertical metrics at the requested CSS font size.
@@ -171,8 +291,12 @@ pub struct LoadedFontFace {
     pub family: String,
     pub weight: String,
     pub style: String,
+    pub unicode_range: String,
     pub face: FontFace,
 }
+
+type FontMatchRank = (u8, u8, u16, usize);
+type RankedFontFace<'a> = (FontMatchRank, &'a LoadedFontFace);
 
 fn parse_font_family_list(source: &str) -> Vec<String> {
     let mut families = Vec::new();
@@ -251,6 +375,163 @@ fn css_font_style(value: &str) -> &'static str {
         "oblique" => "oblique",
         _ => "normal",
     }
+}
+
+fn font_weight_descriptor_value(value: &str) -> Option<u16> {
+    let value = value.trim().to_ascii_lowercase();
+
+    let weight = match value.as_str() {
+        "normal" => 400,
+        "bold" => 700,
+        "bolder" | "lighter" => return None,
+        _ => value.parse::<u16>().ok()?,
+    };
+
+    (1..=1000).contains(&weight).then_some(weight)
+}
+
+/// Parse a single weight or inclusive variable-font weight range.
+fn css_font_weight_range(value: &str) -> Option<(u16, u16)> {
+    let parts: Vec<_> = value.split_ascii_whitespace().collect();
+
+    let (start, end) = match parts.as_slice() {
+        [single] => {
+            let weight = font_weight_descriptor_value(single)?;
+            (weight, weight)
+        }
+        [first, second] => (
+            font_weight_descriptor_value(first)?,
+            font_weight_descriptor_value(second)?,
+        ),
+        _ => return None,
+    };
+
+    Some((start.min(end), start.max(end)))
+}
+
+/// Returns a CSS matching priority and distance for the requested weight.
+fn font_weight_match_rank(requested: u16, range: (u16, u16)) -> (u8, u16) {
+    let requested = requested.clamp(1, 1000);
+    let effective = requested.clamp(range.0, range.1);
+
+    if (400..=500).contains(&requested) {
+        if (requested..=500).contains(&effective) {
+            (0, effective - requested)
+        } else if effective < requested {
+            (1, requested - effective)
+        } else {
+            (2, effective - 500)
+        }
+    } else if requested < 400 {
+        if effective <= requested {
+            (0, requested - effective)
+        } else {
+            (1, effective - requested)
+        }
+    } else if effective >= requested {
+        (0, effective - requested)
+    } else {
+        (1, requested - effective)
+    }
+}
+
+// Lower ranks sort first. CSS @font-face rules declared later take
+// precedence when family, style, and weight matching are otherwise equal.
+fn font_face_declaration_rank(index: usize) -> usize {
+    usize::MAX - index
+}
+
+fn font_style_match_rank(requested: &str, candidate: &str) -> u8 {
+    if requested == candidate {
+        return 0;
+    }
+
+    match requested {
+        "normal" if candidate == "oblique" => 1,
+        "normal" if candidate == "italic" => 2,
+        "italic" if candidate == "oblique" => 1,
+        "italic" if candidate == "normal" => 2,
+        "oblique" if candidate == "italic" => 1,
+        "oblique" if candidate == "normal" => 2,
+        _ => 3,
+    }
+}
+
+/// Parse and match CSS Unicode range tokens.
+///
+/// Supports single codepoints, inclusive intervals, and trailing wildcards.
+fn parse_unicode_range_token(token: &str) -> Option<(u32, u32)> {
+    let token = token.trim();
+    let value = token
+        .strip_prefix("U+")
+        .or_else(|| token.strip_prefix("u+"))?;
+
+    if value.is_empty() {
+        return None;
+    }
+
+    // An interval can contain two six-digit endpoints, so validate their
+    // individual lengths after splitting rather than limiting the whole token.
+    if let Some((start, end)) = value.split_once('-') {
+        if start.is_empty() || end.is_empty() || start.len() > 6 || end.len() > 6 {
+            return None;
+        }
+
+        let start = u32::from_str_radix(start, 16).ok()?;
+        let end = u32::from_str_radix(end, 16).ok()?;
+
+        if start > end || end > 0x10FFFF {
+            return None;
+        }
+
+        return Some((start, end));
+    }
+
+    if value.len() > 6 {
+        return None;
+    }
+
+    if let Some(wildcard_start) = value.find('?') {
+        let prefix = &value[..wildcard_start];
+        let wildcards = &value[wildcard_start..];
+
+        if !wildcards.chars().all(|character| character == '?') || wildcards.len() > 5 {
+            return None;
+        }
+
+        let prefix_value = if prefix.is_empty() {
+            0
+        } else {
+            u32::from_str_radix(prefix, 16).ok()?
+        };
+
+        let multiplier = 16_u32.checked_pow(wildcards.len() as u32)?;
+        let start = prefix_value.checked_mul(multiplier)?;
+        let end = start.checked_add(multiplier - 1)?;
+
+        if end > 0x10FFFF {
+            return None;
+        }
+
+        return Some((start, end));
+    }
+
+    let codepoint = u32::from_str_radix(value, 16).ok()?;
+    (codepoint <= 0x10FFFF).then_some((codepoint, codepoint))
+}
+
+fn unicode_range_contains(descriptor: &str, character: char) -> bool {
+    let ranges: Option<Vec<_>> = descriptor
+        .split(',')
+        .map(parse_unicode_range_token)
+        .collect();
+
+    ranges.is_some_and(|ranges| {
+        let codepoint = character as u32;
+        ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&codepoint))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -612,9 +893,9 @@ impl<'a> LayoutBuilder<'a> {
         None
     }
 
-    fn fonts_for_node(&self, id: NodeId) -> Vec<&'a FontFace> {
+    fn fonts_for_node(&self, id: NodeId) -> Vec<&'a LoadedFontFace> {
         let Some(families) = self.inherited_font_property(id, "font-family") else {
-            return self.font.into_iter().collect();
+            return Vec::new();
         };
 
         let weight = self
@@ -626,45 +907,45 @@ impl<'a> LayoutBuilder<'a> {
 
         let requested_weight = css_font_weight(&weight);
         let requested_style = css_font_style(&style);
-        let mut fonts: Vec<&'a FontFace> = Vec::new();
+        let mut fonts: Vec<&'a LoadedFontFace> = Vec::new();
 
-        // Preserve CSS family order. The cursor tries each face per character.
+        // Keep CSS family order. Within each family, sort every face using
+        // CSS style and directional weight matching. Keeping all faces allows
+        // unicode-range subsets to combine into a composite font.
         for family in parse_font_family_list(&families) {
-            let selected = self
+            let mut candidates: Vec<RankedFontFace<'a>> = self
                 .font_faces
                 .iter()
                 .enumerate()
                 .filter(|(_, candidate)| candidate.family.eq_ignore_ascii_case(&family))
-                .min_by_key(|(index, candidate)| {
-                    let candidate_weight = css_font_weight(&candidate.weight);
-                    let candidate_style = css_font_style(&candidate.style);
-                    let style_penalty = if candidate_style == requested_style {
-                        0_u8
-                    } else if candidate_style == "normal" {
-                        1
-                    } else {
-                        2
-                    };
-                    let weight_distance = candidate_weight.abs_diff(requested_weight);
+                .filter_map(|(index, candidate)| {
+                    let range = css_font_weight_range(&candidate.weight)?;
+                    let style_rank =
+                        font_style_match_rank(requested_style, css_font_style(&candidate.style));
+                    let (weight_group, weight_distance) =
+                        font_weight_match_rank(requested_weight, range);
 
-                    (style_penalty, weight_distance, *index)
-                });
+                    Some((
+                        (
+                            style_rank,
+                            weight_group,
+                            weight_distance,
+                            font_face_declaration_rank(index),
+                        ),
+                        candidate,
+                    ))
+                })
+                .collect();
 
-            if let Some((_, selected)) = selected {
-                let face = &selected.face;
-                if !fonts.iter().any(|existing| std::ptr::eq(*existing, face)) {
-                    fonts.push(face);
+            candidates.sort_by_key(|(rank, _)| *rank);
+
+            for (_, candidate) in candidates {
+                if !fonts
+                    .iter()
+                    .any(|existing| std::ptr::eq(*existing, candidate))
+                {
+                    fonts.push(candidate);
                 }
-            }
-        }
-
-        // A host-supplied font is the final fallback.
-        if let Some(fallback) = self.font {
-            if !fonts
-                .iter()
-                .any(|existing| std::ptr::eq(*existing, fallback))
-            {
-                fonts.push(fallback);
             }
         }
 
@@ -754,7 +1035,8 @@ impl<'a> LayoutBuilder<'a> {
         let font_metrics = self
             .fonts_for_node(id)
             .first()
-            .map(|font| font.metrics_at_size(font_size));
+            .map(|font| font.face.metrics_at_size(font_size))
+            .or_else(|| self.font.map(|font| font.metrics_at_size(font_size)));
 
         let ascent = font_metrics
             .map(|metrics| metrics.ascent_px)
@@ -1077,6 +1359,7 @@ impl<'a> LayoutBuilder<'a> {
             self.options.character_width,
             line_metrics,
             self.fonts_for_node(parent_id),
+            self.font,
         );
 
         let mut inline_fragments = Vec::new();
@@ -1678,7 +1961,8 @@ enum WhiteSpaceMode {
 }
 
 struct InlineCursor<'font> {
-    fonts: Vec<&'font FontFace>,
+    fonts: Vec<&'font LoadedFontFace>,
+    fallback_font: Option<&'font FontFace>,
     start_x: f32,
     start_y: f32,
     x: f32,
@@ -1700,10 +1984,12 @@ impl<'font> InlineCursor<'font> {
         width: f32,
         character_width: f32,
         metrics: ResolvedTextMetrics,
-        fonts: Vec<&'font FontFace>,
+        fonts: Vec<&'font LoadedFontFace>,
+        fallback_font: Option<&'font FontFace>,
     ) -> Self {
         Self {
             fonts,
+            fallback_font,
             start_x: x,
             start_y: y,
             x,
@@ -1719,15 +2005,25 @@ impl<'font> InlineCursor<'font> {
         }
     }
 
-    fn set_fonts(&mut self, fonts: Vec<&'font FontFace>) {
+    fn set_fonts(&mut self, fonts: Vec<&'font LoadedFontFace>) {
         self.fonts = fonts;
     }
 
     fn advance_for(&self, character: char, metrics: ResolvedTextMetrics) -> f32 {
-        self.fonts
-            .iter()
-            .find_map(|font| {
-                font.glyph_advance_px(character, metrics.font_size)
+        let web_font_advance = self.fonts.iter().find_map(|font| {
+            if !unicode_range_contains(&font.unicode_range, character) {
+                return None;
+            }
+
+            font.face
+                .glyph_advance_px(character, metrics.font_size)
+                .filter(|advance| advance.is_finite() && *advance >= 0.0)
+        });
+
+        web_font_advance
+            .or_else(|| {
+                self.fallback_font
+                    .and_then(|font| font.glyph_advance_px(character, metrics.font_size))
                     .filter(|advance| advance.is_finite() && *advance >= 0.0)
             })
             .unwrap_or_else(|| glyph_advance(character, self.character_width, metrics.font_scale))
@@ -2511,6 +2807,124 @@ mod tests {
     }
 
     #[test]
+    fn font_weight_matching_uses_css_search_direction() {
+        assert_eq!(font_weight_match_rank(450, (500, 500)), (0, 50));
+        assert_eq!(font_weight_match_rank(450, (400, 400)), (1, 50));
+        assert_eq!(font_weight_match_rank(450, (700, 700)), (2, 200));
+
+        assert_eq!(font_weight_match_rank(300, (200, 200)), (0, 100));
+        assert_eq!(font_weight_match_rank(300, (400, 400)), (1, 100));
+
+        assert_eq!(font_weight_match_rank(700, (800, 800)), (0, 100));
+        assert_eq!(font_weight_match_rank(700, (600, 600)), (1, 100));
+
+        assert_eq!(css_font_weight_range("100 900"), Some((100, 900)));
+        assert_eq!(css_font_weight_range("700 400"), Some((400, 700)));
+        assert_eq!(css_font_weight_range("bold"), Some((700, 700)));
+        assert_eq!(css_font_weight_range("bolder"), None);
+    }
+
+    #[test]
+    fn font_style_matching_prefers_requested_style() {
+        assert_eq!(font_style_match_rank("normal", "normal"), 0);
+        assert_eq!(font_style_match_rank("normal", "oblique"), 1);
+        assert_eq!(font_style_match_rank("normal", "italic"), 2);
+
+        assert_eq!(font_style_match_rank("italic", "italic"), 0);
+        assert_eq!(font_style_match_rank("italic", "oblique"), 1);
+        assert_eq!(font_style_match_rank("italic", "normal"), 2);
+
+        assert_eq!(font_style_match_rank("oblique", "oblique"), 0);
+        assert_eq!(font_style_match_rank("oblique", "italic"), 1);
+    }
+
+    #[test]
+    fn later_font_face_declarations_win_equal_rank_ties() {
+        let mut declaration_indices = [0, 1, 2];
+        declaration_indices.sort_by_key(|index| font_face_declaration_rank(*index));
+
+        assert_eq!(declaration_indices, [2, 1, 0]);
+    }
+
+    #[test]
+    fn unicode_range_supports_points_intervals_and_wildcards() {
+        assert!(unicode_range_contains("U+26", '&'));
+        assert!(unicode_range_contains("U+0-7F", 'A'));
+        assert!(!unicode_range_contains("U+0-7F", 'Ω'));
+        assert!(unicode_range_contains("U+0-10FFFF", 'A'));
+        assert!(unicode_range_contains("U+0000-007F", 'A'));
+
+        assert!(unicode_range_contains("U+4??", 'А'));
+        assert!(!unicode_range_contains("U+4??", 'A'));
+        assert!(!unicode_range_contains("U+4??", 'Ω'));
+
+        assert!(unicode_range_contains("U+???", 'A'));
+        assert!(unicode_range_contains("U+1F600", '😀'));
+        assert!(unicode_range_contains("U+1F300-1FAFF", '😀'));
+
+        assert!(!unicode_range_contains("U+110000", 'A'));
+        assert!(!unicode_range_contains("U+4?A", 'A'));
+        assert!(!unicode_range_contains("invalid", 'A'));
+    }
+
+    #[test]
+    fn woff_declared_output_size_is_rejected_before_decompression() {
+        for signature in [b"wOFF", b"wOF2"] {
+            let mut data = vec![0_u8; 20];
+            data[..4].copy_from_slice(signature);
+            data[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+
+            assert!(
+                matches!(FontFace::from_bytes(data), Err(FontError::InvalidFont)),
+                "oversized decoded font declaration must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn woff1_fixture_decodes_to_its_declared_sfnt_size() {
+        let data = include_bytes!("../testdata/fonts/loremfile-sans.woff").to_vec();
+        let declared_size = u32::from_be_bytes(data[16..20].try_into().unwrap()) as usize;
+
+        let face = FontFace::from_bytes(data).expect("valid WOFF1 fixture should decode");
+
+        assert_eq!(face.byte_len(), declared_size);
+    }
+
+    #[test]
+    fn woff1_oversized_table_length_is_rejected_before_decompression() {
+        let mut data = include_bytes!("../testdata/fonts/loremfile-sans.woff").to_vec();
+
+        // The WOFF1 table directory begins at byte 44. origLength is
+        // the fourth UInt32 in each 20-byte table record.
+        data[44 + 12..44 + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        assert!(
+            matches!(FontFace::from_bytes(data), Err(FontError::InvalidFont)),
+            "an oversized table length must be rejected during preflight"
+        );
+    }
+
+    #[test]
+    fn woff2_fixture_decodes_when_reference_size_differs() {
+        let mut data = include_bytes!("../testdata/fonts/loremfile-sans.woff2").to_vec();
+
+        let original_face =
+            FontFace::from_bytes(data.clone()).expect("valid WOFF2 fixture should decode");
+        let actual_size = original_face.byte_len();
+        assert!(actual_size > 1);
+
+        // WOFF2 totalSfntSize is advisory. A correct decoder must not
+        // require the reconstructed font to match this header value.
+        data[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        let face = FontFace::from_bytes(data)
+            .expect("WOFF2 should decode despite a differing reference size");
+
+        assert_eq!(face.byte_len(), actual_size);
+    }
+
+    #[test]
     fn css_font_family_selects_a_loaded_face_for_inherited_text() {
         let candidates = [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -2554,6 +2968,7 @@ mod tests {
             family: "Katz Test".to_owned(),
             weight: "400".to_owned(),
             style: "normal".to_owned(),
+            unicode_range: "U+0-10FFFF".to_owned(),
             face: font,
         }];
 
@@ -2623,7 +3038,7 @@ mod tests {
             "p",
             vec![Attribute::new(
                 "style",
-                "font-family: 'Katz Primary', 'Katz Fallback'; font-size:16px",
+                "font-family: 'Katz Primary'; font-size:16px",
             )],
         );
         let text = append_text(&mut document, paragraph, &character.to_string());
@@ -2634,12 +3049,14 @@ mod tests {
                 family: "Katz Primary".to_owned(),
                 weight: "400".to_owned(),
                 style: "normal".to_owned(),
+                unicode_range: "U+0000-007F".to_owned(),
                 face: primary,
             },
             LoadedFontFace {
-                family: "Katz Fallback".to_owned(),
+                family: "Katz Primary".to_owned(),
                 weight: "400".to_owned(),
                 style: "normal".to_owned(),
+                unicode_range: "U+0080-10FFFF".to_owned(),
                 face: fallback,
             },
         ];

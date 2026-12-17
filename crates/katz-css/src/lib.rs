@@ -99,6 +99,8 @@ pub struct FontFaceRule {
     pub src: String,
     pub font_weight: String,
     pub font_style: String,
+    /// Unicode codepoint ranges covered by this face.
+    pub unicode_range: String,
     /// URL of the stylesheet containing this rule, when externally loaded.
     pub base_url: Option<String>,
 }
@@ -279,6 +281,9 @@ fn parse_font_face_rule(source: &str, base_url: Option<&str>) -> Option<FontFace
         src,
         font_weight: descriptor("font-weight").unwrap_or("normal").to_owned(),
         font_style: descriptor("font-style").unwrap_or("normal").to_owned(),
+        unicode_range: descriptor("unicode-range")
+            .unwrap_or("U+0-10FFFF")
+            .to_owned(),
         base_url: base_url.map(str::to_owned),
     })
 }
@@ -2076,6 +2081,7 @@ mod tests {
                 src: url("/fonts/katz-regular.ttf") format("truetype");
                 font-weight: 400;
                 font-style: normal;
+                unicode-range: U+0000-00FF, U+20??;
             }
 
             @media screen {
@@ -2113,11 +2119,13 @@ mod tests {
         );
         assert_eq!(regular.font_weight, "400");
         assert_eq!(regular.font_style, "normal");
+        assert_eq!(regular.unicode_range, "U+0000-00FF, U+20??");
 
         let display = &stylesheet.font_faces()[1];
         assert_eq!(display.font_family, "Katz Display");
         assert_eq!(display.font_weight, "700");
         assert_eq!(display.font_style, "italic");
+        assert_eq!(display.unicode_range, "U+0-10FFFF");
     }
 
     #[test]

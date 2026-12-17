@@ -8,6 +8,7 @@ rust-version.workspace = true
 katz-dom = { path = "../katz-dom" }
 katz-css = { path = "../katz-css" }
 ttf-parser = "0.25.1"
+wuff = "0.2.10"
 
 [lints]
 workspace = true
