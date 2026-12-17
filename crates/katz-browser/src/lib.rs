@@ -899,4 +899,110 @@ mod external_stylesheet_loading_tests {
         assert_eq!(computed.display(), Some("block"));
         assert_eq!(computed.visibility(), "hidden");
     }
+
+    #[test]
+    fn linked_stylesheets_respect_screen_and_print_media_contexts() {
+        use katz_css::MediaType;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><link rel=\"stylesheet\" media=\"print\" href=\"/print.css\"><style>#target { display: block; }</style></head><body><p id=\"target\">media filtering works</p></body></html>",
+                            ),
+                            "/print.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#target { display: none; visibility: hidden; }",
+                            ),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let screen_context = MediaContext {
+            media_type: MediaType::Screen,
+            viewport_width_px: Some(1280),
+        };
+
+        let (screen_styles, screen_report) =
+            session.computed_styles_for_media(screen_context).unwrap();
+
+        assert_eq!(screen_report.discovered, 0);
+        assert_eq!(screen_report.loaded, 0);
+        assert_eq!(screen_report.skipped, 0);
+        assert!(screen_report.errors.is_empty());
+
+        let document = session.runtime().unwrap().document();
+        let target = find_id(&document, document.root(), "target").unwrap();
+        let screen_style = screen_styles.get(target).unwrap();
+
+        assert_eq!(screen_style.display(), Some("block"));
+        assert_eq!(screen_style.visibility(), "visible");
+
+        let print_context = MediaContext {
+            media_type: MediaType::Print,
+            viewport_width_px: Some(1280),
+        };
+
+        let (print_styles, print_report) =
+            session.computed_styles_for_media(print_context).unwrap();
+
+        assert_eq!(print_report.discovered, 1);
+        assert_eq!(print_report.loaded, 1);
+        assert_eq!(print_report.skipped, 0);
+        assert!(print_report.errors.is_empty());
+
+        let print_style = print_styles.get(target).unwrap();
+
+        // The embedded rule follows the link and therefore wins for display.
+        assert_eq!(print_style.display(), Some("block"));
+
+        // The print-only external sheet must still contribute visibility.
+        assert_eq!(print_style.visibility(), "hidden");
+
+        let requests = server.join().expect("HTTP test server panicked");
+        assert_eq!(
+            requests,
+            vec!["/index.html", "/print.css"],
+            "screen must not fetch the print-only stylesheet"
+        );
+    }
 }
