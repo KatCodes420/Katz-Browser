@@ -59,8 +59,13 @@ enum PseudoClass {
     FirstChild,
     LastChild,
     OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
     NthChild(NthExpression),
     NthLastChild(NthExpression),
+    NthOfType(NthExpression),
+    NthLastOfType(NthExpression),
     Empty,
     Not(Box<CompoundSelector>),
 }
@@ -84,6 +89,23 @@ struct StyleRule {
     declarations: Vec<Declaration>,
 }
 
+/// Media output target used when evaluating CSS media queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaType {
+    #[default]
+    Screen,
+    Print,
+}
+
+/// Explicit environment for media-query evaluation.
+///
+/// Missing viewport width means unknown, not an assumed device width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaContext {
+    pub media_type: MediaType,
+    pub viewport_width_px: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
     rules: Vec<StyleRule>,
@@ -99,10 +121,20 @@ impl Stylesheet {
     }
 }
 
-/// Parse ordinary CSS style rules. At-rules such as @media and @supports are
-/// skipped as complete blocks in this initial version.
+/// Parse ordinary CSS rules using the default screen environment.
 pub fn parse_stylesheet(source: &str) -> Stylesheet {
+    parse_stylesheet_with_media(source, MediaContext::default())
+}
+
+/// Parse a stylesheet while evaluating @media rules against an explicit
+/// media environment. Nested matching @media blocks are supported.
+pub fn parse_stylesheet_with_media(source: &str, media_context: MediaContext) -> Stylesheet {
     let source = strip_comments(source);
+    let rules = parse_stylesheet_rules(&source, &media_context);
+    Stylesheet { rules }
+}
+
+fn parse_stylesheet_rules(source: &str, media_context: &MediaContext) -> Vec<StyleRule> {
     let bytes = source.as_bytes();
     let mut cursor = 0;
     let mut rules = Vec::new();
@@ -131,9 +163,15 @@ pub fn parse_stylesheet(source: &str) -> Stylesheet {
             break;
         };
 
-        if !prelude.starts_with('@') {
+        let block = &source[delimiter + 1..close];
+
+        if let Some(query) = media_rule_query(prelude) {
+            if media_query_matches(query, media_context) {
+                rules.extend(parse_stylesheet_rules(block, media_context));
+            }
+        } else if !prelude.starts_with('@') {
             let selectors = parse_selector_list(prelude);
-            let declarations = parse_declarations(&source[delimiter + 1..close]);
+            let declarations = parse_declarations(block);
 
             if !selectors.is_empty() && !declarations.is_empty() {
                 rules.push(StyleRule {
@@ -146,7 +184,150 @@ pub fn parse_stylesheet(source: &str) -> Stylesheet {
         cursor = close + 1;
     }
 
-    Stylesheet { rules }
+    rules
+}
+
+fn media_rule_query(prelude: &str) -> Option<&str> {
+    let prelude = prelude.trim();
+    let name = prelude.get(..6)?;
+
+    if !name.eq_ignore_ascii_case("@media") {
+        return None;
+    }
+
+    let rest = prelude.get(6..)?;
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_whitespace() || character == '(')
+    {
+        return None;
+    }
+
+    Some(rest.trim())
+}
+
+/// Evaluate a supported CSS media query against an explicit environment.
+///
+/// Supports screen, print, all, comma-separated alternatives, `and`,
+/// `not`, `only`, min-width, and max-width in CSS pixels.
+pub fn media_query_matches(query: &str, context: &MediaContext) -> bool {
+    let query = query.trim();
+
+    if query.is_empty() {
+        return true;
+    }
+
+    split_top_level(query, ',')
+        .iter()
+        .any(|alternative| media_query_matches_one(alternative.trim(), context).unwrap_or(false))
+}
+
+fn media_query_matches_one(query: &str, context: &MediaContext) -> Option<bool> {
+    let mut query = query.trim();
+    let mut negate = false;
+
+    if query
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("only "))
+    {
+        query = query.get(5..)?;
+    } else if query
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("not "))
+    {
+        negate = true;
+        query = query.get(4..)?;
+    }
+
+    let components = split_media_query_and(query);
+    let first = components.first()?.trim();
+
+    let (mut matches, feature_start) = if first.starts_with('(') {
+        (true, 0)
+    } else {
+        let media_matches = match first.to_ascii_lowercase().as_str() {
+            "all" => true,
+            "screen" => context.media_type == MediaType::Screen,
+            "print" => context.media_type == MediaType::Print,
+            _ => return None,
+        };
+
+        (media_matches, 1)
+    };
+
+    for component in components.iter().skip(feature_start) {
+        matches &= media_feature_matches(component.trim(), context)?;
+    }
+
+    Some(if negate { !matches } else { matches })
+}
+
+fn split_media_query_and(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut components = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+
+        let is_and = depth == 0
+            && index + 3 <= bytes.len()
+            && bytes[index..index + 3].eq_ignore_ascii_case(b"and")
+            && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+            && (index + 3 == bytes.len() || bytes[index + 3].is_ascii_whitespace());
+
+        if is_and {
+            components.push(source[start..index].trim());
+            index += 3;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+
+    components.push(source[start..].trim());
+    components
+}
+
+fn media_feature_matches(component: &str, context: &MediaContext) -> Option<bool> {
+    let inner = component.strip_prefix('(')?.strip_suffix(')')?.trim();
+
+    let (feature, value) = inner.split_once(':')?;
+    let required_width = parse_media_width(value)?;
+    let viewport_width = context.viewport_width_px? as f64;
+
+    match feature.trim().to_ascii_lowercase().as_str() {
+        "min-width" => Some(viewport_width >= required_width),
+        "max-width" => Some(viewport_width <= required_width),
+        _ => None,
+    }
+}
+
+fn parse_media_width(value: &str) -> Option<f64> {
+    let value = value.trim();
+
+    let numeric = if value.ends_with("px") {
+        value.strip_suffix("px")?.trim()
+    } else if value == "0" {
+        "0"
+    } else {
+        return None;
+    };
+
+    let width = numeric.parse::<f64>().ok()?;
+
+    if !width.is_finite() || width < 0.0 {
+        return None;
+    }
+
+    Some(width)
 }
 
 /// Parse declarations from an inline style attribute or a rule block.
@@ -583,16 +764,21 @@ fn parse_pseudo_class(name: &str, argument: Option<&[u8]>) -> Option<PseudoClass
         "first-child" if argument.is_none() => Some(PseudoClass::FirstChild),
         "last-child" if argument.is_none() => Some(PseudoClass::LastChild),
         "only-child" if argument.is_none() => Some(PseudoClass::OnlyChild),
+        "first-of-type" if argument.is_none() => Some(PseudoClass::FirstOfType),
+        "last-of-type" if argument.is_none() => Some(PseudoClass::LastOfType),
+        "only-of-type" if argument.is_none() => Some(PseudoClass::OnlyOfType),
         "empty" if argument.is_none() => Some(PseudoClass::Empty),
 
-        "nth-child" | "nth-last-child" => {
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let input = std::str::from_utf8(argument?).ok()?;
             let expression = parse_nth_expression(input)?;
 
-            if name == "nth-child" {
-                Some(PseudoClass::NthChild(expression))
-            } else {
-                Some(PseudoClass::NthLastChild(expression))
+            match name {
+                "nth-child" => Some(PseudoClass::NthChild(expression)),
+                "nth-last-child" => Some(PseudoClass::NthLastChild(expression)),
+                "nth-of-type" => Some(PseudoClass::NthOfType(expression)),
+                "nth-last-of-type" => Some(PseudoClass::NthLastOfType(expression)),
+                _ => None,
             }
         }
 
@@ -873,6 +1059,44 @@ fn element_sibling_position(document: &Document, id: NodeId) -> Option<(usize, u
     Some((position + 1, elements.len()))
 }
 
+fn element_sibling_type_position(document: &Document, id: NodeId) -> Option<(usize, usize)> {
+    let node = document.get(id)?;
+    let element = node.element()?;
+    let parent_id = node.parent()?;
+    let parent = document.get(parent_id)?;
+
+    let mut position = 0;
+    let mut count = 0;
+
+    for sibling_id in parent.children() {
+        let Some(sibling) = document.get(*sibling_id) else {
+            continue;
+        };
+        let Some(sibling_element) = sibling.element() else {
+            continue;
+        };
+
+        let same_type = element.namespace == sibling_element.namespace
+            && if element.namespace == ElementNamespace::Html {
+                element
+                    .tag_name
+                    .eq_ignore_ascii_case(&sibling_element.tag_name)
+            } else {
+                element.tag_name == sibling_element.tag_name
+            };
+
+        if same_type {
+            count += 1;
+
+            if *sibling_id == id {
+                position = count;
+            }
+        }
+    }
+
+    (position > 0).then_some((position, count))
+}
+
 fn matches_pseudo_class(document: &Document, id: NodeId, pseudo: &PseudoClass) -> bool {
     let Some(node) = document.get(id) else {
         return false;
@@ -895,10 +1119,29 @@ fn matches_pseudo_class(document: &Document, id: NodeId, pseudo: &PseudoClass) -
             element_sibling_position(document, id).is_some_and(|(_, count)| count == 1)
         }
 
+        PseudoClass::FirstOfType => {
+            element_sibling_type_position(document, id).is_some_and(|(position, _)| position == 1)
+        }
+
+        PseudoClass::LastOfType => element_sibling_type_position(document, id)
+            .is_some_and(|(position, count)| position == count),
+
+        PseudoClass::OnlyOfType => {
+            element_sibling_type_position(document, id).is_some_and(|(_, count)| count == 1)
+        }
+
         PseudoClass::NthChild(expression) => element_sibling_position(document, id)
             .is_some_and(|(position, _)| nth_expression_matches(*expression, position)),
 
         PseudoClass::NthLastChild(expression) => element_sibling_position(document, id)
+            .is_some_and(|(position, count)| {
+                nth_expression_matches(*expression, count - position + 1)
+            }),
+
+        PseudoClass::NthOfType(expression) => element_sibling_type_position(document, id)
+            .is_some_and(|(position, _)| nth_expression_matches(*expression, position)),
+
+        PseudoClass::NthLastOfType(expression) => element_sibling_type_position(document, id)
             .is_some_and(|(position, count)| {
                 nth_expression_matches(*expression, count - position + 1)
             }),
@@ -1162,19 +1405,40 @@ impl ComputedStyles {
     }
 }
 
-/// Gather embedded style elements, then calculate the cascade for each node.
-/// External linked stylesheets and media-query evaluation are not yet included.
+/// Compute styles using the default screen environment with unknown width.
 pub fn compute_styles(document: &Document) -> ComputedStyles {
-    compute_styles_with_external_stylesheets(document, &[])
+    compute_styles_for_media(document, MediaContext::default())
 }
 
-/// Compute styles using externally fetched stylesheets keyed by their link
-/// element NodeId. Stylesheet source order follows document order.
+/// Compute styles using an explicit media environment.
+pub fn compute_styles_for_media(
+    document: &Document,
+    media_context: MediaContext,
+) -> ComputedStyles {
+    compute_styles_with_external_stylesheets_and_media(document, &[], media_context)
+}
+
+/// Compute styles using externally fetched stylesheets with default media.
 pub fn compute_styles_with_external_stylesheets(
     document: &Document,
     external_stylesheets: &[(NodeId, String)],
 ) -> ComputedStyles {
-    let stylesheets = collect_stylesheets(document, external_stylesheets);
+    compute_styles_with_external_stylesheets_and_media(
+        document,
+        external_stylesheets,
+        MediaContext::default(),
+    )
+}
+
+/// Compute styles using external sheets and an explicit media environment.
+/// External sheet rules retain their matching link element's document order.
+pub fn compute_styles_with_external_stylesheets_and_media(
+    document: &Document,
+    external_stylesheets: &[(NodeId, String)],
+    media_context: MediaContext,
+) -> ComputedStyles {
+    let stylesheets = collect_stylesheets(document, external_stylesheets, &media_context);
+
     let rules = stylesheets
         .into_iter()
         .flat_map(|stylesheet| stylesheet.rules)
@@ -1196,6 +1460,7 @@ pub fn compute_styles_with_external_stylesheets(
 fn collect_stylesheets(
     document: &Document,
     external_stylesheets: &[(NodeId, String)],
+    media_context: &MediaContext,
 ) -> Vec<Stylesheet> {
     let mut sheets = Vec::new();
     let mut pending = vec![document.root()];
@@ -1208,12 +1473,9 @@ fn collect_stylesheets(
         if let Some(element) = node.element() {
             if element.namespace == ElementNamespace::Html {
                 let disabled = attribute_value(document, id, "disabled").is_some();
-                let media = attribute_value(document, id, "media")
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
+                let media = attribute_value(document, id, "media").unwrap_or("").trim();
 
-                if !disabled && matches!(media.as_str(), "" | "all" | "screen") {
+                if !disabled && media_query_matches(media, media_context) {
                     if element.tag_name.eq_ignore_ascii_case("style") {
                         let mut source = String::new();
                         let mut style_pending =
@@ -1234,7 +1496,7 @@ fn collect_stylesheets(
                             }
                         }
 
-                        sheets.push(parse_stylesheet(&source));
+                        sheets.push(parse_stylesheet_with_media(&source, *media_context));
                     } else if element.tag_name.eq_ignore_ascii_case("link") {
                         let is_stylesheet = attribute_value(document, id, "rel")
                             .unwrap_or("")
@@ -1427,6 +1689,148 @@ mod tests {
         document
             .insert_node_before(style, text, None)
             .expect("style text should be inserted");
+    }
+
+    #[test]
+    fn media_queries_match_type_width_lists_and_nested_rules() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(&mut document, body, "p", Vec::new());
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                p { --base: yes; }
+
+                @media screen {
+                    p { --screen: yes; }
+                }
+
+                @media print {
+                    p { --print: yes; }
+                }
+
+                @media screen and (min-width: 600px) {
+                    p { --wide: yes; }
+                }
+
+                @media screen and (max-width: 500px) {
+                    p { --narrow: yes; }
+                }
+
+                @media screen and (min-width: 600px), print {
+                    p { --combined: yes; }
+                }
+
+                @media screen {
+                    @media (min-width: 600px) {
+                        p { --nested: yes; }
+                    }
+                }
+            "#,
+        );
+
+        let screen_unknown = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: None,
+            },
+        );
+        let style = screen_unknown.get(paragraph).unwrap();
+
+        assert_eq!(style.get("--base"), Some("yes"));
+        assert_eq!(style.get("--screen"), Some("yes"));
+        assert_eq!(style.get("--print"), None);
+        assert_eq!(style.get("--wide"), None);
+        assert_eq!(style.get("--narrow"), None);
+        assert_eq!(style.get("--combined"), None);
+        assert_eq!(style.get("--nested"), None);
+
+        let wide_screen = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: Some(800),
+            },
+        );
+        let style = wide_screen.get(paragraph).unwrap();
+
+        assert_eq!(style.get("--screen"), Some("yes"));
+        assert_eq!(style.get("--wide"), Some("yes"));
+        assert_eq!(style.get("--narrow"), None);
+        assert_eq!(style.get("--combined"), Some("yes"));
+        assert_eq!(style.get("--nested"), Some("yes"));
+
+        let narrow_screen = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: Some(400),
+            },
+        );
+        let style = narrow_screen.get(paragraph).unwrap();
+
+        assert_eq!(style.get("--wide"), None);
+        assert_eq!(style.get("--narrow"), Some("yes"));
+        assert_eq!(style.get("--nested"), None);
+
+        let print = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Print,
+                viewport_width_px: None,
+            },
+        );
+        let style = print.get(paragraph).unwrap();
+
+        assert_eq!(style.get("--screen"), None);
+        assert_eq!(style.get("--print"), Some("yes"));
+        assert_eq!(style.get("--wide"), None);
+        assert_eq!(style.get("--combined"), Some("yes"));
+        assert_eq!(style.get("--nested"), None);
+    }
+
+    #[test]
+    fn style_element_media_attribute_uses_media_context() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+        let paragraph = append(&mut document, body, "p", Vec::new());
+
+        let style = append(
+            &mut document,
+            body,
+            "style",
+            vec![Attribute::new("media", "print")],
+        );
+        let text = document.create_text("p { --print-style: yes; }");
+        document
+            .insert_node_before(style, text, None)
+            .expect("style text should be inserted");
+
+        let screen = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Screen,
+                viewport_width_px: None,
+            },
+        );
+        assert_eq!(screen.get(paragraph).unwrap().get("--print-style"), None);
+
+        let print = compute_styles_for_media(
+            &document,
+            MediaContext {
+                media_type: MediaType::Print,
+                viewport_width_px: None,
+            },
+        );
+        assert_eq!(
+            print.get(paragraph).unwrap().get("--print-style"),
+            Some("yes")
+        );
     }
 
     #[test]
@@ -1695,6 +2099,60 @@ mod tests {
         assert_eq!(styles.get(fourth).unwrap().get("--last"), Some("yes"));
         assert_eq!(styles.get(empty).unwrap().get("--empty"), Some("yes"));
         assert_eq!(styles.get(only_child).unwrap().get("--only"), Some("yes"));
+    }
+
+    #[test]
+    fn type_aware_structural_pseudo_classes_match_mixed_siblings() {
+        let mut document = Document::new();
+        let root = document.root();
+        let body = append(&mut document, root, "body", Vec::new());
+
+        let mixed = append(&mut document, body, "section", Vec::new());
+
+        append(&mut document, mixed, "h2", Vec::new());
+        let first_paragraph = append(&mut document, mixed, "p", Vec::new());
+        append(&mut document, mixed, "span", Vec::new());
+        let second_paragraph = append(&mut document, mixed, "p", Vec::new());
+        let third_paragraph = append(&mut document, mixed, "p", Vec::new());
+
+        let only_group = append(&mut document, body, "section", Vec::new());
+        append(&mut document, only_group, "span", Vec::new());
+        let only_paragraph = append(&mut document, only_group, "p", Vec::new());
+
+        set_style_text(
+            &mut document,
+            body,
+            r#"
+                p:first-of-type { --first-type: yes; }
+                p:last-of-type { --last-type: yes; }
+                p:only-of-type { --only-type: yes; }
+                p:nth-of-type(2n) { --even-type: yes; }
+                p:nth-last-of-type(2) { --second-from-end-type: yes; }
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+
+        let first = styles.get(first_paragraph).unwrap();
+        assert_eq!(first.get("--first-type"), Some("yes"));
+        assert_eq!(first.get("--even-type"), None);
+        assert_eq!(first.get("--last-type"), None);
+
+        let second = styles.get(second_paragraph).unwrap();
+        assert_eq!(second.get("--even-type"), Some("yes"));
+        assert_eq!(second.get("--second-from-end-type"), Some("yes"));
+        assert_eq!(second.get("--first-type"), None);
+        assert_eq!(second.get("--last-type"), None);
+
+        let third = styles.get(third_paragraph).unwrap();
+        assert_eq!(third.get("--last-type"), Some("yes"));
+        assert_eq!(third.get("--even-type"), None);
+        assert_eq!(third.get("--second-from-end-type"), None);
+
+        let only = styles.get(only_paragraph).unwrap();
+        assert_eq!(only.get("--only-type"), Some("yes"));
+        assert_eq!(only.get("--first-type"), Some("yes"));
+        assert_eq!(only.get("--last-type"), Some("yes"));
     }
 
     #[test]

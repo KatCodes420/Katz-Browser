@@ -13,7 +13,10 @@ use katz_core::{
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
     ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode,
 };
-use katz_css::{ComputedStyles, compute_styles_with_external_stylesheets};
+use katz_css::{
+    ComputedStyles, MediaContext, compute_styles_with_external_stylesheets_and_media,
+    media_query_matches,
+};
 use katz_dom::{Document, ElementNamespace, NodeId};
 use katz_net::KatzNetworkLoader;
 use url::Url;
@@ -184,6 +187,14 @@ impl KatzBrowserSession {
     /// method is called. Failed or unsupported sheets are skipped and
     /// reported; they do not fail document navigation.
     pub fn computed_styles(&self) -> Result<(ComputedStyles, StylesheetLoadReport), BrowserError> {
+        self.computed_styles_for_media(MediaContext::default())
+    }
+
+    /// Fetch applicable linked stylesheets and compute styles for a media context.
+    pub fn computed_styles_for_media(
+        &self,
+        media_context: MediaContext,
+    ) -> Result<(ComputedStyles, StylesheetLoadReport), BrowserError> {
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
 
@@ -197,7 +208,7 @@ impl KatzBrowserSession {
 
         let base_url = document_base_url(&document, &document_url);
         let origin = document_url.origin().ascii_serialization();
-        let links = collect_linked_stylesheets(&document);
+        let links = collect_linked_stylesheets(&document, &media_context);
 
         let mut report = StylesheetLoadReport {
             discovered: links.len(),
@@ -250,7 +261,11 @@ impl KatzBrowserSession {
             }
         }
 
-        let styles = compute_styles_with_external_stylesheets(&document, &external_stylesheets);
+        let styles = compute_styles_with_external_stylesheets_and_media(
+            &document,
+            &external_stylesheets,
+            media_context,
+        );
 
         Ok((styles, report))
     }
@@ -315,7 +330,10 @@ fn html_attribute<'a>(document: &'a Document, id: NodeId, name: &str) -> Option<
         .map(|attribute| attribute.value.as_str())
 }
 
-fn collect_linked_stylesheets(document: &Document) -> Vec<LinkedStylesheet> {
+fn collect_linked_stylesheets(
+    document: &Document,
+    media_context: &MediaContext,
+) -> Vec<LinkedStylesheet> {
     let mut links = Vec::new();
     let mut pending = vec![document.root()];
 
@@ -349,7 +367,7 @@ fn collect_linked_stylesheets(document: &Document) -> Vec<LinkedStylesheet> {
                 if rel_is_stylesheet
                     && !disabled
                     && type_is_css
-                    && matches!(media.as_str(), "" | "all" | "screen")
+                    && media_query_matches(&media, media_context)
                 {
                     if let Some(href) = html_attribute(document, id, "href")
                         .map(str::trim)

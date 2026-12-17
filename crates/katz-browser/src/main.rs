@@ -7,7 +7,7 @@ use std::{
 
 use katz_browser::KatzBrowserSession;
 use katz_core::ScriptExecutionReport;
-use katz_css::ComputedStyles;
+use katz_css::{ComputedStyles, MediaContext, MediaType};
 
 #[cfg(test)]
 use katz_css::compute_styles;
@@ -27,6 +27,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let mut address: Option<String> = None;
     let mut wait_ms = DEFAULT_WAIT_MS;
+    let mut media_type = MediaType::Screen;
+    let mut viewport_width_px: Option<u32> = None;
 
     let mut index = 0;
     while index < arguments.len() {
@@ -34,6 +36,38 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--help" | "-h" => {
                 print_help();
                 return Ok(());
+            }
+            "--media" => {
+                let value = arguments.get(index + 1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--media requires either screen or print",
+                    )
+                })?;
+
+                media_type = match value.to_ascii_lowercase().as_str() {
+                    "screen" => MediaType::Screen,
+                    "print" => MediaType::Print,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--media must be either screen or print",
+                        )
+                        .into());
+                    }
+                };
+                index += 2;
+            }
+            "--viewport-width" => {
+                let value = arguments.get(index + 1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--viewport-width requires a pixel width",
+                    )
+                })?;
+
+                viewport_width_px = Some(value.parse::<u32>()?);
+                index += 2;
             }
             "--wait-ms" => {
                 let value = arguments.get(index + 1).ok_or_else(|| {
@@ -102,7 +136,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     // One final pump catches completions received at the end of the window.
     pump_session(&mut session);
 
-    let (styles, stylesheet_report) = session.computed_styles()?;
+    let (styles, stylesheet_report) = session.computed_styles_for_media(MediaContext {
+        media_type,
+        viewport_width_px,
+    })?;
     eprintln!(
         "Stylesheets: {} discovered, {} loaded, {} skipped",
         stylesheet_report.discovered, stylesheet_report.loaded, stylesheet_report.skipped
@@ -324,7 +361,9 @@ Usage:
   cargo run -p katz-browser -- [OPTIONS] <URL>
 
 Options:
-  --wait-ms <N>  Async script completion window in milliseconds (default: 1000, max: 60000)
+  --media <TYPE>         CSS media type: screen or print (default: screen)
+  --viewport-width <N>   Viewport width in CSS pixels for media queries
+  --wait-ms <N>          Async script completion window in milliseconds (default: 1000, max: 60000)
   -h, --help     Show this help
 
 Supported documents:
