@@ -1050,6 +1050,34 @@ impl KatzDomRuntime {
         &mut self.runtime
     }
 
+    /// Focus a connected DOM element through its normal JavaScript focus
+    /// method, including registered blur and focus event listeners.
+    pub fn focus_element(&mut self, id: NodeId) -> Result<(), JsError> {
+        let is_connected_element = {
+            let document = self.document();
+            document
+                .get(id)
+                .is_some_and(|node| matches!(node.kind(), NodeKind::Element(_)))
+                && document.is_connected(id)
+        };
+
+        if !is_connected_element {
+            return Err(JsError::Type(
+                "focus_element requires a connected element".into(),
+            ));
+        }
+
+        let node = wrap_node(&self.environment, id)?;
+        let JsValue::HostObject(host) = node else {
+            return Err(JsError::Type("DOM element wrapper is unavailable".into()));
+        };
+
+        let focus = host.get("focus")?;
+        self.runtime.call_value(focus, Vec::new())?;
+
+        Ok(())
+    }
+
     /// Borrow the document for inspection by trusted Rust code.
     pub fn document(&self) -> Ref<'_, Document> {
         self.environment.document.borrow()
@@ -2792,6 +2820,12 @@ impl HostObject for DomNode {
                 }
             }
 
+            "activeElement" if matches!(&kind, NodeKind::Document) => {
+                match borrow_document(&self.environment)?.active_element() {
+                    Some(id) => wrap_node(&self.environment, id),
+                    None => Ok(JsValue::Null),
+                }
+            }
             "documentElement" if matches!(&kind, NodeKind::Document) => {
                 let document = borrow_document(&self.environment)?;
                 let root = document
@@ -3193,6 +3227,40 @@ impl HostObject for DomNode {
                             &event_value,
                             context,
                         )
+                    },
+                ))
+            }
+            "focus" if matches!(&kind, NodeKind::Element(_)) => {
+                let environment = self.environment.clone();
+                let events = self.environment.events.clone();
+                let target = self.id;
+
+                Ok(JsValue::native_function_with_context(
+                    "focus",
+                    move |_arguments, context| {
+                        let events = events.upgrade().ok_or_else(|| {
+                            JsError::Type("DOM event registry is unavailable".into())
+                        })?;
+
+                        focus_dom_element(&environment, &events, target, context)?;
+                        Ok(JsValue::Undefined)
+                    },
+                ))
+            }
+            "blur" if matches!(&kind, NodeKind::Element(_)) => {
+                let environment = self.environment.clone();
+                let events = self.environment.events.clone();
+                let target = self.id;
+
+                Ok(JsValue::native_function_with_context(
+                    "blur",
+                    move |_arguments, context| {
+                        let events = events.upgrade().ok_or_else(|| {
+                            JsError::Type("DOM event registry is unavailable".into())
+                        })?;
+
+                        blur_dom_element(&environment, &events, target, context)?;
+                        Ok(JsValue::Undefined)
                     },
                 ))
             }
@@ -3650,6 +3718,120 @@ fn listener_options(options: Option<&JsValue>) -> (bool, bool) {
         ),
         None => (false, false),
     }
+}
+
+fn dispatch_simple_dom_event(
+    environment: &Rc<DomEnvironment>,
+    events: &Rc<EventRegistry>,
+    target: NodeId,
+    event_type: &str,
+    context: &mut CallContext<'_>,
+) -> Result<(), JsError> {
+    let state = Rc::new(RefCell::new(DomEventState {
+        event_type: event_type.to_owned(),
+        bubbles: false,
+        cancelable: false,
+        default_prevented: false,
+        initialized: true,
+        dispatching: false,
+        target: None,
+        current_target: None,
+        event_phase: 0,
+        stop_propagation: false,
+        stop_immediate: false,
+    }));
+
+    let event_value = JsValue::HostObject(Rc::new(DomEvent {
+        environment: environment.clone(),
+        state: state.clone(),
+    }));
+
+    dispatch_dom_event(environment, events, target, state, &event_value, context)?;
+
+    Ok(())
+}
+
+fn focus_dom_element(
+    environment: &Rc<DomEnvironment>,
+    events: &Rc<EventRegistry>,
+    target: NodeId,
+    context: &mut CallContext<'_>,
+) -> Result<(), JsError> {
+    let previous = {
+        let mut document = borrow_document_mut(environment)?;
+
+        let Some(node) = document.get(target) else {
+            return Ok(());
+        };
+
+        if !matches!(node.kind(), NodeKind::Element(_)) || !document.is_connected(target) {
+            return Ok(());
+        }
+
+        let previous = document.active_element();
+        if previous == Some(target) {
+            return Ok(());
+        }
+
+        // Clear old focus before running script from its blur listener.
+        // That listener may synchronously focus another element.
+        if previous.is_some() {
+            document.clear_active_element();
+        }
+        previous
+    };
+
+    if let Some(previous) = previous {
+        dispatch_simple_dom_event(environment, events, previous, "blur", context)?;
+    }
+
+    // Respect focus changes made by re-entrant blur listeners. The target
+    // may also have been detached while the blur event was being dispatched.
+    let should_dispatch_focus = {
+        let mut document = borrow_document_mut(environment)?;
+
+        let target_is_connected_element = document
+            .get(target)
+            .is_some_and(|node| matches!(node.kind(), NodeKind::Element(_)))
+            && document.is_connected(target);
+
+        if document.active_element().is_some() || !target_is_connected_element {
+            false
+        } else {
+            document.set_active_element(target).map_err(dom_error)?;
+            true
+        }
+    };
+
+    if should_dispatch_focus {
+        dispatch_simple_dom_event(environment, events, target, "focus", context)?;
+    }
+
+    Ok(())
+}
+
+fn blur_dom_element(
+    environment: &Rc<DomEnvironment>,
+    events: &Rc<EventRegistry>,
+    target: NodeId,
+    context: &mut CallContext<'_>,
+) -> Result<(), JsError> {
+    let was_active = {
+        let mut document = borrow_document_mut(environment)?;
+
+        if document.active_element() == Some(target) {
+            document.clear_active_element();
+            true
+        } else {
+            false
+        }
+    };
+
+    if was_active {
+        dispatch_simple_dom_event(environment, events, target, "blur", context)?;
+    }
+
+    Ok(())
 }
 
 fn dispatch_dom_event(
@@ -5057,6 +5239,149 @@ mod tests {
         });
 
         (loader, completion, requests)
+    }
+
+    #[test]
+    fn element_focus_and_blur_update_active_element_and_dispatch_events() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let first = document.createElement("button");
+                let second = document.createElement("input");
+                document.appendChild(first);
+                document.appendChild(second);
+
+                let log = "";
+
+                document.addEventListener("focus", function(event) {
+                    log = log + "document-focus;";
+                }, true);
+                document.addEventListener("blur", function(event) {
+                    log = log + "document-blur;";
+                }, true);
+
+                first.addEventListener("focus", function(event) {
+                    if (event.target === first) {
+                        log = log + "first-focus;";
+                    }
+                });
+                first.addEventListener("blur", function(event) {
+                    log = log + "first-blur;";
+                });
+                second.addEventListener("focus", function(event) {
+                    log = log + "second-focus;";
+                });
+                second.addEventListener("blur", function(event) {
+                    log = log + "second-blur;";
+                });
+
+                first.focus();
+                let first_active = document.activeElement === first;
+                first.focus();
+
+                second.focus();
+                let second_active = document.activeElement === second;
+
+                first.blur();
+                second.blur();
+                let cleared = document.activeElement === null;
+
+                first_active && second_active && cleared
+                    && log === "document-focus;first-focus;document-blur;first-blur;document-focus;second-focus;document-blur;second-blur;";
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn reentrant_blur_focus_redirects_and_detached_pending_target_stays_unfocused() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let first = document.createElement("button");
+                let second = document.createElement("button");
+                let redirect = document.createElement("button");
+                let removed = document.createElement("button");
+                document.appendChild(first);
+                document.appendChild(second);
+                document.appendChild(redirect);
+                document.appendChild(removed);
+
+                let log = "";
+                first.addEventListener("focus", function() {
+                    log = log + "first-focus;";
+                });
+                first.addEventListener("blur", function() {
+                    log = log + "first-blur;";
+                    redirect.focus();
+                });
+                second.addEventListener("focus", function() {
+                    log = log + "second-focus;";
+                });
+                redirect.addEventListener("focus", function() {
+                    log = log + "redirect-focus;";
+                });
+
+                first.focus();
+                second.focus();
+                let redirect_won = document.activeElement === redirect
+                    && log === "first-focus;first-blur;redirect-focus;";
+
+                redirect.addEventListener("blur", function() {
+                    document.removeChild(removed);
+                });
+                removed.focus();
+                let detached_target_stayed_unfocused = document.activeElement === null;
+
+                redirect_won && detached_target_stayed_unfocused;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
+    }
+
+    #[test]
+    fn disconnected_elements_cannot_receive_focus_and_removal_clears_focus() {
+        let engine = KatzEngine::new();
+        let mut browser = engine.new_dom_runtime().unwrap();
+
+        let result = browser
+            .evaluate(
+                r#"
+                let button = document.createElement("button");
+                let calls = 0;
+
+                button.addEventListener("focus", function() {
+                    calls = calls + 1;
+                });
+
+                button.focus();
+                let detached_ignored =
+                    document.activeElement === null && calls === 0;
+
+                document.appendChild(button);
+                button.focus();
+                let connected_focused =
+                    document.activeElement === button && calls === 1;
+
+                document.removeChild(button);
+                let removal_cleared = document.activeElement === null;
+
+                detached_ignored && connected_focused && removal_cleared;
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(result, JsValue::Boolean(true));
     }
 
     #[test]

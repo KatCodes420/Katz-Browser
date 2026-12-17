@@ -98,6 +98,7 @@ impl Node {
 pub enum DomError {
     InvalidNode(NodeId),
     NotElement(NodeId),
+    NotConnected(NodeId),
     AlreadyParented(NodeId),
     CannotContainChildren(NodeId),
     DocumentCannotBeChild,
@@ -118,6 +119,7 @@ impl std::error::Error for DomError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
     nodes: Vec<Node>,
+    active_element: Option<NodeId>,
 }
 
 impl Document {
@@ -128,6 +130,7 @@ impl Document {
                 parent: None,
                 children: Vec::new(),
             }],
+            active_element: None,
         }
     }
 
@@ -141,6 +144,58 @@ impl Document {
 
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id.0)
+    }
+
+    /// Return the currently focused element, if one is connected to this document.
+    pub fn active_element(&self) -> Option<NodeId> {
+        self.active_element.filter(|id| self.is_connected(*id))
+    }
+
+    /// Set the focused element. Only connected elements can receive focus.
+    ///
+    /// Returns the previously active element when the operation succeeds.
+    pub fn set_active_element(&mut self, id: NodeId) -> Result<Option<NodeId>, DomError> {
+        let node = self.nodes.get(id.0).ok_or(DomError::InvalidNode(id))?;
+
+        if !matches!(node.kind, NodeKind::Element(_)) {
+            return Err(DomError::NotElement(id));
+        }
+
+        if !self.is_connected(id) {
+            return Err(DomError::NotConnected(id));
+        }
+
+        Ok(self.active_element.replace(id))
+    }
+
+    /// Clear the focused element and return its previous identity.
+    pub fn clear_active_element(&mut self) -> Option<NodeId> {
+        self.active_element.take()
+    }
+
+    /// Whether a node is connected to this document's root.
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+
+        while let Some(current_id) = current {
+            if current_id == self.root() {
+                return true;
+            }
+
+            let Some(node) = self.nodes.get(current_id.0) else {
+                return false;
+            };
+
+            current = node.parent;
+        }
+
+        false
+    }
+
+    fn clear_active_element_if_disconnected(&mut self) {
+        if self.active_element.is_some_and(|id| !self.is_connected(id)) {
+            self.active_element = None;
+        }
     }
 
     /// Add attributes that are not already present on an element.
@@ -469,6 +524,7 @@ impl Document {
 
         self.nodes[parent.0].children.remove(position);
         self.nodes[child.0].parent = None;
+        self.clear_active_element_if_disconnected();
 
         Ok(())
     }
@@ -686,6 +742,7 @@ impl Document {
             .insert(insertion_position, child);
 
         self.nodes[child.0].parent = Some(parent);
+        self.clear_active_element_if_disconnected();
 
         Ok(())
     }
@@ -786,5 +843,117 @@ mod tests {
         document.append_child(parent, child).unwrap();
 
         assert_eq!(document.append_child(child, parent), Err(DomError::Cycle));
+    }
+
+    #[test]
+    fn active_element_tracks_connected_elements() {
+        let mut document = Document::new();
+
+        let html = document.create_element("html", vec![]);
+        let body = document.create_element("body", vec![]);
+        let first = document.create_element("input", vec![]);
+        let second = document.create_element("button", vec![]);
+
+        document.append_child(document.root(), html).unwrap();
+        document.append_child(html, body).unwrap();
+        document.append_child(body, first).unwrap();
+        document.append_child(body, second).unwrap();
+
+        assert_eq!(document.active_element(), None);
+        assert_eq!(document.set_active_element(first), Ok(None));
+        assert_eq!(document.active_element(), Some(first));
+        assert_eq!(document.set_active_element(second), Ok(Some(first)));
+        assert_eq!(document.active_element(), Some(second));
+        assert_eq!(document.clear_active_element(), Some(second));
+        assert_eq!(document.active_element(), None);
+    }
+
+    #[test]
+    fn active_element_rejects_detached_and_non_element_nodes() {
+        let mut document = Document::new();
+
+        let detached = document.create_element("button", vec![]);
+        let text = document.create_text("not an element");
+
+        assert_eq!(
+            document.set_active_element(detached),
+            Err(DomError::NotConnected(detached)),
+        );
+        assert_eq!(
+            document.set_active_element(text),
+            Err(DomError::NotElement(text)),
+        );
+
+        let body = document.create_element("body", vec![]);
+        document.append_child(document.root(), body).unwrap();
+
+        assert_eq!(document.set_active_element(body), Ok(None),);
+    }
+
+    #[test]
+    fn removing_focused_subtree_clears_active_element() {
+        let mut document = Document::new();
+
+        let html = document.create_element("html", vec![]);
+        let body = document.create_element("body", vec![]);
+        let container = document.create_element("div", vec![]);
+        let button = document.create_element("button", vec![]);
+
+        document.append_child(document.root(), html).unwrap();
+        document.append_child(html, body).unwrap();
+        document.append_child(body, container).unwrap();
+        document.append_child(container, button).unwrap();
+        document.set_active_element(button).unwrap();
+
+        document.remove_child(body, container).unwrap();
+
+        assert_eq!(document.active_element(), None);
+    }
+
+    #[test]
+    fn moving_focused_element_within_document_preserves_focus() {
+        let mut document = Document::new();
+
+        let html = document.create_element("html", vec![]);
+        let body = document.create_element("body", vec![]);
+        let left = document.create_element("div", vec![]);
+        let right = document.create_element("div", vec![]);
+        let button = document.create_element("button", vec![]);
+
+        document.append_child(document.root(), html).unwrap();
+        document.append_child(html, body).unwrap();
+        document.append_child(body, left).unwrap();
+        document.append_child(body, right).unwrap();
+        document.append_child(left, button).unwrap();
+        document.set_active_element(button).unwrap();
+
+        document.move_child_before(right, button, None).unwrap();
+
+        assert_eq!(document.active_element(), Some(button));
+        assert!(document.is_connected(button));
+    }
+
+    #[test]
+    fn moving_focused_subtree_out_of_document_clears_focus() {
+        let mut document = Document::new();
+
+        let html = document.create_element("html", vec![]);
+        let body = document.create_element("body", vec![]);
+        let container = document.create_element("div", vec![]);
+        let button = document.create_element("button", vec![]);
+        let detached_parent = document.create_element("section", vec![]);
+
+        document.append_child(document.root(), html).unwrap();
+        document.append_child(html, body).unwrap();
+        document.append_child(body, container).unwrap();
+        document.append_child(container, button).unwrap();
+        document.set_active_element(button).unwrap();
+
+        document
+            .move_child_before(detached_parent, container, None)
+            .unwrap();
+
+        assert_eq!(document.active_element(), None);
+        assert!(!document.is_connected(button));
     }
 }

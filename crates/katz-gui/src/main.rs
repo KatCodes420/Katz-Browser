@@ -9,6 +9,7 @@ use std::{
 
 use katz_browser::KatzBrowserSession;
 use katz_css::{ComputedStyles, MediaContext, MediaType};
+use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
 use katz_layout::{LayoutOptions, LayoutTree};
 use katz_render::{RenderOptions, Renderer, ScrollOffset};
 use softbuffer::{Context, Surface};
@@ -17,12 +18,157 @@ use winit::{
     dpi::LogicalSize,
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
-    keyboard::{Key, NamedKey},
+    keyboard::{Key, ModifiersState, NamedKey},
     window::{Window, WindowId},
 };
 
 type WindowRef = Rc<Window>;
 type WindowSurface = Surface<OwnedDisplayHandle, WindowRef>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabStop {
+    node_id: NodeId,
+    tab_index: i32,
+    document_order: usize,
+}
+
+fn has_attribute(document: &Document, id: NodeId, name: &str) -> bool {
+    document.get_attribute(id, name).ok().flatten().is_some()
+}
+
+fn element_attribute(document: &Document, id: NodeId, name: &str) -> Option<String> {
+    document
+        .get_attribute(id, name)
+        .ok()
+        .flatten()
+        .map(str::to_owned)
+}
+
+fn is_naturally_tabbable(
+    document: &Document,
+    id: NodeId,
+    namespace: ElementNamespace,
+    tag_name: &str,
+) -> bool {
+    if namespace != ElementNamespace::Html {
+        return false;
+    }
+
+    match tag_name {
+        "a" | "area" => has_attribute(document, id, "href"),
+        "button" | "select" | "textarea" => true,
+        "input" => !element_attribute(document, id, "type")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("hidden")),
+        "iframe" | "object" | "embed" => true,
+        "audio" | "video" => has_attribute(document, id, "controls"),
+        _ => element_attribute(document, id, "contenteditable").is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "true" | "plaintext-only"
+            )
+        }),
+    }
+}
+
+fn is_disabled_control(document: &Document, id: NodeId, tag_name: &str) -> bool {
+    matches!(tag_name, "button" | "input" | "select" | "textarea")
+        && has_attribute(document, id, "disabled")
+}
+
+fn collect_tab_stops(
+    document: &Document,
+    styles: &ComputedStyles,
+    layout: &LayoutTree,
+) -> Vec<TabStop> {
+    fn visit(
+        document: &Document,
+        styles: &ComputedStyles,
+        layout: &LayoutTree,
+        id: NodeId,
+        next_order: &mut usize,
+        stops: &mut Vec<TabStop>,
+    ) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+
+        let order = *next_order;
+        *next_order += 1;
+
+        if let NodeKind::Element(element) = node.kind() {
+            // Inert subtrees and display:none/hidden subtrees do not
+            // participate in sequential keyboard focus navigation.
+            if has_attribute(document, id, "inert") || !styles.is_displayed(document, id) {
+                return;
+            }
+
+            let tag_name = element.tag_name.to_ascii_lowercase();
+            let explicit_tab_index = element_attribute(document, id, "tabindex")
+                .and_then(|value| value.trim().parse::<i32>().ok());
+
+            let eligible_by_tabindex = explicit_tab_index.is_some_and(|value| value >= 0);
+            let naturally_tabbable = explicit_tab_index.is_none()
+                && is_naturally_tabbable(document, id, element.namespace, &tag_name);
+
+            let tab_index = explicit_tab_index.unwrap_or(0);
+
+            if (eligible_by_tabindex || naturally_tabbable)
+                && !is_disabled_control(document, id, &tag_name)
+                && styles.is_visible(document, id)
+                && layout.get(id).is_some()
+            {
+                stops.push(TabStop {
+                    node_id: id,
+                    tab_index,
+                    document_order: order,
+                });
+            }
+        }
+
+        // Do not prune visibility:hidden elements: a descendant can
+        // explicitly restore visibility. Their own focusability is
+        // filtered by is_visible above.
+        let children = node.children().to_vec();
+        for child in children {
+            visit(document, styles, layout, child, next_order, stops);
+        }
+    }
+
+    let mut stops = Vec::new();
+    let mut next_order = 0;
+    visit(
+        document,
+        styles,
+        layout,
+        document.root(),
+        &mut next_order,
+        &mut stops,
+    );
+
+    // Positive tabindex values come first in ascending order. Ties,
+    // tabindex=0 and naturally tabbable elements retain DOM order.
+    stops.sort_by_key(|stop| (stop.tab_index == 0, stop.tab_index, stop.document_order));
+
+    stops
+}
+
+fn next_tab_stop(stops: &[TabStop], active: Option<NodeId>, backwards: bool) -> Option<NodeId> {
+    if stops.is_empty() {
+        return None;
+    }
+
+    let current_index =
+        active.and_then(|active_id| stops.iter().position(|stop| stop.node_id == active_id));
+
+    let next_index = match current_index {
+        Some(index) if backwards => (index + stops.len() - 1) % stops.len(),
+        Some(index) => (index + 1) % stops.len(),
+        None if backwards => stops.len() - 1,
+        None => 0,
+    };
+
+    Some(stops[next_index].node_id)
+}
 
 #[derive(Clone, Copy)]
 struct ScrollbarThumb {
@@ -489,6 +635,7 @@ struct KatzGui {
     scroll_offsets: HashMap<usize, ScrollOffset>,
     dragging_scrollbar: Option<ScrollbarDrag>,
     cursor_position: Option<(f64, f64)>,
+    modifiers: ModifiersState,
     title: String,
 }
 
@@ -514,6 +661,7 @@ impl KatzGui {
             scroll_offsets: HashMap::new(),
             dragging_scrollbar: None,
             cursor_position: None,
+            modifiers: ModifiersState::empty(),
             title: format!("Katz Browser — {final_url}"),
         })
     }
@@ -806,8 +954,44 @@ impl KatzGui {
         }
     }
 
-    fn handle_key(&mut self, key: &Key) {
+    fn focus_next(&mut self, backwards: bool) {
+        let target = {
+            let Some(styles) = self.styles.as_ref() else {
+                return;
+            };
+            let Some(layout) = self.layout.as_ref() else {
+                return;
+            };
+            let Some(runtime) = self.session.runtime() else {
+                return;
+            };
+
+            let document = runtime.document();
+            let stops = collect_tab_stops(&document, styles, layout);
+            next_tab_stop(&stops, document.active_element(), backwards)
+        };
+
+        let Some(target) = target else {
+            return;
+        };
+
+        let result = self
+            .session
+            .runtime_mut()
+            .map(|runtime| runtime.focus_element(target));
+
+        match result {
+            Some(Ok(())) => self.request_redraw(),
+            Some(Err(error)) => {
+                eprintln!("Could not focus the next tab stop: {error:?}");
+            }
+            None => {}
+        }
+    }
+
+    fn handle_key(&mut self, key: &Key, shift: bool) {
         match key {
+            Key::Named(NamedKey::Tab) => self.focus_next(shift),
             Key::Named(NamedKey::ArrowLeft) => self.scroll_at_cursor(-48.0, 0.0),
             Key::Named(NamedKey::ArrowRight) => self.scroll_at_cursor(48.0, 0.0),
             Key::Named(NamedKey::ArrowDown) => self.scroll_at_cursor(0.0, 48.0),
@@ -920,8 +1104,11 @@ impl ApplicationHandler<()> for KatzGui {
                     self.scroll_at_cursor(-(position.x as f32), -(position.y as f32));
                 }
             },
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.handle_key(&event.logical_key);
+                self.handle_key(&event.logical_key, self.modifiers.shift_key());
             }
             _ => {}
         }
@@ -1277,6 +1464,86 @@ mod scrollbar_drag_tests {
             Some(true),
         );
         close(offsets.get(&inner_id).unwrap().y, 0.0);
+    }
+
+    fn tab_order_fixture() -> (Document, ComputedStyles, LayoutTree) {
+        let document = KatzEngine::new().parse_html(
+            r##"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  #display-none { display: none; }
+                  #visibility-hidden { visibility: hidden; }
+                </style>
+              </head>
+              <body>
+                <a id="link" href="/next">Link</a>
+                <button id="positive-two" tabindex="2">Two</button>
+                <button id="positive-one" tabindex="1">One</button>
+                <button id="zero" tabindex="0">Zero</button>
+                <button id="negative" tabindex="-1">Negative</button>
+                <button id="disabled" disabled>Disabled</button>
+                <input id="hidden-input" type="hidden">
+                <button id="hidden" hidden>Hidden</button>
+                <button id="display-none">Not displayed</button>
+                <button id="visibility-hidden">Not visible</button>
+                <div inert><button id="inert-child">Inert</button></div>
+                <div id="editable" contenteditable="true">Editable</div>
+              </body>
+            </html>
+            "##,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(500.0));
+        (document, styles, layout)
+    }
+
+    #[test]
+    fn tab_order_sorts_positive_indices_and_filters_ineligible_elements() {
+        let (document, styles, layout) = tab_order_fixture();
+        let stops = collect_tab_stops(&document, &styles, &layout);
+
+        let ids: Vec<String> = stops
+            .iter()
+            .map(|stop| {
+                document
+                    .get_attribute(stop.node_id, "id")
+                    .unwrap()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec!["positive-one", "positive-two", "link", "zero", "editable",]
+        );
+    }
+
+    #[test]
+    fn tab_and_shift_tab_advance_and_wrap_in_tab_order() {
+        let (document, styles, layout) = tab_order_fixture();
+        let stops = collect_tab_stops(&document, &styles, &layout);
+
+        assert!(stops.len() >= 2);
+
+        let first = stops.first().unwrap().node_id;
+        let second = stops[1].node_id;
+        let last = stops.last().unwrap().node_id;
+
+        assert_eq!(next_tab_stop(&stops, None, false), Some(first));
+        assert_eq!(next_tab_stop(&stops, None, true), Some(last));
+        assert_eq!(next_tab_stop(&stops, Some(first), false), Some(second));
+        assert_eq!(next_tab_stop(&stops, Some(first), true), Some(last));
+        assert_eq!(next_tab_stop(&stops, Some(last), false), Some(first));
+    }
+
+    #[test]
+    fn empty_tab_order_has_no_next_focus_target() {
+        assert_eq!(next_tab_stop(&[], None, false), None);
+        assert_eq!(next_tab_stop(&[], None, true), None);
     }
 
     fn nested_layout_fixture() -> (LayoutTree, ComputedStyles, usize, usize) {

@@ -3352,6 +3352,22 @@ impl Runtime {
         Ok(binding.value.clone())
     }
 
+    /// Invoke a callable value from trusted embedding code.
+    ///
+    /// The invocation receives a fresh instruction budget and uses the
+    /// runtime's normal call-depth and scope-depth safeguards.
+    pub fn call_value(&mut self, callee: Value, arguments: Vec<Value>) -> Result<Value, JsError> {
+        let mut budget = self.instruction_limit;
+
+        match callee {
+            Value::Function(function) => self.call_function(function, arguments, &mut budget),
+            Value::NativeFunction(function) => {
+                call_native_function(function, arguments, self, &mut budget)
+            }
+            _ => Err(JsError::Type("Value is not callable".into())),
+        }
+    }
+
     pub fn evaluate(&mut self, source: &str) -> Result<Value, JsError> {
         let mut budget = self.instruction_limit;
         self.evaluate_with_budget(source, &mut budget)

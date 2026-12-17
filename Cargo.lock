@@ -1172,6 +1172,7 @@ dependencies = [
  "katz-browser",
  "katz-core",
  "katz-css",
+ "katz-dom",
  "katz-layout",
  "katz-render",
  "softbuffer",
