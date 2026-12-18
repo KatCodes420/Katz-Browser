@@ -190,6 +190,13 @@ dependencies {
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
 }
 
+val releaseKeystorePath =
+    providers.environmentVariable("KATZ_ANDROID_KEYSTORE_PATH").orNull
+val releaseKeystorePassword =
+    providers.environmentVariable("KATZ_ANDROID_KEYSTORE_PASSWORD").orNull
+val releaseKeyPassword =
+    providers.environmentVariable("KATZ_ANDROID_KEY_PASSWORD").orNull
+
 android {
     namespace = "com.katcodes420.katzbrowser"
     compileSdk = 37
@@ -202,9 +209,24 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        create("release") {
+            if (!releaseKeystorePath.isNullOrBlank() &&
+                !releaseKeystorePassword.isNullOrBlank() &&
+                !releaseKeyPassword.isNullOrBlank()) {
+                storeFile = file(releaseKeystorePath)
+                storeType = "JKS"
+                storePassword = releaseKeystorePassword
+                keyAlias = "katz-browser-release"
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }
