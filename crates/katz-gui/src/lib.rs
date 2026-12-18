@@ -5245,9 +5245,7 @@ const SYSTEM_FONT_PATHS: &[&str] = &[];
 
 #[cfg(target_os = "ios")]
 fn load_system_font() -> Result<Vec<u8>, io::Error> {
-    Ok(include_bytes!(
-        "../../katz-image/assets/DejaVuSans.ttf"
-    ).to_vec())
+    Ok(include_bytes!("../../katz-image/assets/DejaVuSans.ttf").to_vec())
 }
 
 #[cfg(not(target_os = "ios"))]
