@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/usvg"]
 members = [
     "crates/katz-dom",
     "crates/katz-html",
@@ -26,3 +27,6 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[patch.crates-io]
+usvg = { path = "vendor/usvg" }

@@ -3548,7 +3548,7 @@ mod external_stylesheet_loading_tests {
     fn svg_vertical_writing_and_baselines_survive_browser_image_loading() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"
-                 width="400" height="230" viewBox="0 0 400 230">
+                 width="400" height="320" viewBox="0 0 400 320">
                 <text x="85" y="10" writing-mode="tb"
                       font-family="DejaVu Sans" font-size="24"
                       fill="#000000">VERTICAL</text>
@@ -3566,6 +3566,28 @@ mod external_stylesheet_loading_tests {
                 <text x="275" y="165" alignment-baseline="central"
                       font-family="DejaVu Sans" font-size="24"
                       fill="#000000">ALIGN</text>
+
+                <text x="205" y="218" writing-mode="tb"
+                      text-orientation="mixed"
+                      font-family="DejaVu Sans" font-size="20"
+                      fill="#000000">AB</text>
+                <text x="255" y="218" writing-mode="tb"
+                      text-orientation="upright"
+                      font-family="DejaVu Sans" font-size="20"
+                      fill="#000000">AB</text>
+                <text x="305" y="218" writing-mode="tb"
+                      glyph-orientation-vertical="90"
+                      font-family="DejaVu Sans" font-size="20"
+                      fill="#000000">AB</text>
+
+                <text x="25" y="218" writing-mode="tb"
+                      dominant-baseline="alphabetic"
+                      font-family="DejaVu Sans" font-size="18"
+                      fill="#000000">BASE</text>
+                <text x="105" y="218" writing-mode="tb"
+                      dominant-baseline="hanging"
+                      font-family="DejaVu Sans" font-size="18"
+                      fill="#000000">BASE</text>
             </svg>
         "##;
 
@@ -3662,14 +3684,14 @@ mod external_stylesheet_loading_tests {
             .expect("reflowed layout should contain the SVG image");
 
         assert_eq!(width, 400.0);
-        assert_eq!(height, 230.0);
+        assert_eq!(height, 320.0);
 
         let images = session.images_for_render();
         let bitmap = images
             .get(&image_node.index())
             .expect("decoded vertical SVG bitmap should be exposed to rendering");
 
-        assert_eq!((bitmap.width(), bitmap.height()), (400, 230));
+        assert_eq!((bitmap.width(), bitmap.height()), (400, 320));
 
         let bounds = |x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
             let mut result: Option<(u32, u32, u32, u32)> = None;
@@ -3699,6 +3721,41 @@ mod external_stylesheet_loading_tests {
         assert!(
             vertical.3 - vertical.1 > (vertical.2 - vertical.0) * 2,
             "browser-rendered vertical writing should occupy a tall, narrow region: {vertical:?}"
+        );
+
+        let region_pixels = |x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+            let mut pixels = Vec::new();
+            for y in y_range {
+                for x in x_range.clone() {
+                    let index = ((y * bitmap.width() + x) * 4) as usize;
+                    pixels.extend_from_slice(&bitmap.rgba_bytes()[index..index + 4]);
+                }
+            }
+            pixels
+        };
+
+        let mixed_pixels = region_pixels(195..245, 210..310);
+        let upright_pixels = region_pixels(245..295, 210..310);
+        let legacy_sideways_pixels = region_pixels(295..345, 210..310);
+
+        assert_ne!(
+            mixed_pixels, upright_pixels,
+            "browser-loaded text-orientation should alter Latin glyph rendering"
+        );
+        assert_eq!(
+            mixed_pixels, legacy_sideways_pixels,
+            "legacy glyph-orientation-vertical=90 should alias sideways for Latin glyphs"
+        );
+
+        let vertical_alphabetic =
+            bounds(0..80, 210..315).expect("vertical alphabetic baseline text should render");
+        let vertical_hanging =
+            bounds(80..180, 210..315).expect("vertical hanging baseline text should render");
+
+        assert_ne!(
+            vertical_alphabetic.0 as i32 - 25,
+            vertical_hanging.0 as i32 - 105,
+            "vertical dominant-baseline should shift along the inline axis"
         );
 
         let alphabetic_dominant =

@@ -837,6 +837,124 @@ mod tests {
     }
 
     #[test]
+    fn svg_vertical_baselines_shift_along_the_inline_axis() {
+        let render = |attribute: &str, value: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="260" height="180" viewBox="0 0 260 180">
+                    <text x="125" y="28"
+                          writing-mode="tb"
+                          font-family="DejaVu Sans"
+                          font-size="34"
+                          fill="#000000"
+                          {attribute}="{value}">Katz</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let bounds = |bitmap: &ImageBitmap| {
+            svg_visible_bounds(bitmap, 0..260, 0..180)
+                .expect("vertical baseline text should render")
+        };
+
+        let dominant_alphabetic = render("dominant-baseline", "alphabetic");
+        let dominant_hanging = render("dominant-baseline", "hanging");
+        let alignment_alphabetic = render("alignment-baseline", "alphabetic");
+        let alignment_central = render("alignment-baseline", "central");
+
+        assert_ne!(
+            bounds(&dominant_alphabetic).0,
+            bounds(&dominant_hanging).0,
+            "vertical dominant-baseline should change inline-axis position"
+        );
+        assert_ne!(
+            bounds(&alignment_alphabetic).0,
+            bounds(&alignment_central).0,
+            "vertical alignment-baseline should change inline-axis position"
+        );
+    }
+
+    #[test]
+    fn svg_text_orientation_and_legacy_glyph_orientation_are_applied() {
+        let render_vertical = |attribute: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="260" height="180" viewBox="0 0 260 180">
+                    <text x="130" y="20"
+                          writing-mode="tb"
+                          font-family="DejaVu Sans"
+                          font-size="32"
+                          fill="#000000"
+                          {attribute}>AB</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let mixed = render_vertical("text-orientation=\"mixed\"");
+        let upright = render_vertical("text-orientation=\"upright\"");
+        let sideways = render_vertical("text-orientation=\"sideways\"");
+        let legacy_auto = render_vertical("glyph-orientation-vertical=\"auto\"");
+        let legacy_zero = render_vertical("glyph-orientation-vertical=\"0\"");
+        let legacy_ninety = render_vertical("glyph-orientation-vertical=\"90\"");
+
+        assert_ne!(
+            mixed.rgba_bytes(),
+            upright.rgba_bytes(),
+            "upright should differ from mixed for Latin glyphs"
+        );
+        assert_eq!(mixed.rgba_bytes(), legacy_auto.rgba_bytes());
+        assert_eq!(upright.rgba_bytes(), legacy_zero.rgba_bytes());
+        assert_eq!(sideways.rgba_bytes(), legacy_ninety.rgba_bytes());
+
+        let nested_svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="260" height="180" viewBox="0 0 260 180">
+                <text x="130" y="20" writing-mode="tb"
+                      text-orientation="upright"
+                      font-family="DejaVu Sans" font-size="32" fill="#000000">
+                    <tspan>A</tspan><tspan text-orientation="sideways">B</tspan>
+                </text>
+            </svg>
+        "##;
+        let nested = decode_image(nested_svg).unwrap();
+        assert_ne!(
+            nested.rgba_bytes(),
+            upright.rgba_bytes(),
+            "a nested tspan should override inherited text-orientation"
+        );
+
+        let render_horizontal = |attribute: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="220" height="100" viewBox="0 0 220 100">
+                    <text x="15" y="68"
+                          font-family="DejaVu Sans"
+                          font-size="40"
+                          fill="#000000"
+                          {attribute}>AB</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let horizontal_zero = render_horizontal("glyph-orientation-horizontal=\"0\"");
+        let horizontal_ninety = render_horizontal("glyph-orientation-horizontal=\"90\"");
+        assert_ne!(
+            horizontal_zero.rgba_bytes(),
+            horizontal_ninety.rgba_bytes(),
+            "legacy horizontal glyph orientation should rotate glyphs"
+        );
+    }
+
+    #[test]
     fn svg_text_selects_bold_italic_and_bold_italic_font_faces() {
         let render = |weight: &str, style: &str| {
             let svg = format!(
