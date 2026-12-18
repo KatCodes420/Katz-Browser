@@ -48,9 +48,17 @@ jobs:
           set -eu
           sdkmanager --licenses < <(yes) >/dev/null
           sdkmanager \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;37.0.0" \
             "ndk;30.0.16248370"
+
+          # API 37 is published as android-37.0, while Gradle
+          # compileSdk = 37 expects the android-37 directory.
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+
+          test -d "$ANDROID_HOME/platforms/android-37"
 
       - name: Restore Android signing key
         env:
