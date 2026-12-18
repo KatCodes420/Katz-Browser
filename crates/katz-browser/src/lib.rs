@@ -3005,6 +3005,196 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
+    fn svg_text_layout_features_survive_browser_image_loading() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="480" height="280" viewBox="0 0 480 280">
+                <text x="240" y="28" text-anchor="start"
+                      font-family="DejaVu Sans" font-size="22"
+                      fill="#000000">Anchor</text>
+                <text x="240" y="66" text-anchor="middle"
+                      font-family="DejaVu Sans" font-size="22"
+                      fill="#000000">Anchor</text>
+                <text x="240" y="104" text-anchor="end"
+                      font-family="DejaVu Sans" font-size="22"
+                      fill="#000000">Anchor</text>
+
+                <text x="8" y="145" font-family="DejaVu Sans"
+                      font-size="22" letter-spacing="0"
+                      fill="#000000">Katz</text>
+                <text x="8" y="183" font-family="DejaVu Sans"
+                      font-size="22" letter-spacing="8"
+                      fill="#000000">Katz</text>
+
+                <text font-family="DejaVu Sans" font-size="18"
+                      fill="#000000">
+                    <tspan x="12" y="222">First</tspan>
+                    <tspan x="12" dy="28">Second</tspan>
+                    <tspan dx="65" dy="0">Shifted</tspan>
+                </text>
+            </svg>
+        "##;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/layout.svg"></body></html>"#,
+                            ),
+                            "/layout.svg" => respond_bytes(&mut stream, "image/svg+xml", svg),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("SVG image element should exist")
+        };
+
+        session
+            .layout(LayoutOptions::new(520.0))
+            .expect("initial SVG page layout should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for SVG image completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert!(report.reflowed);
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("SVG completion should queue an updated layout");
+
+        let (width, height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the SVG image");
+
+        assert_eq!(width, 480.0);
+        assert_eq!(height, 280.0);
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded SVG bitmap should be exposed to rendering");
+
+        assert_eq!((bitmap.width(), bitmap.height()), (480, 280));
+
+        let bounds = |x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+            let mut result: Option<(u32, u32, u32, u32)> = None;
+
+            for y in y_range {
+                for x in x_range.clone() {
+                    let index = ((y * bitmap.width() + x) * 4) as usize;
+                    if bitmap.rgba_bytes()[index + 3] == 0 {
+                        continue;
+                    }
+
+                    result = Some(match result {
+                        Some((min_x, min_y, max_x, max_y)) => {
+                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                        }
+                        None => (x, y, x, y),
+                    });
+                }
+            }
+
+            result
+        };
+
+        let start = bounds(0..480, 0..38).expect("start-anchored text should render");
+        let middle = bounds(0..480, 38..76).expect("middle-anchored text should render");
+        let end = bounds(0..480, 76..114).expect("end-anchored text should render");
+
+        assert!(
+            start.0 > middle.0 && middle.0 > end.0,
+            "browser SVG anchor alignment should move left edges progressively left: {start:?}, {middle:?}, {end:?}"
+        );
+
+        let normal_spacing = bounds(0..240, 120..158).expect("normal letter spacing should render");
+        let wide_spacing = bounds(0..240, 158..196).expect("expanded letter spacing should render");
+
+        assert_eq!(normal_spacing.0, wide_spacing.0);
+        assert!(
+            wide_spacing.2 >= normal_spacing.2 + 15,
+            "letter spacing should increase rendered text width: {normal_spacing:?} vs {wide_spacing:?}"
+        );
+
+        let first_line = bounds(0..140, 200..235).expect("first tspan line should render");
+        let second_line = bounds(0..140, 235..276).expect("second tspan line should render");
+        let shifted_span = bounds(140..470, 235..276).expect("dx-shifted tspan should render");
+
+        assert!(
+            second_line.1 > first_line.1,
+            "dy should position the second tspan below the first: {first_line:?} vs {second_line:?}"
+        );
+        assert!(
+            shifted_span.0 > second_line.2,
+            "dx should shift the following tspan after the preceding text: {second_line:?} vs {shifted_span:?}"
+        );
+
+        let requests = server.join().expect("SVG layout test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/layout.svg".to_owned()));
+    }
+
+    #[test]
     fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"

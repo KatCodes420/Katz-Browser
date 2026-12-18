@@ -333,6 +333,152 @@ mod tests {
         assert_eq!(bitmap.rgba_bytes().len(), 4);
     }
 
+    fn svg_visible_bounds(
+        bitmap: &ImageBitmap,
+        x_range: std::ops::Range<u32>,
+        y_range: std::ops::Range<u32>,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let width = bitmap.width() as usize;
+        let mut bounds: Option<(u32, u32, u32, u32)> = None;
+
+        for (index, pixel) in bitmap.rgba_bytes().chunks_exact(4).enumerate() {
+            if pixel[3] == 0 {
+                continue;
+            }
+
+            let x = (index % width) as u32;
+            let y = (index / width) as u32;
+
+            if !x_range.contains(&x) || !y_range.contains(&y) {
+                continue;
+            }
+
+            bounds = Some(match bounds {
+                Some((min_x, min_y, max_x, max_y)) => {
+                    (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                }
+                None => (x, y, x, y),
+            });
+        }
+
+        bounds
+    }
+
+    #[test]
+    fn svg_text_anchor_start_middle_and_end_align_differently() {
+        let render = |anchor: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="240" height="64" viewBox="0 0 240 64">
+                    <text x="120" y="46"
+                          text-anchor="{anchor}"
+                          font-family="DejaVu Sans"
+                          font-size="30"
+                          fill="#000000">Katz</text>
+                </svg>
+                "##
+            );
+
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let start = render("start");
+        let middle = render("middle");
+        let end = render("end");
+
+        let start_bounds =
+            svg_visible_bounds(&start, 0..240, 0..64).expect("start-anchored text should render");
+        let middle_bounds =
+            svg_visible_bounds(&middle, 0..240, 0..64).expect("middle-anchored text should render");
+        let end_bounds =
+            svg_visible_bounds(&end, 0..240, 0..64).expect("end-anchored text should render");
+
+        assert!(
+            start_bounds.0 > middle_bounds.0,
+            "middle anchoring should move the left edge left of start anchoring: {start_bounds:?} vs {middle_bounds:?}"
+        );
+        assert!(
+            middle_bounds.0 > end_bounds.0,
+            "end anchoring should move the left edge left of middle anchoring: {middle_bounds:?} vs {end_bounds:?}"
+        );
+        assert!(
+            start_bounds.2 > middle_bounds.2,
+            "middle anchoring should move the right edge left of start anchoring"
+        );
+        assert!(
+            middle_bounds.2 > end_bounds.2,
+            "end anchoring should move the right edge left of middle anchoring"
+        );
+    }
+
+    #[test]
+    fn svg_letter_spacing_increases_text_advance() {
+        let render = |spacing: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="240" height="64" viewBox="0 0 240 64">
+                    <text x="8" y="46"
+                          font-family="DejaVu Sans"
+                          font-size="30"
+                          letter-spacing="{spacing}"
+                          fill="#000000">Katz</text>
+                </svg>
+                "##
+            );
+
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let normal = render("0");
+        let spaced = render("8");
+
+        let normal_bounds =
+            svg_visible_bounds(&normal, 0..240, 0..64).expect("normally spaced text should render");
+        let spaced_bounds =
+            svg_visible_bounds(&spaced, 0..240, 0..64).expect("letter-spaced text should render");
+
+        assert_eq!(normal_bounds.0, spaced_bounds.0);
+        assert!(
+            spaced_bounds.2 >= normal_bounds.2 + 18,
+            "8px letter spacing should noticeably increase the right edge: {normal_bounds:?} vs {spaced_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn svg_tspans_support_multiline_absolute_and_relative_positions() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="240" height="100" viewBox="0 0 240 100">
+                <text font-family="DejaVu Sans"
+                      font-size="22" fill="#000000">
+                    <tspan x="12" y="28">Top</tspan>
+                    <tspan x="12" dy="34">Middle</tspan>
+                    <tspan dx="70" dy="0">Right</tspan>
+                </text>
+            </svg>
+        "##;
+
+        let bitmap = decode_image(svg).unwrap();
+
+        let first_line = svg_visible_bounds(&bitmap, 0..240, 0..34)
+            .expect("first positioned tspan should render");
+        let second_line = svg_visible_bounds(&bitmap, 0..130, 34..70)
+            .expect("second positioned tspan should render");
+        let shifted_span =
+            svg_visible_bounds(&bitmap, 130..240, 34..70).expect("dx-shifted tspan should render");
+
+        assert!(
+            second_line.1 > first_line.1,
+            "dy should place the second line below the first: {first_line:?} vs {second_line:?}"
+        );
+        assert!(
+            shifted_span.0 > second_line.2,
+            "dx should shift the following tspan after the preceding text: {second_line:?} vs {shifted_span:?}"
+        );
+    }
+
     #[test]
     fn svg_text_selects_bold_italic_and_bold_italic_font_faces() {
         let render = |weight: &str, style: &str| {
