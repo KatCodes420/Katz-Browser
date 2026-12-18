@@ -78,13 +78,22 @@ jobs:
           name: macos-intel
           path: artifacts/intel
 
+      - name: Generate macOS application icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/KatzAppIcon.iconset
+          swift scripts/macos/create_app_icon.swift build/KatzAppIcon.iconset
+          iconutil -c icns build/KatzAppIcon.iconset -o build/AppIcon.icns
+
       - name: Assemble universal application
         shell: bash
         run: |
           set -euo pipefail
 
           APP="Katz Browser.app"
-          mkdir -p "$APP/Contents/MacOS"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
           lipo -create \
             artifacts/arm64/katz-gui \
@@ -110,6 +119,8 @@ jobs:
               <string>Katz Browser</string>
               <key>CFBundleDisplayName</key>
               <string>Katz Browser</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleInfoDictionaryVersion</key>
@@ -118,6 +129,10 @@ jobs:
               <string>0.1.0</string>
               <key>CFBundleVersion</key>
               <string>1</string>
+              <key>NSHumanReadableCopyright</key>
+              <string>Copyright © 2026 KatCodes420</string>
+              <key>LSApplicationCategoryType</key>
+              <string>public.app-category.productivity</string>
               <key>LSMinimumSystemVersion</key>
               <string>14.2</string>
               <key>NSPrincipalClass</key>
