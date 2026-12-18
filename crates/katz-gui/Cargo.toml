@@ -14,6 +14,7 @@ katz-browser = { path = "../katz-browser" }
 katz-css = { path = "../katz-css" }
 katz-layout = { path = "../katz-layout" }
 katz-render = { path = "../katz-render" }
+fontdue = "0.9.5"
 softbuffer = "0.4.8"
 winit = "0.30.13"
 

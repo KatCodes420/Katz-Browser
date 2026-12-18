@@ -1704,6 +1704,19 @@ impl<'a> LayoutBuilder<'a> {
                     return Vec::new();
                 }
 
+                let tag_name = element.tag_name.to_ascii_lowercase();
+                let has_no_children = self
+                    .document
+                    .get(id)
+                    .is_some_and(|node| node.children().is_empty());
+
+                if tag_name == "input"
+                    || tag_name == "textarea"
+                    || (tag_name == "button" && has_no_children)
+                {
+                    return self.layout_atomic_control(id, &element, cursor);
+                }
+
                 if element.tag_name.eq_ignore_ascii_case("br") {
                     let line_y = cursor.y;
                     let rect = cursor.hard_break(id, &mut self.fragments);
@@ -1786,6 +1799,200 @@ impl<'a> LayoutBuilder<'a> {
             | NodeKind::Comment(_)
             | NodeKind::ProcessingInstruction { .. } => Vec::new(),
         }
+    }
+
+    fn layout_atomic_control(
+        &mut self,
+        id: NodeId,
+        element: &katz_dom::ElementData,
+        cursor: &mut InlineCursor<'a>,
+    ) -> Vec<InlineFragment> {
+        let tag = element.tag_name.to_ascii_lowercase();
+
+        let attribute = |name: &str| {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name.eq_ignore_ascii_case(name))
+                .map(|attribute| attribute.value.as_str())
+        };
+
+        let input_type = if tag == "button" {
+            "button".to_owned()
+        } else {
+            attribute("type")
+                .unwrap_or("text")
+                .trim()
+                .to_ascii_lowercase()
+        };
+
+        if input_type == "hidden" {
+            return Vec::new();
+        }
+
+        let checkable = matches!(input_type.as_str(), "checkbox" | "radio");
+        let button_like = tag == "button"
+            || matches!(input_type.as_str(), "button" | "submit" | "reset" | "file");
+
+        let text_input = !matches!(
+            input_type.as_str(),
+            "checkbox" | "radio" | "range" | "color" | "file" | "image" | "hidden"
+        );
+
+        let mut label =
+            attribute("value")
+                .map(str::to_owned)
+                .unwrap_or_else(|| match input_type.as_str() {
+                    "submit" => "Submit".to_owned(),
+                    "reset" => "Reset".to_owned(),
+                    "file" => "Choose File".to_owned(),
+                    _ => String::new(),
+                });
+
+        if tag == "textarea" {
+            label.clear();
+            if let Some(node) = self.document.get(id) {
+                for child in node.children() {
+                    if let Some(NodeKind::Text(text)) =
+                        self.document.get(*child).map(|node| node.kind())
+                    {
+                        label.push_str(text);
+                    }
+                }
+            }
+        }
+
+        // Never paint a password value as readable text.
+        if input_type == "password" {
+            label = "•".repeat(label.chars().count());
+        }
+
+        let glyph_width = cursor.advance_for('0', cursor.metrics).max(1.0);
+        let size_attribute = if tag == "textarea" { "cols" } else { "size" };
+        let size = attribute(size_attribute)
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|value| value.clamp(1, 100))
+            .unwrap_or(20);
+
+        let label_width = label
+            .chars()
+            .map(|character| cursor.advance_for(character, cursor.metrics))
+            .sum::<f32>();
+
+        let default_width = match input_type.as_str() {
+            "checkbox" | "radio" => 13.0,
+            "range" => 129.0,
+            "color" => 50.0,
+            "image" => 50.0,
+            "file" => 96.0,
+            "button" | "submit" | "reset" => (label_width + 16.0).max(48.0),
+            _ => glyph_width * size as f32,
+        };
+
+        let default_height = if tag == "textarea" {
+            let rows = attribute("rows")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .map(|value| value.clamp(1, 100))
+                .unwrap_or(2);
+            cursor.metrics.line_height * rows as f32 + 4.0
+        } else {
+            match input_type.as_str() {
+                "checkbox" | "radio" => 13.0,
+                "range" => 16.0,
+                "color" => 27.0,
+                "image" => 25.0,
+                _ => 21.0,
+            }
+        };
+
+        let style = self.style(id);
+        let content_width = style
+            .get("width")
+            .and_then(|value| parse_length(value, cursor.width))
+            .unwrap_or(default_width)
+            .max(0.0);
+
+        let content_height = style
+            .get("height")
+            .and_then(|value| parse_length(value, cursor.metrics.line_height))
+            .unwrap_or(default_height)
+            .max(0.0);
+
+        let margin = edges_from_style(&style, "margin", "margin", cursor.width, true);
+        let padding = edges_from_style(&style, "padding", "padding", cursor.width, false);
+        let border = edges_from_style(&style, "border-width", "border", cursor.width, false);
+
+        let trailing_width = padding.right + border.right + margin.right;
+
+        cursor.advance_inline_start(margin.left + border.left + padding.left);
+
+        let control_fragment = cursor.place_atomic(content_width, trailing_width, content_height);
+
+        let content_rect = control_fragment.rect;
+        let line_y = control_fragment.line_y;
+
+        let painted_value = if button_like || text_input {
+            label
+        } else if checkable && attribute("checked").is_some() {
+            if input_type == "radio" {
+                "●".to_owned()
+            } else {
+                "✓".to_owned()
+            }
+        } else {
+            String::new()
+        };
+
+        if !painted_value.is_empty() && content_width > 2.0 && content_height > 0.0 {
+            let maximum_text_width = (content_width - 8.0).max(0.0);
+            let mut visible_text = String::new();
+            let mut visible_text_width = 0.0;
+
+            for character in painted_value.chars() {
+                let advance = cursor.advance_for(character, cursor.metrics);
+                if visible_text_width + advance > maximum_text_width {
+                    break;
+                }
+                visible_text.push(character);
+                visible_text_width += advance;
+            }
+
+            if !visible_text.is_empty() {
+                let centered = button_like || checkable;
+                let text_x = if centered {
+                    content_rect.x + (content_width - visible_text_width) * 0.5
+                } else {
+                    content_rect.x + 4.0
+                };
+
+                let text_height = cursor.metrics.line_height.min(content_height);
+                let text_y = content_rect.y + ((content_height - text_height) * 0.5).max(0.0);
+
+                self.fragments.push(LayoutFragment {
+                    node_id: id,
+                    rect: Rect {
+                        x: text_x,
+                        y: text_y,
+                        width: visible_text_width,
+                        height: text_height,
+                    },
+                    text: visible_text,
+                });
+                self.fragment_line_y.push(line_y);
+            }
+        }
+
+        let border_fragments = self.insert_decorated_inline_box(
+            id,
+            "inline-block",
+            vec![control_fragment],
+            margin,
+            padding,
+            border,
+        );
+
+        cursor.advance_inline_end(trailing_width);
+        border_fragments
     }
 
     fn expand_inline_lines(
@@ -2565,6 +2772,44 @@ impl<'font> InlineCursor<'font> {
         self.pending_space = false;
         self.pending_space_width = 0.0;
         self.has_output = true;
+    }
+
+    fn place_atomic(&mut self, width: f32, trailing_width: f32, height: f32) -> InlineFragment {
+        let width = finite_nonnegative(width, 0.0);
+        let trailing_width = finite_nonnegative(trailing_width, 0.0);
+        let height = finite_nonnegative(height, 0.0);
+        let right = self.start_x + self.width;
+
+        let pending_gap = if self.pending_space && self.line_has_content {
+            self.pending_space_width
+        } else {
+            0.0
+        };
+
+        if self.line_has_content && self.x + pending_gap + width + trailing_width > right {
+            self.next_line();
+        } else {
+            self.x += pending_gap;
+        }
+
+        let line_y = self.y;
+        let fragment = InlineFragment {
+            rect: Rect {
+                x: self.x,
+                y: self.y,
+                width,
+                height,
+            },
+            line_y,
+        };
+
+        self.x += width;
+        self.line_has_content = true;
+        self.has_output = true;
+        self.pending_space = false;
+        self.pending_space_width = 0.0;
+
+        fragment
     }
 
     fn advance_inline_start(&mut self, amount: f32) {

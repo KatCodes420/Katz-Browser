@@ -45,6 +45,7 @@ use std::{
     time::Duration,
 };
 
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use katz_core::{
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
     ScriptResourceFetchResponse, ScriptResourceLoader, ScriptResourceRequest,
@@ -224,6 +225,40 @@ impl fmt::Debug for KatzNetworkLoader {
     }
 }
 
+/// Decode a complete HTML response using its HTTP charset and BOM.
+///
+/// The HTML decoding path permits replacement of malformed input, as required
+/// for document decoding. Script resources continue to use strict UTF-8.
+fn decode_html_document(bytes: &[u8], content_type: &str) -> String {
+    let bom_encoding = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        Some(UTF_8)
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        Some(UTF_16LE)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        Some(UTF_16BE)
+    } else {
+        None
+    };
+
+    let http_encoding = content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.trim().split_once('=')?;
+
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            return None;
+        }
+
+        let label = value.trim().trim_matches('"').trim_matches('\'');
+        Encoding::for_label(label.as_bytes())
+    });
+
+    // UTF-8 remains the fallback when the header has no supported charset.
+    // The full HTML meta-charset prescan can be added separately.
+    let encoding = bom_encoding.or(http_encoding).unwrap_or(UTF_8);
+
+    let (decoded, _had_errors) = encoding.decode_with_bom_removal(bytes);
+    decoded.into_owned()
+}
+
 impl KatzNetworkLoader {
     /// Create a loader with default timeout, worker count, and queue capacity.
     pub fn new() -> Result<Self, ScriptResourceError> {
@@ -258,7 +293,16 @@ impl KatzNetworkLoader {
             credentials_mode: ScriptResourceCredentialsMode::Include,
         };
 
-        self.fetch(&request, &options).map(|result| result.response)
+        let fetched = self.fetch_binary(&request, &options)?;
+        let response = fetched.response;
+
+        let body = decode_html_document(&response.body, &response.content_type);
+
+        Ok(ScriptResourceResponse {
+            body,
+            content_type: response.content_type,
+            final_url: response.final_url,
+        })
     }
 
     /// Fetch a binary resource without decoding its body as UTF-8.
@@ -355,8 +399,39 @@ impl KatzNetworkLoader {
         let fetched = self.fetch_binary(request, options)?;
         let response = fetched.response;
 
-        let body = String::from_utf8(response.body).map_err(|_| {
-            ScriptResourceError::Blocked("The script response body is not valid UTF-8".to_owned())
+        let body = String::from_utf8(response.body).map_err(|error| {
+            let utf8_error = error.utf8_error();
+            let offset = utf8_error.valid_up_to();
+            let bytes = error.as_bytes();
+
+            let byte_sample = bytes
+                .get(offset..)
+                .unwrap_or_default()
+                .iter()
+                .take(8)
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            let display_url = |raw: &str| {
+                Url::parse(raw)
+                    .map(|mut url| {
+                        url.set_query(None);
+                        url.set_fragment(None);
+                        url.to_string()
+                    })
+                    .unwrap_or_else(|_| "<invalid URL>".to_owned())
+            };
+
+            let requested_url = display_url(&request.src);
+            let final_url = response.final_url.as_deref().map(display_url);
+            let final_url = final_url.as_deref().unwrap_or("not redirected");
+
+            ScriptResourceError::Blocked(format!(
+                "The script response body is not valid UTF-8                  (requested URL: {requested_url}; final URL: {final_url};                  Content-Type: {:?}; length: {} bytes; invalid offset:                  {offset}; bytes: [{byte_sample}])",
+                response.content_type,
+                bytes.len(),
+            ))
         })?;
 
         Ok(ScriptResourceFetchResponse {
@@ -1835,6 +1910,69 @@ mod tests {
         assert_eq!(fetched.response.content_type, "font/ttf");
         assert_eq!(fetched.response.final_url.as_deref(), Some(url.as_str()));
         assert!(!fetched.cors_validated);
+    }
+
+    #[test]
+    fn html_document_decodes_iso_8859_1_label_as_windows_1252() {
+        let bytes = b"<title>caf\xe9 \x80</title>";
+
+        assert_eq!(
+            decode_html_document(bytes, "text/html; charset=ISO-8859-1"),
+            "<title>café €</title>"
+        );
+    }
+
+    #[test]
+    fn html_utf8_bom_overrides_http_charset() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("<title>café</title>".as_bytes());
+
+        assert_eq!(
+            decode_html_document(&bytes, "text/html; charset=windows-1252"),
+            "<title>café</title>"
+        );
+    }
+
+    #[test]
+    fn html_utf16le_bom_overrides_http_charset() {
+        let mut bytes = vec![0xFF, 0xFE];
+
+        for unit in "<title>Hello</title>".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        assert_eq!(
+            decode_html_document(&bytes, "text/html; charset=windows-1252"),
+            "<title>Hello</title>"
+        );
+    }
+
+    #[test]
+    fn load_document_decodes_legacy_http_charset() {
+        let body = b"<title>caf\xe9 \x80</title>";
+
+        let mut raw_response = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/html; charset=ISO-8859-1\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+
+        raw_response.extend_from_slice(body);
+
+        let (url, _, _, server) = spawn_server_raw(vec![raw_response]);
+        let loader = KatzNetworkLoader::new().unwrap();
+
+        let document = loader
+            .load_document(&url)
+            .expect("HTML document should decode using its HTTP charset");
+
+        server.join().unwrap();
+
+        assert_eq!(document.body, "<title>café €</title>");
+        assert_eq!(document.content_type, "text/html; charset=ISO-8859-1");
     }
 
     #[test]

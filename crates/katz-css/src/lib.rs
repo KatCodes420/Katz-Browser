@@ -1980,6 +1980,13 @@ fn default_display(document: &Document, id: NodeId) -> String {
         return "none".to_owned();
     }
 
+    if element.tag_name.eq_ignore_ascii_case("input")
+        && attribute_value(document, id, "type")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("hidden"))
+    {
+        return "none".to_owned();
+    }
+
     match element.tag_name.to_ascii_lowercase().as_str() {
         "head" | "title" | "meta" | "link" | "base" | "script" | "style" | "template"
         | "noscript" => "none",
@@ -2006,6 +2013,68 @@ fn default_display(document: &Document, id: NodeId) -> String {
         _ => "inline",
     }
     .to_owned()
+}
+
+fn apply_html_control_defaults(document: &Document, id: NodeId, style: &mut ComputedStyle) {
+    let Some(element) = document.get(id).and_then(|node| node.element()) else {
+        return;
+    };
+
+    if element.namespace != ElementNamespace::Html {
+        return;
+    }
+
+    let tag = element.tag_name.to_ascii_lowercase();
+    if !matches!(tag.as_str(), "button" | "input" | "textarea") {
+        return;
+    }
+
+    let input_type = attribute_value(document, id, "type")
+        .unwrap_or("text")
+        .trim()
+        .to_ascii_lowercase();
+
+    if input_type == "hidden" {
+        return;
+    }
+
+    let checkable = matches!(input_type.as_str(), "checkbox" | "radio");
+    let button_like =
+        tag == "button" || matches!(input_type.as_str(), "button" | "submit" | "reset" | "file");
+
+    let background = if button_like { "#efefef" } else { "#ffffff" };
+
+    let padding = if checkable {
+        "0"
+    } else if button_like {
+        "2px 8px"
+    } else {
+        "2px 4px"
+    };
+
+    let radius = if input_type == "radio" && tag == "input" {
+        "50%"
+    } else if checkable {
+        "2px"
+    } else if button_like {
+        "3px"
+    } else {
+        "2px"
+    };
+
+    // These are fallback user-agent values. Existing author declarations
+    // have already been applied and therefore retain precedence.
+    for (property, value) in [
+        ("background", background),
+        ("border", "1px solid #767676"),
+        ("padding", padding),
+        ("border-radius", radius),
+    ] {
+        style
+            .values
+            .entry(property.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
 }
 
 fn compute_node(
@@ -2108,6 +2177,8 @@ fn compute_node(
         for (property, winner) in winners {
             style.values.insert(property, winner.value);
         }
+
+        apply_html_control_defaults(document, id, &mut style);
     }
 
     output.entries.insert(id, style.clone());

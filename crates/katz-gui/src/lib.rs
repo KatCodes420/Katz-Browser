@@ -1,5 +1,7 @@
 use std::io;
 
+use fontdue::{Font as UiFont, FontSettings};
+
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -18,7 +20,7 @@ use softbuffer::{Context, Surface};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+    event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
     keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
     window::{Window, WindowId},
@@ -388,6 +390,70 @@ fn focused_element(session: &KatzBrowserSession) -> Option<NodeId> {
     session
         .runtime()
         .and_then(|runtime| runtime.document().active_element())
+}
+
+fn page_text_control_value(session: &KatzBrowserSession, target: NodeId) -> Option<(String, bool)> {
+    let runtime = session.runtime()?;
+    let document = runtime.document();
+    let element = document.get(target)?.element()?;
+
+    if element.namespace != ElementNamespace::Html {
+        return None;
+    }
+
+    if document
+        .get_attribute(target, "disabled")
+        .ok()
+        .flatten()
+        .is_some()
+        || document
+            .get_attribute(target, "readonly")
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return None;
+    }
+
+    if element.tag_name.eq_ignore_ascii_case("textarea") {
+        let mut value = String::new();
+        if let Some(node) = document.get(target) {
+            for child in node.children() {
+                if let Some(NodeKind::Text(text)) = document.get(*child).map(|node| node.kind()) {
+                    value.push_str(text);
+                }
+            }
+        }
+        return Some((value, true));
+    }
+
+    if !element.tag_name.eq_ignore_ascii_case("input") {
+        return None;
+    }
+
+    let input_type = document
+        .get_attribute(target, "type")
+        .ok()
+        .flatten()
+        .unwrap_or("text")
+        .trim()
+        .to_ascii_lowercase();
+
+    if !matches!(
+        input_type.as_str(),
+        "text" | "search" | "email" | "url" | "tel" | "password" | "number"
+    ) {
+        return None;
+    }
+
+    let value = document
+        .get_attribute(target, "value")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_owned();
+
+    Some((value, false))
 }
 
 fn keyboard_event_data(
@@ -1860,12 +1926,682 @@ impl TouchGesture {
     }
 }
 
+const TOOLBAR_HEIGHT: f32 = 84.0;
+const TOOLBAR_HEIGHT_PX: u32 = 84;
+
+const TOOLBAR_BACKGROUND: u32 = 0x0018202b;
+const TOOLBAR_BUTTON: u32 = 0x00303d4d;
+const TOOLBAR_BUTTON_DISABLED: u32 = 0x00232c37;
+const TOOLBAR_INPUT: u32 = 0x000e151e;
+const TOOLBAR_TEXT: u32 = 0x00e7edf5;
+const TOOLBAR_MUTED: u32 = 0x009eacbd;
+const TOOLBAR_BORDER: u32 = 0x00465365;
+const TOOLBAR_ACCENT: u32 = 0x004b9cff;
+
+#[derive(Clone, Copy, Debug)]
+struct UiRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl UiRect {
+    fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.x as f64
+            && y >= self.y as f64
+            && x < self.x.saturating_add(self.width) as f64
+            && y < self.y.saturating_add(self.height) as f64
+    }
+}
+
+struct ToolbarGeometry {
+    back: UiRect,
+    forward: UiRect,
+    reload: UiRect,
+    address: UiRect,
+    go: UiRect,
+}
+
+fn toolbar_geometry(width: u32) -> ToolbarGeometry {
+    let button_y = 8;
+    let button_width = 34;
+    let button_height = 36;
+    let gap = 6;
+    let margin = 8;
+
+    let back = UiRect {
+        x: margin,
+        y: button_y,
+        width: button_width,
+        height: button_height,
+    };
+
+    let forward = UiRect {
+        x: margin + button_width + gap,
+        ..back
+    };
+
+    let reload = UiRect {
+        x: margin + (button_width + gap) * 2,
+        ..back
+    };
+
+    let go_width = 42;
+    let go_x = width.saturating_sub(margin + go_width);
+    let address_x = margin + (button_width + gap) * 3;
+
+    let address = UiRect {
+        x: address_x,
+        y: button_y,
+        width: go_x.saturating_sub(address_x + gap),
+        height: button_height,
+    };
+
+    let go = UiRect {
+        x: go_x,
+        y: button_y,
+        width: go_width,
+        height: button_height,
+    };
+
+    ToolbarGeometry {
+        back,
+        forward,
+        reload,
+        address,
+        go,
+    }
+}
+
+struct BrowserToolbar {
+    address: String,
+    page_title: String,
+    address_focused: bool,
+    select_all: bool,
+    cursor: usize,
+}
+
+impl BrowserToolbar {
+    fn new(address: String, page_title: String) -> Self {
+        let cursor = address.len();
+
+        Self {
+            address,
+            page_title,
+            address_focused: false,
+            select_all: false,
+            cursor,
+        }
+    }
+}
+
+fn fill_ui_rect(pixels: &mut [u32], width: u32, height: u32, rect: UiRect, color: u32) {
+    if width == 0 || height == 0 || rect.width == 0 || rect.height == 0 {
+        return;
+    }
+
+    let left = rect.x.min(width);
+    let right = rect.x.saturating_add(rect.width).min(width);
+    let top = rect.y.min(height);
+    let bottom = rect.y.saturating_add(rect.height).min(height);
+
+    for y in top..bottom {
+        let start = y as usize * width as usize + left as usize;
+        let end = y as usize * width as usize + right as usize;
+
+        if start <= end && end <= pixels.len() {
+            pixels[start..end].fill(color);
+        }
+    }
+}
+
+fn blend_ui_rect(pixels: &mut [u32], width: u32, height: u32, rect: UiRect, color: u32, alpha: u8) {
+    if width == 0 || height == 0 || rect.width == 0 || rect.height == 0 {
+        return;
+    }
+
+    let left = rect.x.min(width);
+    let right = rect.x.saturating_add(rect.width).min(width);
+    let top = rect.y.min(height);
+    let bottom = rect.y.saturating_add(rect.height).min(height);
+
+    for y in top..bottom {
+        for x in left..right {
+            let index = y as usize * width as usize + x as usize;
+            if let Some(pixel) = pixels.get_mut(index) {
+                blend_ui_pixel(pixel, color, alpha);
+            }
+        }
+    }
+}
+
+fn stroke_ui_rect(pixels: &mut [u32], width: u32, height: u32, rect: UiRect, color: u32) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+
+    fill_ui_rect(pixels, width, height, UiRect { height: 1, ..rect }, color);
+    fill_ui_rect(
+        pixels,
+        width,
+        height,
+        UiRect {
+            y: rect.y.saturating_add(rect.height).saturating_sub(1),
+            height: 1,
+            ..rect
+        },
+        color,
+    );
+    fill_ui_rect(pixels, width, height, UiRect { width: 1, ..rect }, color);
+    fill_ui_rect(
+        pixels,
+        width,
+        height,
+        UiRect {
+            x: rect.x.saturating_add(rect.width).saturating_sub(1),
+            width: 1,
+            ..rect
+        },
+        color,
+    );
+}
+
+fn blend_ui_pixel(destination: &mut u32, color: u32, alpha: u8) {
+    let alpha = u32::from(alpha);
+    let inverse = 255 - alpha;
+    let old = *destination;
+
+    let red = ((((color >> 16) & 0xff) * alpha + ((old >> 16) & 0xff) * inverse) / 255) & 0xff;
+
+    let green = ((((color >> 8) & 0xff) * alpha + ((old >> 8) & 0xff) * inverse) / 255) & 0xff;
+
+    let blue = (((color & 0xff) * alpha + (old & 0xff) * inverse) / 255) & 0xff;
+
+    *destination = (red << 16) | (green << 8) | blue;
+}
+
+// This raster helper keeps its font, pixel buffer, dimensions and text style explicit.
+#[allow(clippy::too_many_arguments)]
+fn draw_ui_text(
+    font: &UiFont,
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    font_size: f32,
+    max_width: f32,
+    color: u32,
+) -> f32 {
+    let start_x = x;
+    let limit_x = x + max_width;
+    let mut cursor_x = x;
+
+    for character in text.chars() {
+        let (metrics, bitmap) = font.rasterize(character, font_size);
+
+        if cursor_x >= limit_x {
+            break;
+        }
+
+        let origin_x = cursor_x.round() as i32 + metrics.xmin;
+        let origin_y = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
+
+        for glyph_y in 0..metrics.height {
+            let target_y = origin_y + glyph_y as i32;
+
+            if target_y < 0 || target_y >= height as i32 {
+                continue;
+            }
+
+            for glyph_x in 0..metrics.width {
+                let target_x = origin_x + glyph_x as i32;
+
+                if target_x < start_x.floor() as i32
+                    || target_x >= limit_x.ceil() as i32
+                    || target_x < 0
+                    || target_x >= width as i32
+                {
+                    continue;
+                }
+
+                let alpha = bitmap[glyph_y * metrics.width + glyph_x];
+
+                if alpha == 0 {
+                    continue;
+                }
+
+                let index = target_y as usize * width as usize + target_x as usize;
+
+                if let Some(pixel) = pixels.get_mut(index) {
+                    blend_ui_pixel(pixel, color, alpha);
+                }
+            }
+        }
+
+        cursor_x += metrics.advance_width;
+    }
+
+    cursor_x
+}
+
+fn measure_ui_text(font: &UiFont, text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|character| font.rasterize(character, font_size).0.advance_width)
+        .sum()
+}
+
+// This drawing helper needs several independent renderer inputs.
+#[allow(clippy::too_many_arguments)]
+fn draw_page_input_feedback(
+    font: &UiFont,
+    layout: &LayoutTree,
+    session: &KatzBrowserSession,
+    edit: PageInputEdit,
+    scroll_offsets: &HashMap<usize, ScrollOffset>,
+    page_scroll_y: f32,
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    toolbar_height: u32,
+) {
+    let Some((value, _)) = page_text_control_value(session, edit.node_id) else {
+        return;
+    };
+
+    let Some(control) = layout.get(edit.node_id) else {
+        return;
+    };
+
+    let text_fragment = layout
+        .fragments()
+        .iter()
+        .find(|fragment| fragment.node_id == edit.node_id && !fragment.text.is_empty());
+
+    let displayed_text = text_fragment
+        .map(|fragment| fragment.text.as_str())
+        .unwrap_or("");
+
+    // Layout may clip long input text to the available control width.
+    let displayed_char_count = displayed_text.chars().count();
+
+    let byte_to_char = |offset: usize| {
+        let safe_offset = offset.min(value.len());
+        value
+            .get(..safe_offset)
+            .map(|prefix| prefix.chars().count())
+            .unwrap_or_else(|| value.chars().count())
+            .min(displayed_char_count)
+    };
+
+    let cursor_char = byte_to_char(edit.cursor);
+
+    let (selection_start, selection_end) = edit
+        .selection
+        .map(|(start, end)| {
+            let start = byte_to_char(start);
+            let end = byte_to_char(end);
+            (start.min(end), start.max(end))
+        })
+        .unwrap_or((cursor_char, cursor_char));
+
+    // Add page and ancestor scroll offsets so feedback follows the control.
+    let mut scroll_x = 0.0_f32;
+    let mut scroll_y = page_scroll_y.max(0.0);
+
+    for ancestor in layout.ancestor_boxes(edit.node_id) {
+        if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
+            if offset.x.is_finite() {
+                scroll_x += offset.x.max(0.0);
+            }
+            if offset.y.is_finite() {
+                scroll_y += offset.y.max(0.0);
+            }
+        }
+    }
+
+    let font_size = 16.0_f32;
+    let text_x = text_fragment
+        .map(|fragment| fragment.rect.x)
+        .unwrap_or(control.content_box.x + 4.0);
+
+    let text_y = text_fragment
+        .map(|fragment| fragment.rect.y)
+        .unwrap_or_else(|| {
+            control.content_box.y + ((control.content_box.height - font_size) * 0.5).max(0.0)
+        });
+
+    let text_height = text_fragment
+        .map(|fragment| fragment.rect.height)
+        .unwrap_or(font_size)
+        .max(1.0);
+
+    let prefix_for = |character_count: usize| -> String {
+        displayed_text.chars().take(character_count).collect()
+    };
+
+    let position_for = |character_count: usize| {
+        text_x + measure_ui_text(font, &prefix_for(character_count), font_size)
+    };
+
+    let frame_x = |x: f32| (x - scroll_x).round();
+    let frame_y = (text_y - scroll_y + toolbar_height as f32).round();
+
+    // Draw selection first, leaving the glyphs legible through the blue tint.
+    if selection_end > selection_start {
+        let start_x = frame_x(position_for(selection_start));
+        let end_x = frame_x(position_for(selection_end));
+
+        let left = start_x.min(end_x).max(0.0) as u32;
+        let right = end_x.max(start_x).max(0.0) as u32;
+        let top = frame_y.max(0.0) as u32;
+        let bottom = (frame_y + text_height).max(0.0) as u32;
+
+        if right > left && bottom > top {
+            blend_ui_rect(
+                pixels,
+                width,
+                height,
+                UiRect {
+                    x: left,
+                    y: top,
+                    width: right - left,
+                    height: bottom - top,
+                },
+                0x003b82f6,
+                115,
+            );
+        }
+    }
+
+    // Draw a clearly visible caret. It remains at the selection end.
+    let caret_x = frame_x(position_for(cursor_char));
+    let content_left = frame_x(control.content_box.x + 1.0);
+    let content_right = frame_x(control.content_box.right() - 1.0);
+    let caret_x = caret_x.clamp(content_left, content_right.max(content_left));
+
+    let caret_y = frame_y.max(0.0);
+    let caret_height = text_height.round().clamp(2.0, 40.0) as u32;
+
+    fill_ui_rect(
+        pixels,
+        width,
+        height,
+        UiRect {
+            x: caret_x.max(0.0) as u32,
+            y: caret_y as u32,
+            width: 2,
+            height: caret_height,
+        },
+        0x002563eb,
+    );
+}
+
+fn draw_toolbar(
+    font: &UiFont,
+    toolbar: &BrowserToolbar,
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    can_go_back: bool,
+    can_go_forward: bool,
+) {
+    fill_ui_rect(
+        pixels,
+        width,
+        height,
+        UiRect {
+            x: 0,
+            y: 0,
+            width,
+            height: TOOLBAR_HEIGHT_PX,
+        },
+        TOOLBAR_BACKGROUND,
+    );
+
+    let geometry = toolbar_geometry(width);
+
+    for (rect, enabled, label) in [
+        (geometry.back, can_go_back, "<"),
+        (geometry.forward, can_go_forward, ">"),
+        (geometry.reload, true, "R"),
+    ] {
+        let background = if enabled {
+            TOOLBAR_BUTTON
+        } else {
+            TOOLBAR_BUTTON_DISABLED
+        };
+
+        fill_ui_rect(pixels, width, height, rect, background);
+        stroke_ui_rect(pixels, width, height, rect, TOOLBAR_BORDER);
+
+        let text_width = measure_ui_text(font, label, 17.0);
+        let text_x = rect.x as f32 + (rect.width as f32 - text_width) / 2.0;
+
+        draw_ui_text(
+            font,
+            pixels,
+            width,
+            height,
+            label,
+            text_x,
+            32.0,
+            17.0,
+            rect.width as f32,
+            TOOLBAR_TEXT,
+        );
+    }
+
+    fill_ui_rect(pixels, width, height, geometry.address, TOOLBAR_INPUT);
+
+    stroke_ui_rect(
+        pixels,
+        width,
+        height,
+        geometry.address,
+        if toolbar.address_focused {
+            TOOLBAR_ACCENT
+        } else {
+            TOOLBAR_BORDER
+        },
+    );
+
+    let text_x = geometry.address.x as f32 + 9.0;
+    let text_limit = geometry.address.width.saturating_sub(18) as f32;
+
+    draw_ui_text(
+        font,
+        pixels,
+        width,
+        height,
+        &toolbar.address,
+        text_x,
+        31.0,
+        14.0,
+        text_limit,
+        TOOLBAR_TEXT,
+    );
+
+    if toolbar.address_focused && !toolbar.select_all {
+        let cursor = toolbar.cursor.min(toolbar.address.len());
+        let prefix = toolbar.address.get(..cursor).unwrap_or("");
+        let cursor_x = (text_x + measure_ui_text(font, prefix, 14.0))
+            .round()
+            .max(geometry.address.x as f32 + 3.0) as u32;
+
+        fill_ui_rect(
+            pixels,
+            width,
+            height,
+            UiRect {
+                x: cursor_x,
+                y: geometry.address.y + 9,
+                width: 1,
+                height: 18,
+            },
+            TOOLBAR_TEXT,
+        );
+    }
+
+    fill_ui_rect(pixels, width, height, geometry.go, TOOLBAR_BUTTON);
+    stroke_ui_rect(pixels, width, height, geometry.go, TOOLBAR_BORDER);
+
+    draw_ui_text(
+        font,
+        pixels,
+        width,
+        height,
+        "Go",
+        geometry.go.x as f32 + 10.0,
+        31.0,
+        13.0,
+        geometry.go.width as f32,
+        TOOLBAR_TEXT,
+    );
+
+    fill_ui_rect(
+        pixels,
+        width,
+        height,
+        UiRect {
+            x: 0,
+            y: TOOLBAR_HEIGHT_PX - 1,
+            width,
+            height: 1,
+        },
+        TOOLBAR_BORDER,
+    );
+
+    let page_label = if toolbar.page_title.is_empty() {
+        "New page"
+    } else {
+        &toolbar.page_title
+    };
+
+    draw_ui_text(
+        font,
+        pixels,
+        width,
+        height,
+        page_label,
+        12.0,
+        72.0,
+        12.0,
+        width.saturating_sub(24) as f32,
+        TOOLBAR_MUTED,
+    );
+}
+
+fn document_page_title(session: &KatzBrowserSession) -> Option<String> {
+    fn find_title(document: &Document, id: NodeId) -> Option<NodeId> {
+        let node = document.get(id)?;
+
+        if let NodeKind::Element(element) = node.kind() {
+            if element.tag_name.eq_ignore_ascii_case("title") {
+                return Some(id);
+            }
+        }
+
+        for child in node.children() {
+            if let Some(title) = find_title(document, *child) {
+                return Some(title);
+            }
+        }
+
+        None
+    }
+
+    fn collect_text(document: &Document, id: NodeId, output: &mut String) {
+        let Some(node) = document.get(id) else {
+            return;
+        };
+
+        match node.kind() {
+            NodeKind::Text(value) => output.push_str(value),
+            _ => {
+                for child in node.children() {
+                    collect_text(document, *child, output);
+                }
+            }
+        }
+    }
+
+    let document = session.runtime()?.document();
+    let title_id = find_title(&document, document.root())?;
+
+    let mut title = String::new();
+    collect_text(&document, title_id, &mut title);
+
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then_some(title)
+}
+
+fn normalize_address(input: &str) -> Result<String, String> {
+    let address = input.trim();
+
+    if address.is_empty() {
+        return Err("Enter a website address.".to_owned());
+    }
+
+    if address.chars().any(char::is_whitespace) {
+        return Err(
+            "Website addresses cannot contain spaces. Search is not available yet.".to_owned(),
+        );
+    }
+
+    if address.starts_with("//") {
+        return Ok(format!("https:{address}"));
+    }
+
+    if address.contains("://") {
+        return Ok(address.to_owned());
+    }
+
+    Ok(format!("https://{address}"))
+}
+
+fn previous_char_boundary(text: &str, cursor: usize) -> usize {
+    text.get(..cursor)
+        .and_then(|prefix| prefix.char_indices().last())
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary(text: &str, cursor: usize) -> usize {
+    text.get(cursor..)
+        .and_then(|suffix| suffix.char_indices().next())
+        .map(|(index, character)| cursor + index + character.len_utf8())
+        .unwrap_or(text.len())
+}
+
+fn key_matches_character(key: &Key, expected: &str) -> bool {
+    matches!(
+        key,
+        Key::Character(character)
+            if character.as_str().eq_ignore_ascii_case(expected)
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PageInputEdit {
+    node_id: NodeId,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+}
+
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
     surface: Option<WindowSurface>,
     session: KatzBrowserSession,
     renderer: Renderer,
+    ui_font: UiFont,
+    toolbar: BrowserToolbar,
+    page_input: Option<PageInputEdit>,
+    history: Vec<String>,
+    history_index: usize,
     layout: Option<LayoutTree>,
     styles: Option<ComputedStyles>,
     scroll_y: f32,
@@ -1890,7 +2626,11 @@ impl KatzGui {
 
         eprintln!("Loaded {final_url}");
 
-        let renderer = Renderer::from_font_bytes(load_system_font()?)?;
+        let font_bytes = load_system_font()?;
+        let ui_font = UiFont::from_bytes(font_bytes.clone(), FontSettings::default())
+            .map_err(|error| io::Error::other(format!("Could not load toolbar font: {error:?}")))?;
+        let renderer = Renderer::from_font_bytes(font_bytes)?;
+        let page_title = document_page_title(&session).unwrap_or_else(|| final_url.clone());
 
         Ok(Self {
             context,
@@ -1898,6 +2638,11 @@ impl KatzGui {
             surface: None,
             session,
             renderer,
+            ui_font,
+            toolbar: BrowserToolbar::new(final_url.clone(), page_title.clone()),
+            page_input: None,
+            history: vec![final_url.clone()],
+            history_index: 0,
             layout: None,
             styles: None,
             scroll_y: 0.0,
@@ -1911,7 +2656,7 @@ impl KatzGui {
             mouse_down_target: None,
             keyboard_activations: HashMap::new(),
             modifiers: ModifiersState::empty(),
-            title: format!("Katz Browser — {final_url}"),
+            title: format!("Katz Browser — {page_title}"),
         })
     }
 
@@ -1932,8 +2677,10 @@ impl KatzGui {
             logical_viewport_size(size.width, size.height, scale_factor);
 
         let media_width = logical_width.round().clamp(1.0, u32::MAX as f32) as u32;
+        let content_height = (logical_height - TOOLBAR_HEIGHT).max(1.0);
 
-        let options = LayoutOptions::new(logical_width).with_viewport_height(logical_height);
+        let options = LayoutOptions::new(logical_width).with_viewport_height(content_height);
+
         let media = MediaContext {
             media_type: MediaType::Screen,
             viewport_width_px: Some(media_width),
@@ -1970,6 +2717,10 @@ impl KatzGui {
         let (render_width, render_height) =
             logical_frame_dimensions(size.width, size.height, scale_factor);
 
+        if render_width == 0 || render_height == 0 {
+            return;
+        }
+
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
@@ -1982,7 +2733,10 @@ impl KatzGui {
             document.active_element().map(|node| node.index())
         });
 
-        let options = RenderOptions::new(render_width, render_height).with_scroll(self.scroll_y);
+        let content_height = render_height.saturating_sub(TOOLBAR_HEIGHT_PX).max(1);
+
+        let options = RenderOptions::new(render_width, content_height).with_scroll(self.scroll_y);
+
         let frame = match self
             .renderer
             .render_with_styles_and_two_axis_scroll_offsets_and_focus(
@@ -1998,6 +2752,54 @@ impl KatzGui {
                 return;
             }
         };
+
+        let Some(pixel_count) = (render_width as usize).checked_mul(render_height as usize) else {
+            eprintln!("Browser frame dimensions overflow");
+            return;
+        };
+
+        let mut composed = vec![TOOLBAR_BACKGROUND; pixel_count];
+        let row_width = render_width as usize;
+        let toolbar_offset = TOOLBAR_HEIGHT_PX.min(render_height) as usize;
+
+        for (row, source) in frame.pixels().chunks_exact(row_width).enumerate() {
+            let destination_y = toolbar_offset + row;
+            if destination_y >= render_height as usize {
+                break;
+            }
+
+            let start = destination_y * row_width;
+            let end = start + source.len();
+
+            if end <= composed.len() {
+                composed[start..end].copy_from_slice(source);
+            }
+        }
+
+        if let (Some(edit), Some(layout)) = (self.page_input, self.layout.as_ref()) {
+            draw_page_input_feedback(
+                &self.ui_font,
+                layout,
+                &self.session,
+                edit,
+                &self.scroll_offsets,
+                self.scroll_y,
+                &mut composed,
+                render_width,
+                render_height,
+                TOOLBAR_HEIGHT_PX,
+            );
+        }
+
+        draw_toolbar(
+            &self.ui_font,
+            &self.toolbar,
+            &mut composed,
+            render_width,
+            render_height,
+            self.history_index > 0,
+            self.history_index + 1 < self.history.len(),
+        );
 
         let Some(surface) = self.surface.as_mut() else {
             return;
@@ -2017,19 +2819,16 @@ impl KatzGui {
         };
 
         if !scale_pixels_bilinear(
-            frame.pixels(),
-            frame.width(),
-            frame.height(),
+            &composed,
+            render_width,
+            render_height,
             &mut buffer,
             size.width,
             size.height,
         ) {
             eprintln!(
                 "Could not scale {}x{} browser frame to {}x{} window surface",
-                frame.width(),
-                frame.height(),
-                size.width,
-                size.height
+                render_width, render_height, size.width, size.height
             );
             return;
         }
@@ -2060,7 +2859,9 @@ impl KatzGui {
             .as_ref()
             .map(|window| {
                 let size = window.inner_size();
-                logical_viewport_size(size.width, size.height, window.scale_factor()).1
+                (logical_viewport_size(size.width, size.height, window.scale_factor()).1
+                    - TOOLBAR_HEIGHT)
+                    .max(1.0)
             })
             .unwrap_or(0.0)
     }
@@ -2116,6 +2917,10 @@ impl KatzGui {
     }
 
     fn event_target_at_pointer(&self, x: f64, y: f64) -> Option<NodeId> {
+        if y < TOOLBAR_HEIGHT as f64 {
+            return None;
+        }
+
         let (Some(layout), Some(styles), Some(runtime)) = (
             self.layout.as_ref(),
             self.styles.as_ref(),
@@ -2133,7 +2938,7 @@ impl KatzGui {
             &self.scroll_offsets,
             self.scroll_y,
             x,
-            y,
+            y - TOOLBAR_HEIGHT as f64,
         )
     }
 
@@ -2155,7 +2960,12 @@ impl KatzGui {
     fn handle_mouse_press(&mut self, x: f64, y: f64, mouse: MouseEventData) {
         self.mouse_down_target = None;
 
-        // Scrollbar interaction takes priority over document hit-testing.
+        if self.handle_toolbar_press(x, y) {
+            return;
+        }
+
+        self.blur_address();
+
         if self.begin_scrollbar_drag(x, y) {
             return;
         }
@@ -2166,7 +2976,6 @@ impl KatzGui {
 
         self.mouse_down_target = Some(target);
 
-        // A canceled mousedown suppresses the default focus action.
         if self.dispatch_pointer_event(target, "mousedown", mouse) {
             self.focus_at_pointer(x, y);
         }
@@ -2218,7 +3027,13 @@ impl KatzGui {
                     self.dragging_scrollbar = None;
 
                     if let Some(target) = self.mouse_down_target.take() {
-                        let mouse = mouse_event_data(x, y, 0, self.mouse_buttons, self.modifiers);
+                        let mouse = mouse_event_data(
+                            x,
+                            y - TOOLBAR_HEIGHT as f64,
+                            0,
+                            self.mouse_buttons,
+                            self.modifiers,
+                        );
                         self.dispatch_pointer_event(target, "mouseup", mouse);
                     }
 
@@ -2233,7 +3048,13 @@ impl KatzGui {
                 self.cursor_position = Some((x, y));
                 self.mouse_buttons |= 1;
 
-                let mouse = mouse_event_data(x, y, 0, self.mouse_buttons, self.modifiers);
+                let mouse = mouse_event_data(
+                    x,
+                    y - TOOLBAR_HEIGHT as f64,
+                    0,
+                    self.mouse_buttons,
+                    self.modifiers,
+                );
 
                 // Reuse the normal press path for hit-testing, scrollbar
                 // priority, mousedown dispatch, and focus behavior.
@@ -2259,9 +3080,16 @@ impl KatzGui {
 
                 self.cursor_position = Some((x, y));
 
+                if self
+                    .touch_gesture
+                    .is_some_and(|gesture| gesture.start_y < TOOLBAR_HEIGHT as f64)
+                {
+                    return;
+                }
+
                 if let Some((delta_x, delta_y)) = delta {
                     if self.dragging_scrollbar.is_some() {
-                        self.update_scrollbar_drag(x, y);
+                        self.update_scrollbar_drag(x, y - TOOLBAR_HEIGHT as f64);
                     } else {
                         // A content drag must never activate the pressed link
                         // when the finger is eventually released.
@@ -2293,7 +3121,13 @@ impl KatzGui {
                 self.cursor_position = Some((x, y));
                 self.mouse_buttons &= !1;
 
-                let mouse = mouse_event_data(x, y, 0, self.mouse_buttons, self.modifiers);
+                let mouse = mouse_event_data(
+                    x,
+                    y - TOOLBAR_HEIGHT as f64,
+                    0,
+                    self.mouse_buttons,
+                    self.modifiers,
+                );
 
                 if gesture.dragging && self.dragging_scrollbar.is_none() {
                     // Dispatch mouseup for compatibility, but never click
@@ -2331,9 +3165,43 @@ impl KatzGui {
     }
 
     fn navigate_to(&mut self, address: &str) {
+        let _ = self.navigate_url(address, true);
+    }
+
+    fn navigate_url(&mut self, address: &str, add_history: bool) -> bool {
         match self.session.navigate(address) {
             Ok(navigation) => {
-                self.title = format!("Katz Browser — {}", navigation.final_url);
+                let final_url = navigation.final_url.clone();
+
+                if add_history {
+                    self.history.truncate(self.history_index.saturating_add(1));
+
+                    if self.history.last().map(String::as_str) != Some(final_url.as_str()) {
+                        self.history.push(final_url.clone());
+                    }
+
+                    if self.history.is_empty() {
+                        self.history.push(final_url.clone());
+                    }
+
+                    if self.history.len() > 256 {
+                        self.history.remove(0);
+                    }
+
+                    self.history_index = self.history.len().saturating_sub(1);
+                }
+
+                let page_title =
+                    document_page_title(&self.session).unwrap_or_else(|| final_url.clone());
+
+                self.toolbar.address = final_url.clone();
+                self.toolbar.cursor = self.toolbar.address.len();
+                self.toolbar.address_focused = false;
+                self.toolbar.select_all = false;
+                self.toolbar.page_title = page_title.clone();
+
+                self.title = format!("Katz Browser — {page_title}");
+
                 self.scroll_y = 0.0;
                 self.scroll_offsets.clear();
                 self.dragging_scrollbar = None;
@@ -2343,23 +3211,470 @@ impl KatzGui {
                 self.touch_suppressed = false;
                 self.mouse_down_target = None;
                 self.keyboard_activations.clear();
+                self.page_input = None;
                 self.layout = None;
                 self.styles = None;
 
                 if let Some(window) = self.window.as_ref() {
                     window.set_title(&self.title);
+                    window.set_ime_allowed(false);
                 }
 
                 self.relayout();
                 self.request_redraw();
+                eprintln!("Loaded {final_url}");
+                true
             }
             Err(error) => {
-                eprintln!("Link navigation failed for {address}: {error:?}");
+                eprintln!("Navigation failed for {address}: {error:?}");
+                false
             }
         }
     }
 
+    fn go_back(&mut self) {
+        let Some(index) = self.history_index.checked_sub(1) else {
+            return;
+        };
+
+        let Some(address) = self.history.get(index).cloned() else {
+            return;
+        };
+
+        if self.navigate_url(&address, false) {
+            self.history_index = index;
+            self.request_redraw();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        let index = self.history_index + 1;
+        let Some(address) = self.history.get(index).cloned() else {
+            return;
+        };
+
+        if self.navigate_url(&address, false) {
+            self.history_index = index;
+            self.request_redraw();
+        }
+    }
+
+    fn reload_current(&mut self) {
+        let Some(address) = self.session.current_url().map(str::to_owned) else {
+            return;
+        };
+
+        let _ = self.navigate_url(&address, false);
+    }
+
+    fn submit_address(&mut self) {
+        let address = match normalize_address(&self.toolbar.address) {
+            Ok(address) => address,
+            Err(error) => {
+                eprintln!("Address bar: {error}");
+                return;
+            }
+        };
+
+        if self.navigate_url(&address, true) {
+            self.blur_address();
+        }
+    }
+
+    fn focus_address(&mut self) {
+        self.page_input = None;
+        self.toolbar.address_focused = true;
+        self.toolbar.select_all = true;
+        self.toolbar.cursor = self.toolbar.address.len();
+
+        if let Some(window) = self.window.as_ref() {
+            window.set_ime_allowed(true);
+        }
+
+        self.request_redraw();
+    }
+
+    fn blur_address(&mut self) {
+        self.toolbar.address_focused = false;
+        self.toolbar.select_all = false;
+
+        if let Some(window) = self.window.as_ref() {
+            window.set_ime_allowed(self.page_input.is_some());
+        }
+
+        self.request_redraw();
+    }
+
+    fn sync_page_input_focus(&mut self, target: Option<NodeId>) {
+        self.page_input = target.and_then(|node_id| {
+            page_text_control_value(&self.session, node_id).map(|(value, _)| PageInputEdit {
+                node_id,
+                cursor: value.len(),
+                selection: None,
+            })
+        });
+
+        if let Some(window) = self.window.as_ref() {
+            window.set_ime_allowed(self.toolbar.address_focused || self.page_input.is_some());
+        }
+    }
+
+    fn apply_page_input_value(&mut self, node_id: NodeId, is_textarea: bool, value: &str) {
+        let result = match self.session.runtime_mut() {
+            Some(runtime) => (|| -> Result<(), String> {
+                {
+                    let mut document = runtime.document_mut();
+
+                    if is_textarea {
+                        let children = document
+                            .get(node_id)
+                            .ok_or_else(|| "Textarea no longer exists".to_owned())?
+                            .children()
+                            .to_vec();
+
+                        for child in children {
+                            document
+                                .remove_child(node_id, child)
+                                .map_err(|error| format!("{error:?}"))?;
+                        }
+
+                        if !value.is_empty() {
+                            let text_node = document.create_text(value.to_owned());
+                            document
+                                .insert_node_before(node_id, text_node, None)
+                                .map_err(|error| format!("{error:?}"))?;
+                        }
+                    } else {
+                        document
+                            .set_attribute(node_id, "value", value.to_owned())
+                            .map_err(|error| format!("{error:?}"))?;
+                    }
+                }
+
+                runtime
+                    .dispatch_event(node_id, "input", true, false)
+                    .map_err(|error| format!("{error:?}"))?;
+
+                Ok(())
+            })(),
+            None => Err("No active document runtime".to_owned()),
+        };
+
+        match result {
+            Ok(()) => {
+                self.relayout();
+                self.request_redraw();
+            }
+            Err(error) => {
+                eprintln!("Could not update page text control: {error}");
+            }
+        }
+    }
+
+    fn insert_page_input_text(&mut self, text: &str) {
+        let Some(mut edit) = self.page_input else {
+            return;
+        };
+
+        let Some((mut value, is_textarea)) = page_text_control_value(&self.session, edit.node_id)
+        else {
+            self.sync_page_input_focus(focused_element(&self.session));
+            return;
+        };
+
+        let filtered = text
+            .chars()
+            .filter(|character| !character.is_control() || (is_textarea && *character == '\n'))
+            .collect::<String>();
+
+        if filtered.is_empty() {
+            return;
+        }
+
+        let (start, end) = edit.selection.unwrap_or((edit.cursor, edit.cursor));
+        let start = start.min(value.len());
+        let end = end.min(value.len()).max(start);
+
+        if !value.is_char_boundary(start) || !value.is_char_boundary(end) {
+            edit.cursor = value.len();
+            edit.selection = None;
+            self.page_input = Some(edit);
+            return;
+        }
+
+        value.replace_range(start..end, &filtered);
+        edit.cursor = start + filtered.len();
+        edit.selection = None;
+        self.page_input = Some(edit);
+
+        self.apply_page_input_value(edit.node_id, is_textarea, &value);
+    }
+
+    fn handle_page_input_key(&mut self, key: &Key) -> bool {
+        let Some(mut edit) = self.page_input else {
+            return false;
+        };
+
+        let Some((mut value, is_textarea)) = page_text_control_value(&self.session, edit.node_id)
+        else {
+            return false;
+        };
+
+        edit.cursor = edit.cursor.min(value.len());
+        while !value.is_char_boundary(edit.cursor) {
+            edit.cursor -= 1;
+        }
+
+        if self.modifiers.control_key() && key_matches_character(key, "a") {
+            edit.cursor = value.len();
+            edit.selection = Some((0, value.len()));
+            self.page_input = Some(edit);
+            self.request_redraw();
+            return true;
+        }
+
+        if matches!(key, Key::Named(NamedKey::Enter)) && is_textarea {
+            self.insert_page_input_text("\n");
+            return true;
+        }
+
+        match key {
+            Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
+                let (mut start, mut end) = edit.selection.unwrap_or((edit.cursor, edit.cursor));
+
+                if start == end {
+                    if matches!(key, Key::Named(NamedKey::Backspace)) {
+                        start = previous_char_boundary(&value, start);
+                    } else {
+                        end = next_char_boundary(&value, end);
+                    }
+                }
+
+                if start != end {
+                    value.replace_range(start..end, "");
+                    edit.cursor = start;
+                    edit.selection = None;
+                    self.page_input = Some(edit);
+                    self.apply_page_input_value(edit.node_id, is_textarea, &value);
+                }
+
+                true
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                edit.cursor = if let Some((start, end)) = edit.selection {
+                    start.min(end)
+                } else {
+                    previous_char_boundary(&value, edit.cursor)
+                };
+                edit.selection = None;
+                self.page_input = Some(edit);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                edit.cursor = if let Some((start, end)) = edit.selection {
+                    start.max(end)
+                } else {
+                    next_char_boundary(&value, edit.cursor)
+                };
+                edit.selection = None;
+                self.page_input = Some(edit);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Home) => {
+                edit.cursor = 0;
+                edit.selection = None;
+                self.page_input = Some(edit);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::End) => {
+                edit.cursor = value.len();
+                edit.selection = None;
+                self.page_input = Some(edit);
+                self.request_redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn insert_address_text(&mut self, text: &str) {
+        let filtered = text
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect::<String>();
+
+        if filtered.is_empty() {
+            return;
+        }
+
+        if self.toolbar.select_all {
+            self.toolbar.address.clear();
+            self.toolbar.cursor = 0;
+            self.toolbar.select_all = false;
+        }
+
+        let cursor = self.toolbar.cursor.min(self.toolbar.address.len());
+        self.toolbar.address.insert_str(cursor, &filtered);
+        self.toolbar.cursor = cursor + filtered.len();
+        self.request_redraw();
+    }
+
+    fn delete_address_before_cursor(&mut self) {
+        if self.toolbar.select_all {
+            self.toolbar.address.clear();
+            self.toolbar.cursor = 0;
+            self.toolbar.select_all = false;
+        } else if self.toolbar.cursor > 0 {
+            let previous = previous_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+
+            self.toolbar.address.drain(previous..self.toolbar.cursor);
+            self.toolbar.cursor = previous;
+        }
+
+        self.request_redraw();
+    }
+
+    fn delete_address_at_cursor(&mut self) {
+        if self.toolbar.select_all {
+            self.toolbar.address.clear();
+            self.toolbar.cursor = 0;
+            self.toolbar.select_all = false;
+        } else {
+            let next = next_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+
+            if next > self.toolbar.cursor {
+                self.toolbar.address.drain(self.toolbar.cursor..next);
+            }
+        }
+
+        self.request_redraw();
+    }
+
+    fn handle_address_key(&mut self, key: &Key, text: Option<&str>, modifiers: ModifiersState) {
+        if modifiers.control_key()
+            && (key_matches_character(key, "a") || key_matches_character(key, "l"))
+        {
+            self.toolbar.select_all = true;
+            self.toolbar.cursor = self.toolbar.address.len();
+            self.request_redraw();
+            return;
+        }
+
+        match key {
+            Key::Named(NamedKey::Enter) => self.submit_address(),
+            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Tab) => {
+                self.blur_address();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.delete_address_before_cursor();
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.delete_address_at_cursor();
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if self.toolbar.select_all {
+                    self.toolbar.cursor = 0;
+                    self.toolbar.select_all = false;
+                } else {
+                    self.toolbar.cursor =
+                        previous_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+                }
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if self.toolbar.select_all {
+                    self.toolbar.cursor = self.toolbar.address.len();
+                    self.toolbar.select_all = false;
+                } else {
+                    self.toolbar.cursor =
+                        next_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+                }
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::Home) => {
+                self.toolbar.cursor = 0;
+                self.toolbar.select_all = false;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::End) => {
+                self.toolbar.cursor = self.toolbar.address.len();
+                self.toolbar.select_all = false;
+                self.request_redraw();
+            }
+            _ => {
+                if !modifiers.control_key() && !modifiers.super_key() {
+                    if let Some(text) = text {
+                        self.insert_address_text(text);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_browser_shortcut(&mut self, key: &Key, modifiers: ModifiersState) -> bool {
+        if modifiers.control_key() && key_matches_character(key, "l") {
+            self.focus_address();
+            return true;
+        }
+
+        if modifiers.control_key() && key_matches_character(key, "r") {
+            self.reload_current();
+            return true;
+        }
+
+        if modifiers.alt_key() {
+            match key {
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.go_back();
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.go_forward();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    fn handle_toolbar_press(&mut self, x: f64, y: f64) -> bool {
+        if y >= TOOLBAR_HEIGHT as f64 {
+            return false;
+        }
+
+        let geometry = toolbar_geometry(self.viewport_width().round().max(0.0) as u32);
+
+        if geometry.back.contains(x, y) {
+            self.blur_address();
+            self.go_back();
+        } else if geometry.forward.contains(x, y) {
+            self.blur_address();
+            self.go_forward();
+        } else if geometry.reload.contains(x, y) {
+            self.blur_address();
+            self.reload_current();
+        } else if geometry.address.contains(x, y) {
+            self.focus_address();
+        } else if geometry.go.contains(x, y) {
+            self.submit_address();
+        } else {
+            self.blur_address();
+        }
+
+        self.request_redraw();
+        true
+    }
+
     fn focus_at_pointer(&mut self, x: f64, y: f64) {
+        if y < TOOLBAR_HEIGHT as f64 {
+            return;
+        }
+
         let target = {
             let (Some(styles), Some(layout), Some(runtime)) = (
                 self.styles.as_ref(),
@@ -2378,11 +3693,12 @@ impl KatzGui {
                 &self.scroll_offsets,
                 self.scroll_y,
                 x,
-                y,
+                y - TOOLBAR_HEIGHT as f64,
             )
         };
 
         let Some(target) = target else {
+            self.sync_page_input_focus(None);
             return;
         };
 
@@ -2393,6 +3709,7 @@ impl KatzGui {
 
         match result {
             Some(Ok(())) => {
+                self.sync_page_input_focus(Some(target));
                 self.scroll_focused_element_into_view(target);
                 self.request_redraw();
             }
@@ -2404,6 +3721,10 @@ impl KatzGui {
     }
 
     fn begin_scrollbar_drag(&mut self, x: f64, y: f64) -> bool {
+        if y < TOOLBAR_HEIGHT as f64 {
+            return false;
+        }
+
         let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
             return false;
         };
@@ -2414,7 +3735,7 @@ impl KatzGui {
             &mut self.scroll_offsets,
             self.scroll_y,
             x,
-            y,
+            y - TOOLBAR_HEIGHT as f64,
         ) else {
             return false;
         };
@@ -2452,6 +3773,10 @@ impl KatzGui {
             return Vec::new();
         };
 
+        if cursor_y < TOOLBAR_HEIGHT as f64 {
+            return Vec::new();
+        }
+
         match self.layout.as_ref().zip(self.styles.as_ref()) {
             Some((layout, styles)) => scroll_candidates_at_cursor(
                 layout,
@@ -2459,15 +3784,12 @@ impl KatzGui {
                 &self.scroll_offsets,
                 self.scroll_y,
                 cursor_x,
-                cursor_y,
+                cursor_y - TOOLBAR_HEIGHT as f64,
             ),
             None => Vec::new(),
         }
     }
 
-    /// Route wheel input to the deepest scrollable container under the cursor.
-    /// If that container is already at the relevant edge, try its ancestors
-    /// before falling back to the page scroll position.
     fn scroll_at_cursor(&mut self, amount_x: f32, amount_y: f32) {
         if (!amount_x.is_finite() || amount_x == 0.0) && (!amount_y.is_finite() || amount_y == 0.0)
         {
@@ -2485,6 +3807,10 @@ impl KatzGui {
             if amount_y.is_finite() {
                 self.scroll_by(amount_y);
             }
+            return;
+        }
+
+        if cursor_y < TOOLBAR_HEIGHT as f64 {
             return;
         }
 
@@ -2571,9 +3897,59 @@ impl KatzGui {
                 eprintln!("Could not focus the next tab stop: {error}");
             }
         }
+
+        self.sync_page_input_focus(focused_element(&self.session));
     }
 
-    fn handle_key(&mut self, key: &Key, keyboard: KeyboardEventData, shift: bool) {
+    fn handle_key(
+        &mut self,
+        key: &Key,
+        keyboard: KeyboardEventData,
+        shift: bool,
+        text: Option<&str>,
+    ) {
+        let page_text_focused = self
+            .page_input
+            .is_some_and(|edit| focused_element(&self.session) == Some(edit.node_id));
+
+        if page_text_focused {
+            if matches!(key, Key::Named(NamedKey::Tab)) {
+                match dispatch_keydown_with_default_action(&mut self.session, key, shift, keyboard)
+                {
+                    Ok(Some(KeyboardDefaultAction::FocusNext { backwards })) => {
+                        self.focus_next(backwards);
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("Could not dispatch input Tab key: {error}"),
+                }
+                return;
+            }
+
+            match dispatch_keyboard_event_for_current_target(&mut self.session, "keydown", keyboard)
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    eprintln!("Could not dispatch input keydown: {error}");
+                    return;
+                }
+            }
+
+            if self.handle_page_input_key(key) {
+                return;
+            }
+
+            if !self.modifiers.control_key()
+                && !self.modifiers.alt_key()
+                && !self.modifiers.super_key()
+            {
+                if let Some(text) = text {
+                    self.insert_page_input_text(text);
+                }
+            }
+            return;
+        }
+
         match key {
             Key::Named(NamedKey::Enter) => {
                 match dispatch_keyboard_activation_key_down_with_data(
@@ -2631,6 +4007,19 @@ impl KatzGui {
     }
 
     fn handle_key_release(&mut self, key: &Key, keyboard: KeyboardEventData) {
+        let page_text_focused = self
+            .page_input
+            .is_some_and(|edit| focused_element(&self.session) == Some(edit.node_id));
+
+        if page_text_focused {
+            if let Err(error) =
+                dispatch_keyboard_event_for_current_target(&mut self.session, "keyup", keyboard)
+            {
+                eprintln!("Could not dispatch input keyup: {error}");
+            }
+            return;
+        }
+
         let activation_key = match key {
             Key::Named(NamedKey::Enter) => Some(KeyboardActivationKey::Enter),
             Key::Named(NamedKey::Space) => Some(KeyboardActivationKey::Space),
@@ -2733,12 +4122,18 @@ impl ApplicationHandler<()> for KatzGui {
                 };
 
                 self.cursor_position = Some((x, y));
-                self.update_scrollbar_drag(x, y);
+                self.update_scrollbar_drag(x, y - TOOLBAR_HEIGHT as f64);
 
                 // Hit-testing and DOM coordinates use logical/CSS pixels.
                 if self.dragging_scrollbar.is_none() {
                     if let Some(target) = self.event_target_at_pointer(x, y) {
-                        let mouse = mouse_event_data(x, y, -1, self.mouse_buttons, self.modifiers);
+                        let mouse = mouse_event_data(
+                            x,
+                            y - TOOLBAR_HEIGHT as f64,
+                            -1,
+                            self.mouse_buttons,
+                            self.modifiers,
+                        );
                         self.dispatch_pointer_event(target, "mousemove", mouse);
                     }
                 }
@@ -2765,8 +4160,13 @@ impl ApplicationHandler<()> for KatzGui {
                     update_mouse_button_mask(&mut self.mouse_buttons, button_mask, pressed);
 
                     if let Some((x, y)) = self.cursor_position {
-                        let mouse =
-                            mouse_event_data(x, y, dom_button, self.mouse_buttons, self.modifiers);
+                        let mouse = mouse_event_data(
+                            x,
+                            y - TOOLBAR_HEIGHT as f64,
+                            dom_button,
+                            self.mouse_buttons,
+                            self.modifiers,
+                        );
 
                         match (state, dom_button) {
                             (ElementState::Pressed, 0) => {
@@ -2823,11 +4223,34 @@ impl ApplicationHandler<()> for KatzGui {
 
                 match event.state {
                     ElementState::Pressed => {
-                        self.handle_key(&event.logical_key, keyboard, self.modifiers.shift_key());
+                        if self.toolbar.address_focused {
+                            self.handle_address_key(
+                                &event.logical_key,
+                                event.text.as_deref(),
+                                self.modifiers,
+                            );
+                        } else if !self.handle_browser_shortcut(&event.logical_key, self.modifiers)
+                        {
+                            self.handle_key(
+                                &event.logical_key,
+                                keyboard,
+                                self.modifiers.shift_key(),
+                                event.text.as_deref(),
+                            );
+                        }
                     }
                     ElementState::Released => {
-                        self.handle_key_release(&event.logical_key, keyboard);
+                        if !self.toolbar.address_focused {
+                            self.handle_key_release(&event.logical_key, keyboard);
+                        }
                     }
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if self.toolbar.address_focused {
+                    self.insert_address_text(&text);
+                } else {
+                    self.insert_page_input_text(&text);
                 }
             }
             _ => {}
@@ -5157,5 +6580,75 @@ mod scrollbar_drag_tests {
 
         assert_eq!(outer_only.len(), 1);
         assert_eq!(outer_only[0].node_index, outer_id);
+    }
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::*;
+
+    #[test]
+    fn address_normalization_adds_https_to_bare_domains() {
+        assert_eq!(
+            normalize_address("example.com").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_address("  example.com/path  ").unwrap(),
+            "https://example.com/path"
+        );
+    }
+
+    #[test]
+    fn address_normalization_preserves_explicit_http_schemes() {
+        assert_eq!(
+            normalize_address("http://example.com").unwrap(),
+            "http://example.com"
+        );
+        assert_eq!(
+            normalize_address("https://example.com/path?q=1").unwrap(),
+            "https://example.com/path?q=1"
+        );
+    }
+
+    #[test]
+    fn address_normalization_rejects_empty_and_whitespace_queries() {
+        assert!(normalize_address("").is_err());
+        assert!(normalize_address("   ").is_err());
+        assert!(normalize_address("two words").is_err());
+    }
+
+    #[test]
+    fn address_cursor_helpers_preserve_utf8_character_boundaries() {
+        let address = "aé🙂";
+
+        assert_eq!(previous_char_boundary(address, address.len()), 3);
+        assert_eq!(previous_char_boundary(address, 3), 1);
+        assert_eq!(previous_char_boundary(address, 1), 0);
+
+        assert_eq!(next_char_boundary(address, 0), 1);
+        assert_eq!(next_char_boundary(address, 1), 3);
+        assert_eq!(next_char_boundary(address, 3), address.len());
+        assert_eq!(next_char_boundary(address, address.len()), address.len());
+    }
+
+    #[test]
+    fn toolbar_controls_have_separate_click_regions() {
+        let geometry = toolbar_geometry(1024);
+
+        assert!(geometry.back.x + geometry.back.width <= geometry.forward.x);
+        assert!(geometry.forward.x + geometry.forward.width <= geometry.reload.x);
+        assert!(geometry.reload.x + geometry.reload.width <= geometry.address.x);
+        assert!(geometry.address.x + geometry.address.width <= geometry.go.x);
+
+        assert!(
+            geometry
+                .back
+                .contains(geometry.back.x as f64 + 1.0, geometry.back.y as f64 + 1.0,)
+        );
+        assert!(!geometry.back.contains(
+            geometry.forward.x as f64 + 1.0,
+            geometry.forward.y as f64 + 1.0,
+        ));
     }
 }

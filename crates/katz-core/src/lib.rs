@@ -3065,6 +3065,29 @@ impl HostObject for DomNode {
                 ))
             }
 
+            "value"
+                if matches!(
+                    &kind,
+                    NodeKind::Element(element)
+                        if element.namespace == ElementNamespace::Html
+                            && element.tag_name.eq_ignore_ascii_case("input")
+                ) =>
+            {
+                Ok(JsValue::String(
+                    read_attribute(&self.environment, self.id, "value")?.unwrap_or_default(),
+                ))
+            }
+            "value"
+                if matches!(
+                    &kind,
+                    NodeKind::Element(element)
+                        if element.namespace == ElementNamespace::Html
+                            && element.tag_name.eq_ignore_ascii_case("textarea")
+                ) =>
+            {
+                node_text_content(&self.environment, self.id)
+            }
+
             "id" | "className" | "lang" if matches!(&kind, NodeKind::Element(_)) => {
                 let name = match property {
                     "id" => "id",
@@ -3648,6 +3671,28 @@ impl HostObject for DomNode {
 
     fn set(&self, property: &str, value: JsValue) -> Result<(), JsError> {
         match property {
+            "value" => {
+                let tag_name = {
+                    let document = borrow_document(&self.environment)?;
+                    document
+                        .get(self.id)
+                        .and_then(|node| node.element())
+                        .filter(|element| element.namespace == ElementNamespace::Html)
+                        .map(|element| element.tag_name.to_ascii_lowercase())
+                };
+
+                let value = value.to_js_string();
+
+                match tag_name.as_deref() {
+                    Some("input") => borrow_document_mut(&self.environment)?
+                        .set_attribute(self.id, "value", value)
+                        .map_err(dom_error),
+                    Some("textarea") => set_text_content(&self.environment, self.id, value),
+                    _ => Err(JsError::Type(
+                        "The value property is only writable on input and textarea".into(),
+                    )),
+                }
+            }
             "textContent" => set_text_content(&self.environment, self.id, value.to_js_string()),
             "nodeValue" | "data" => {
                 let data = value.to_js_string();

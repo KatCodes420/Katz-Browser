@@ -17,6 +17,7 @@ use std::{
 
 pub use katz_core::{KeyboardEventData, MouseEventData};
 
+use encoding_rs::Encoding;
 use katz_core::{
     JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
@@ -1816,7 +1817,7 @@ fn validate_html_response(content_type: &str) -> Result<(), BrowserError> {
         if name.trim().eq_ignore_ascii_case("charset") {
             let charset = value.trim().trim_matches('"').trim_matches('\'');
 
-            if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
+            if Encoding::for_label(charset.as_bytes()).is_none() {
                 return Err(BrowserError::UnsupportedEncoding(charset.to_owned()));
             }
         }
@@ -1835,6 +1836,25 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn accepts_supported_whatwg_html_character_encodings() {
+        for charset in ["utf-8", "ISO-8859-1", "windows-1252", "Shift_JIS"] {
+            let content_type = format!("text/html; charset={charset}");
+            assert!(
+                validate_html_response(&content_type).is_ok(),
+                "Expected HTML charset {charset} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_html_character_encodings() {
+        assert!(matches!(
+            validate_html_response("text/html; charset=not-a-real-encoding"),
+            Err(BrowserError::UnsupportedEncoding(_))
+        ));
+    }
 
     fn http_response(status: &str, headers: &str, body: &str) -> String {
         format!(
