@@ -966,7 +966,7 @@ pub fn layout_document(
     styles: &ComputedStyles,
     options: LayoutOptions,
 ) -> LayoutTree {
-    layout_document_internal(document, styles, options, None, &[])
+    layout_document_internal(document, styles, options, None, &[], &HashMap::new())
 }
 
 /// Calculate layout using real font advances and vertical metrics.
@@ -976,7 +976,7 @@ pub fn layout_document_with_font(
     options: LayoutOptions,
     font: &FontFace,
 ) -> LayoutTree {
-    layout_document_internal(document, styles, options, Some(font), &[])
+    layout_document_internal(document, styles, options, Some(font), &[], &HashMap::new())
 }
 
 /// Calculate layout using CSS family, weight, and style matching against
@@ -988,7 +988,29 @@ pub fn layout_document_with_fonts(
     fonts: &[LoadedFontFace],
     fallback: Option<&FontFace>,
 ) -> LayoutTree {
-    layout_document_internal(document, styles, options, fallback, fonts)
+    layout_document_internal(document, styles, options, fallback, fonts, &HashMap::new())
+}
+
+/// Calculate layout using decoded image intrinsic dimensions.
+pub fn layout_document_with_image_sizes(
+    document: &Document,
+    styles: &ComputedStyles,
+    options: LayoutOptions,
+    image_sizes: &HashMap<NodeId, (u32, u32)>,
+) -> LayoutTree {
+    layout_document_internal(document, styles, options, None, &[], image_sizes)
+}
+
+/// Calculate layout using web fonts and decoded image intrinsic dimensions.
+pub fn layout_document_with_fonts_and_image_sizes(
+    document: &Document,
+    styles: &ComputedStyles,
+    options: LayoutOptions,
+    fonts: &[LoadedFontFace],
+    fallback: Option<&FontFace>,
+    image_sizes: &HashMap<NodeId, (u32, u32)>,
+) -> LayoutTree {
+    layout_document_internal(document, styles, options, fallback, fonts, image_sizes)
 }
 
 fn layout_document_internal<'a>(
@@ -997,6 +1019,7 @@ fn layout_document_internal<'a>(
     options: LayoutOptions,
     font: Option<&'a FontFace>,
     font_faces: &'a [LoadedFontFace],
+    image_sizes: &'a HashMap<NodeId, (u32, u32)>,
 ) -> LayoutTree {
     let width = finite_positive(options.viewport_width_px, 800.0);
     let height = options
@@ -1017,6 +1040,7 @@ fn layout_document_internal<'a>(
         styles,
         font,
         font_faces,
+        image_sizes,
         options: normalized,
         boxes: HashMap::new(),
         fragments: Vec::new(),
@@ -1117,6 +1141,7 @@ struct LayoutBuilder<'a> {
     styles: &'a ComputedStyles,
     font: Option<&'a FontFace>,
     font_faces: &'a [LoadedFontFace],
+    image_sizes: &'a HashMap<NodeId, (u32, u32)>,
     options: NormalizedOptions,
     boxes: HashMap<NodeId, LayoutBox>,
     fragments: Vec<LayoutFragment>,
@@ -1462,6 +1487,22 @@ impl<'a> LayoutBuilder<'a> {
             return 0.0;
         }
 
+        // Images are replaced elements: their dimensions come from CSS,
+        // HTML attributes, or decoded intrinsic dimensions, not child flow.
+        let image_dimensions = self
+            .document
+            .get(id)
+            .and_then(|node| node.element())
+            .filter(|element| element.tag_name.eq_ignore_ascii_case("img"))
+            .map(|element| {
+                self.image_content_size(
+                    id,
+                    element,
+                    available_width,
+                    self.options.viewport_height.unwrap_or(0.0),
+                )
+            });
+
         let mut margin = edges_from_style(&style, "margin", "margin", available_width, true);
         let margin_left_auto = margin_side_is_auto(&style, "left", available_width);
         let margin_right_auto = margin_side_is_auto(&style, "right", available_width);
@@ -1472,13 +1513,23 @@ impl<'a> LayoutBuilder<'a> {
         let vertical_decoration = padding.vertical() + border.vertical();
         let border_y = flow_y + margin.top;
 
-        let specified_width = style
-            .get("width")
-            .and_then(|value| parse_length(value, available_width));
-
         let border_sizing = style
             .get("box-sizing")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("border-box"));
+
+        let image_width = image_dimensions.map(|(width, _)| {
+            if border_sizing {
+                width + horizontal_decoration
+            } else {
+                width
+            }
+        });
+
+        let specified_width = image_width.or_else(|| {
+            style
+                .get("width")
+                .and_then(|value| parse_length(value, available_width))
+        });
 
         let constraint_to_content_width = |value: f32| {
             if border_sizing {
@@ -1532,16 +1583,30 @@ impl<'a> LayoutBuilder<'a> {
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
 
-        let auto_height = self.layout_children(id, content_x, content_y, content_width);
+        let auto_height = if image_dimensions.is_some() {
+            0.0
+        } else {
+            self.layout_children(id, content_x, content_y, content_width)
+        };
 
-        let specified_height = style.get("height").and_then(|value| {
-            if value.trim().ends_with('%') {
-                self.options
-                    .viewport_height
-                    .and_then(|height| parse_length(value, height))
+        let image_height = image_dimensions.map(|(_, height)| {
+            if border_sizing {
+                height + vertical_decoration
             } else {
-                parse_length(value, 0.0)
+                height
             }
+        });
+
+        let specified_height = image_height.or_else(|| {
+            style.get("height").and_then(|value| {
+                if value.trim().ends_with('%') {
+                    self.options
+                        .viewport_height
+                        .and_then(|height| parse_length(value, height))
+                } else {
+                    parse_length(value, 0.0)
+                }
+            })
         });
 
         let content_height = match specified_height {
@@ -1709,6 +1774,10 @@ impl<'a> LayoutBuilder<'a> {
                     .document
                     .get(id)
                     .is_some_and(|node| node.children().is_empty());
+
+                if tag_name == "img" {
+                    return self.layout_atomic_image(id, &element, cursor);
+                }
 
                 if tag_name == "input"
                     || tag_name == "textarea"
@@ -1986,6 +2055,113 @@ impl<'a> LayoutBuilder<'a> {
             id,
             "inline-block",
             vec![control_fragment],
+            margin,
+            padding,
+            border,
+        );
+
+        cursor.advance_inline_end(trailing_width);
+        border_fragments
+    }
+
+    fn image_content_size(
+        &self,
+        id: NodeId,
+        element: &katz_dom::ElementData,
+        width_basis: f32,
+        height_basis: f32,
+    ) -> (f32, f32) {
+        let attribute = |name: &str| {
+            element
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name.eq_ignore_ascii_case(name))
+                .map(|attribute| attribute.value.as_str())
+        };
+
+        let html_dimension = |name: &str| {
+            attribute(name)
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .filter(|value| *value > 0)
+                .map(|value| value as f32)
+        };
+
+        let intrinsic = self
+            .image_sizes
+            .get(&id)
+            .copied()
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .map(|(width, height)| (width as f32, height as f32))
+            .unwrap_or((300.0, 150.0));
+
+        let style = self.style(id);
+
+        let explicit_width = style
+            .get("width")
+            .and_then(|value| parse_length(value, width_basis))
+            .or_else(|| html_dimension("width"))
+            .filter(|value| value.is_finite() && *value >= 0.0);
+
+        let explicit_height = style
+            .get("height")
+            .and_then(|value| {
+                if value.trim().ends_with('%') && height_basis <= 0.0 {
+                    None
+                } else {
+                    parse_length(value, height_basis)
+                }
+            })
+            .or_else(|| html_dimension("height"))
+            .filter(|value| value.is_finite() && *value >= 0.0);
+
+        let aspect_ratio = intrinsic.0 / intrinsic.1;
+
+        let (width, height) = match (explicit_width, explicit_height) {
+            (Some(width), Some(height)) => (width, height),
+            (Some(width), None) => (width, width / aspect_ratio),
+            (None, Some(height)) => (height * aspect_ratio, height),
+            (None, None) => intrinsic,
+        };
+
+        let width = if width.is_finite() && width >= 0.0 {
+            width.min(16_384.0)
+        } else {
+            300.0
+        };
+
+        let height = if height.is_finite() && height >= 0.0 {
+            height.min(16_384.0)
+        } else {
+            150.0
+        };
+
+        (width, height)
+    }
+
+    fn layout_atomic_image(
+        &mut self,
+        id: NodeId,
+        element: &katz_dom::ElementData,
+        cursor: &mut InlineCursor<'a>,
+    ) -> Vec<InlineFragment> {
+        let style = self.style(id);
+        let (content_width, content_height) =
+            self.image_content_size(id, element, cursor.width, cursor.metrics.line_height);
+
+        let margin = edges_from_style(&style, "margin", "margin", cursor.width, true);
+        let padding = edges_from_style(&style, "padding", "padding", cursor.width, false);
+        let border = edges_from_style(&style, "border-width", "border", cursor.width, false);
+
+        let trailing_width = padding.right + border.right + margin.right;
+
+        cursor.advance_inline_start(margin.left + border.left + padding.left);
+
+        let image_fragment = cursor.place_atomic(content_width, trailing_width, content_height);
+
+        let border_fragments = self.insert_decorated_inline_box(
+            id,
+            "inline-block",
+            vec![image_fragment],
             margin,
             padding,
             border,
@@ -4798,5 +4974,108 @@ mod tests {
             .unwrap();
 
         assert_eq!(scroll.max_scroll_x, 0.0);
+    }
+}
+#[cfg(test)]
+mod image_layout_tests {
+    use super::*;
+    use katz_css::compute_styles;
+    use katz_dom::{Attribute, Document};
+
+    fn image_layout(
+        image_attributes: Vec<Attribute>,
+        intrinsic_size: Option<(u32, u32)>,
+    ) -> LayoutBox {
+        let mut document = Document::new();
+        let image_id = document.create_element("img", image_attributes);
+        document
+            .insert_node_before(document.root(), image_id, None)
+            .unwrap();
+
+        let styles = compute_styles(&document);
+        let mut sizes = HashMap::new();
+
+        if let Some(size) = intrinsic_size {
+            sizes.insert(image_id, size);
+        }
+
+        let layout =
+            layout_document_with_image_sizes(&document, &styles, LayoutOptions::new(800.0), &sizes);
+
+        layout
+            .get(image_id)
+            .cloned()
+            .expect("img should have a layout box")
+    }
+
+    #[test]
+    fn image_uses_decoded_intrinsic_dimensions() {
+        let image = image_layout(Vec::new(), Some((320, 180)));
+
+        assert_eq!(image.content_box.width, 320.0);
+        assert_eq!(image.content_box.height, 180.0);
+    }
+
+    #[test]
+    fn image_preserves_aspect_ratio_when_only_width_is_explicit() {
+        let image = image_layout(
+            vec![Attribute {
+                name: "width".to_owned(),
+                value: "160".to_owned(),
+            }],
+            Some((320, 180)),
+        );
+
+        assert_eq!(image.content_box.width, 160.0);
+        assert!((image.content_box.height - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn block_image_uses_html_dimensions() {
+        let mut document = Document::new();
+        let image_id = document.create_element(
+            "img",
+            vec![
+                Attribute {
+                    name: "style".to_owned(),
+                    value: "display: block".to_owned(),
+                },
+                Attribute {
+                    name: "width".to_owned(),
+                    value: "20".to_owned(),
+                },
+                Attribute {
+                    name: "height".to_owned(),
+                    value: "10".to_owned(),
+                },
+            ],
+        );
+
+        let root = document.root();
+        document.insert_node_before(root, image_id, None).unwrap();
+
+        let styles = compute_styles(&document);
+        let layout = layout_document_with_image_sizes(
+            &document,
+            &styles,
+            LayoutOptions::new(80.0),
+            &HashMap::new(),
+        );
+
+        let image = layout
+            .get(image_id)
+            .expect("block img should have a layout box");
+
+        assert_eq!(image.display, "block");
+        assert_eq!(image.content_box.width, 20.0);
+        assert_eq!(image.content_box.height, 10.0);
+    }
+
+    #[test]
+    fn image_uses_default_object_size_before_decode() {
+        let image = image_layout(Vec::new(), None);
+
+        assert_eq!(image.content_box.width, 300.0);
+        assert_eq!(image.content_box.height, 150.0);
     }
 }

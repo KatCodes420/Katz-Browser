@@ -10,7 +10,9 @@ mod paint;
 
 use fontdue::{Font, FontSettings};
 use katz_css::ComputedStyles;
+use katz_image::ImageBitmap;
 use katz_layout::{LayoutBox, LayoutFragment, LayoutTree};
+use std::sync::Arc;
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_FRAME_DIMENSION: u32 = 16_384;
@@ -169,7 +171,14 @@ impl Renderer {
         layout: &LayoutTree,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, None, options, &HashMap::new(), None)
+        self.render_internal(
+            layout,
+            None,
+            options,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+        )
     }
 
     /// Render CSS backgrounds, borders, rounded corners and styled text.
@@ -179,7 +188,14 @@ impl Renderer {
         styles: &ComputedStyles,
         options: RenderOptions,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, Some(styles), options, &HashMap::new(), None)
+        self.render_internal(
+            layout,
+            Some(styles),
+            options,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+        )
     }
 
     /// Render with independent vertical scroll offsets for CSS scroll containers.
@@ -197,7 +213,14 @@ impl Renderer {
             .iter()
             .map(|(node, y)| (*node, ScrollOffset { x: 0.0, y: *y }))
             .collect::<HashMap<_, _>>();
-        self.render_internal(layout, Some(styles), options, &offsets, None)
+        self.render_internal(
+            layout,
+            Some(styles),
+            options,
+            &offsets,
+            None,
+            &HashMap::new(),
+        )
     }
 
     pub fn render_with_styles_and_two_axis_scroll_offsets(
@@ -207,7 +230,14 @@ impl Renderer {
         options: RenderOptions,
         scroll_offsets: &HashMap<usize, ScrollOffset>,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_internal(layout, Some(styles), options, scroll_offsets, None)
+        self.render_internal(
+            layout,
+            Some(styles),
+            options,
+            scroll_offsets,
+            None,
+            &HashMap::new(),
+        )
     }
 
     /// Render with nested scrolling and a visible keyboard focus indicator.
@@ -227,6 +257,30 @@ impl Renderer {
             options,
             scroll_offsets,
             focused_node_index,
+            &HashMap::new(),
+        )
+    }
+
+    /// Render decoded images together with styled content, nested scrolling,
+    /// and an optional keyboard focus indicator.
+    ///
+    /// The image map is keyed by DOM node index.
+    pub fn render_with_images_and_styles_and_two_axis_scroll_offsets_and_focus(
+        &self,
+        layout: &LayoutTree,
+        styles: &ComputedStyles,
+        options: RenderOptions,
+        scroll_offsets: &HashMap<usize, ScrollOffset>,
+        focused_node_index: Option<usize>,
+        images: &HashMap<usize, Arc<ImageBitmap>>,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal(
+            layout,
+            Some(styles),
+            options,
+            scroll_offsets,
+            focused_node_index,
+            images,
         )
     }
 
@@ -237,6 +291,7 @@ impl Renderer {
         options: RenderOptions,
         scroll_offsets: &HashMap<usize, ScrollOffset>,
         focused_node_index: Option<usize>,
+        image_bitmaps: &HashMap<usize, Arc<ImageBitmap>>,
     ) -> Result<RenderedFrame, RenderError> {
         if options.width == 0
             || options.height == 0
@@ -289,6 +344,33 @@ impl Renderer {
                     paint::paint_layout_box(&mut frame, layout_box, style, box_scroll, &clips);
                 }
             }
+        }
+
+        // Decoded images are painted above backgrounds and below text.
+        for layout_box in layout.boxes() {
+            let Some(bitmap) = image_bitmaps.get(&layout_box.node_id.index()) else {
+                continue;
+            };
+
+            let image_scroll = effective_scroll(
+                layout.ancestor_boxes(layout_box.node_id),
+                scroll_y,
+                scroll_offsets,
+            );
+
+            let clips = styles
+                .map(|styles| {
+                    paint::overflow_clips_for_box(
+                        layout,
+                        styles,
+                        layout_box,
+                        scroll_y,
+                        scroll_offsets,
+                    )
+                })
+                .unwrap_or_default();
+
+            paint_image(&mut frame, layout_box, bitmap, image_scroll, &clips);
         }
 
         // Text is painted after box decorations.
@@ -511,6 +593,91 @@ fn effective_scroll<'a>(
     total
 }
 
+fn paint_image(
+    frame: &mut RenderedFrame,
+    layout_box: &LayoutBox,
+    bitmap: &ImageBitmap,
+    scroll_offset: ScrollOffset,
+    clips: &[paint::ClipRegion],
+) {
+    if !layout_box.visible || bitmap.width() == 0 || bitmap.height() == 0 {
+        return;
+    }
+
+    let content = layout_box.content_box;
+    let screen_x = content.x - scroll_offset.x;
+    let screen_y = content.y - scroll_offset.y;
+
+    if !screen_x.is_finite()
+        || !screen_y.is_finite()
+        || !content.width.is_finite()
+        || !content.height.is_finite()
+        || content.width <= 0.0
+        || content.height <= 0.0
+    {
+        return;
+    }
+
+    let screen_right = screen_x + content.width;
+    let screen_bottom = screen_y + content.height;
+
+    if !screen_right.is_finite() || !screen_bottom.is_finite() {
+        return;
+    }
+
+    let left = screen_x.floor().max(0.0).min(frame.width as f32) as u32;
+    let top = screen_y.floor().max(0.0).min(frame.height as f32) as u32;
+    let right = screen_right.ceil().max(0.0).min(frame.width as f32) as u32;
+    let bottom = screen_bottom.ceil().max(0.0).min(frame.height as f32) as u32;
+
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    let source_width = bitmap.width() as f32;
+    let source_height = bitmap.height() as f32;
+    let rgba = bitmap.rgba_bytes();
+
+    for y in top..bottom {
+        let local_y = (y as f32 + 0.5 - screen_y) / content.height;
+        if !(0.0..1.0).contains(&local_y) {
+            continue;
+        }
+
+        let source_y = ((local_y * source_height).floor() as u32).min(bitmap.height() - 1);
+
+        for x in left..right {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            if !paint::point_passes_clips(clips, px, py) {
+                continue;
+            }
+
+            let local_x = (px - screen_x) / content.width;
+            if !(0.0..1.0).contains(&local_x) {
+                continue;
+            }
+
+            let source_x = ((local_x * source_width).floor() as u32).min(bitmap.width() - 1);
+
+            let pixel_index =
+                ((source_y as usize * bitmap.width() as usize) + source_x as usize) * 4;
+
+            let Some(pixel) = rgba.get(pixel_index..pixel_index + 4) else {
+                continue;
+            };
+
+            let frame_index = y as usize * frame.width as usize + x as usize;
+            blend_pixel(
+                &mut frame.pixels[frame_index],
+                Rgb::new(pixel[0], pixel[1], pixel[2]),
+                pixel[3],
+            );
+        }
+    }
+}
+
 fn blend_pixel(destination: &mut u32, foreground: Rgb, alpha: u8) {
     let source_alpha = alpha as u32;
     let inverse_alpha = 255 - source_alpha;
@@ -533,6 +700,7 @@ fn blend_pixel(destination: &mut u32, foreground: Rgb, alpha: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ExtendedColorType, ImageEncoder};
     use katz_core::KatzEngine;
     use katz_css::compute_styles;
     use katz_layout::{LayoutOptions, layout_document};
@@ -545,6 +713,84 @@ mod tests {
         ];
 
         candidates.iter().find_map(|path| std::fs::read(path).ok())
+    }
+
+    #[test]
+    fn paints_decoded_images_scaled_and_alpha_blended() {
+        let Some(font_bytes) = system_test_font() else {
+            eprintln!("No installed test font; skipping image renderer test.");
+            return;
+        };
+
+        let document = KatzEngine::new().parse_html(
+            r#"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  img { display: block; }
+                </style>
+              </head>
+              <body>
+                <img id="paint-target" width="20" height="10">
+              </body>
+            </html>
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(80.0));
+
+        let target = layout
+            .boxes()
+            .into_iter()
+            .find(|item| {
+                document.get_attribute(item.node_id, "id").ok().flatten() == Some("paint-target")
+            })
+            .expect("image should have a layout box");
+
+        // A two-pixel PNG: one opaque red pixel, then a half-transparent blue pixel.
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(
+                &[255, 0, 0, 255, 0, 0, 255, 128],
+                2,
+                1,
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+
+        let bitmap = katz_image::decode_image(&encoded).unwrap();
+        let mut images = HashMap::new();
+        images.insert(target.node_id.index(), Arc::new(bitmap));
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let frame = renderer
+            .render_with_images_and_styles_and_two_axis_scroll_offsets_and_focus(
+                &layout,
+                &styles,
+                RenderOptions::new(80, 40),
+                &HashMap::new(),
+                None,
+                &images,
+            )
+            .unwrap();
+
+        let sample_y = (target.content_box.y + target.content_box.height * 0.5).floor() as u32;
+        let opaque_x = (target.content_box.x + 2.0).floor() as u32;
+        let translucent_x = (target.content_box.x + 17.0).floor() as u32;
+
+        assert_eq!(
+            frame.pixel_at(opaque_x, sample_y),
+            Some(Rgb::new(255, 0, 0).packed()),
+            "opaque source pixel should be painted and scaled"
+        );
+
+        assert_eq!(
+            frame.pixel_at(translucent_x, sample_y),
+            Some(Rgb::new(127, 127, 255).packed()),
+            "translucent source pixel should blend over the white page"
+        );
     }
 
     #[test]

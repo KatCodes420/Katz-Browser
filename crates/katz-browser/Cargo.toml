@@ -10,6 +10,7 @@ katz-css = { path = "../katz-css" }
 katz-core = { path = "../katz-core" }
 katz-dom = { path = "../katz-dom" }
 katz-net = { path = "../katz-net" }
+katz-image = { path = "../katz-image" }
 encoding_rs = "0.8"
 url = "2.5"
 

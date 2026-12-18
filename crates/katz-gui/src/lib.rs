@@ -2737,14 +2737,16 @@ impl KatzGui {
 
         let options = RenderOptions::new(render_width, content_height).with_scroll(self.scroll_y);
 
+        let images = self.session.images_for_render();
         let frame = match self
             .renderer
-            .render_with_styles_and_two_axis_scroll_offsets_and_focus(
+            .render_with_images_and_styles_and_two_axis_scroll_offsets_and_focus(
                 layout,
                 styles,
                 options,
                 &self.scroll_offsets,
                 focused_node_index,
+                &images,
             ) {
             Ok(frame) => frame,
             Err(error) => {
@@ -4262,7 +4264,8 @@ impl ApplicationHandler<()> for KatzGui {
         let dynamic_report = self.session.take_dynamic_script_report();
 
         let _font_report = self.session.process_async_font_completions();
-        let mut page_changed = false;
+        let image_report = self.session.process_async_image_completions();
+        let mut page_changed = image_report.reflowed;
 
         if let Some(reflowed) = self.session.take_reflowed_layout() {
             self.layout = Some(reflowed.layout);

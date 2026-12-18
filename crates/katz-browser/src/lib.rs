@@ -11,7 +11,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     rc::Rc,
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,9 +31,11 @@ use katz_css::{
     compute_styles_with_external_stylesheets_and_media_and_bases, media_query_matches,
 };
 use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
+use katz_image::ImageBitmap;
 use katz_layout::{
     FontFace, LayoutOptions, LayoutTree, LoadedFontFace, font_face_match_rank,
-    font_face_unicode_range_matches_any, layout_document_with_fonts, parse_font_family_list,
+    font_face_unicode_range_matches_any, layout_document_with_fonts_and_image_sizes,
+    parse_font_family_list,
 };
 use katz_net::{BinaryResourceFetchResponse, KatzNetworkLoader};
 use url::Url;
@@ -180,6 +185,16 @@ pub struct ReflowedLayout {
     pub report: StylesheetLoadReport,
 }
 
+/// Summary of asynchronous image resource processing.
+#[derive(Debug, Default)]
+pub struct ImageCompletionReport {
+    pub completed: usize,
+    pub loaded: usize,
+    pub failed: usize,
+    pub reflowed: bool,
+    pub errors: Vec<String>,
+}
+
 /// Maximum response body size accepted for one external stylesheet.
 const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum response body size accepted for one font.
@@ -277,6 +292,13 @@ fn expired_font_display_usages(pending: &PendingFontResource) -> Vec<FontDisplay
 struct FontResourceCompletion {
     generation: u64,
     key: FontCacheKey,
+    result: Result<BinaryResourceFetchResponse, ScriptResourceError>,
+}
+
+struct ImageResourceCompletion {
+    generation: u64,
+    key: ImageCacheKey,
+    reserved_bytes: usize,
     result: Result<BinaryResourceFetchResponse, ScriptResourceError>,
 }
 
@@ -389,6 +411,155 @@ impl FontCache {
     }
 }
 
+/// Maximum decoded image memory retained by one browser session.
+const MAX_CACHED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of distinct decoded images retained by one session.
+const MAX_CACHED_IMAGE_ENTRIES: usize = 64;
+
+/// Maximum total image response data downloaded for one page.
+const MAX_TOTAL_IMAGE_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total decoded RGBA image data charged to one page.
+const MAX_TOTAL_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Limit concurrently pending image responses.
+const MAX_PENDING_IMAGE_REQUESTS: usize = 4;
+/// Limit distinct image resources requested by one page.
+const MAX_IMAGES_PER_PAGE: usize = 64;
+/// Each encoded response is independently limited by the decoder's input bound.
+const MAX_IMAGE_RESPONSE_BYTES: usize = katz_image::MAX_ENCODED_IMAGE_BYTES;
+
+type ImageCacheKey = FontCacheKey;
+type PendingImageKey = (u64, ImageCacheKey);
+
+struct CachedImage {
+    bitmap: Arc<ImageBitmap>,
+    byte_count: usize,
+}
+
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<ImageCacheKey, CachedImage>,
+    // Least recently used at the front, most recently used at the back.
+    recency: VecDeque<ImageCacheKey>,
+    total_bytes: usize,
+}
+
+impl ImageCache {
+    fn get(&mut self, key: &ImageCacheKey) -> Option<Arc<ImageBitmap>> {
+        let bitmap = self.entries.get(key)?.bitmap.clone();
+
+        self.recency.retain(|candidate| candidate != key);
+        self.recency.push_back(key.clone());
+
+        Some(bitmap)
+    }
+
+    fn insert(&mut self, key: ImageCacheKey, bitmap: Arc<ImageBitmap>) {
+        let byte_count = bitmap.rgba_bytes().len();
+
+        if byte_count > MAX_CACHED_IMAGE_BYTES || MAX_CACHED_IMAGE_ENTRIES == 0 {
+            return;
+        }
+
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.byte_count);
+        }
+        self.recency.retain(|candidate| candidate != &key);
+
+        while self.entries.len() >= MAX_CACHED_IMAGE_ENTRIES
+            || self.total_bytes.saturating_add(byte_count) > MAX_CACHED_IMAGE_BYTES
+        {
+            let Some(oldest) = self.recency.pop_front() else {
+                break;
+            };
+
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_count);
+            }
+        }
+
+        if self.entries.len() >= MAX_CACHED_IMAGE_ENTRIES
+            || self.total_bytes.saturating_add(byte_count) > MAX_CACHED_IMAGE_BYTES
+        {
+            return;
+        }
+
+        self.total_bytes += byte_count;
+        self.entries
+            .insert(key.clone(), CachedImage { bitmap, byte_count });
+        self.recency.push_back(key);
+    }
+}
+
+#[derive(Default)]
+struct ImagePageBudget {
+    generation: u64,
+    downloaded_bytes: usize,
+    reserved_download_bytes: usize,
+    decoded_bytes: usize,
+    requested_resources: HashSet<ImageCacheKey>,
+    decoded_resources: HashSet<ImageCacheKey>,
+}
+
+impl ImagePageBudget {
+    fn reserve_download(&mut self) -> Option<usize> {
+        let consumed = self
+            .downloaded_bytes
+            .checked_add(self.reserved_download_bytes)?;
+        let available = MAX_TOTAL_IMAGE_DOWNLOAD_BYTES.checked_sub(consumed)?;
+
+        if available == 0 {
+            return None;
+        }
+
+        let reservation = available.min(MAX_IMAGE_RESPONSE_BYTES);
+        self.reserved_download_bytes = self.reserved_download_bytes.checked_add(reservation)?;
+
+        Some(reservation)
+    }
+
+    fn settle_download(
+        &mut self,
+        reserved_bytes: usize,
+        received_bytes: usize,
+    ) -> Result<(), String> {
+        let Some(remaining_reservations) = self.reserved_download_bytes.checked_sub(reserved_bytes)
+        else {
+            return Err("image download reservation accounting underflow".to_owned());
+        };
+
+        self.reserved_download_bytes = remaining_reservations;
+
+        let next_total = self
+            .downloaded_bytes
+            .checked_add(received_bytes)
+            .filter(|total| *total <= MAX_TOTAL_IMAGE_DOWNLOAD_BYTES)
+            .ok_or_else(|| "per-page image download budget exceeded".to_owned())?;
+
+        self.downloaded_bytes = next_total;
+        Ok(())
+    }
+
+    fn cancel_download(&mut self, reserved_bytes: usize) {
+        self.reserved_download_bytes = self.reserved_download_bytes.saturating_sub(reserved_bytes);
+    }
+
+    fn charge_decoded(&mut self, key: &ImageCacheKey, byte_count: usize) -> Result<(), String> {
+        if self.decoded_resources.contains(key) {
+            return Ok(());
+        }
+
+        let next_total = self
+            .decoded_bytes
+            .checked_add(byte_count)
+            .filter(|total| *total <= MAX_TOTAL_DECODED_IMAGE_BYTES)
+            .ok_or_else(|| "per-page decoded image memory budget exceeded".to_owned())?;
+
+        self.decoded_resources.insert(key.clone());
+        self.decoded_bytes = next_total;
+        Ok(())
+    }
+}
+
 /// One browser page and its isolated network/storage context.
 ///
 /// A session is intended to be owned by one application/runtime thread.
@@ -412,6 +583,12 @@ pub struct KatzBrowserSession {
     font_completion_tx: Sender<FontResourceCompletion>,
     font_completion_rx: RefCell<Receiver<FontResourceCompletion>>,
     pending_fonts: RefCell<HashMap<PendingFontKey, PendingFontResource>>,
+    image_cache: RefCell<ImageCache>,
+    image_completion_tx: Sender<ImageResourceCompletion>,
+    image_completion_rx: RefCell<Receiver<ImageResourceCompletion>>,
+    pending_images: RefCell<HashSet<PendingImageKey>>,
+    image_page_budget: RefCell<ImagePageBudget>,
+    image_node_keys: RefCell<HashMap<NodeId, ImageCacheKey>>,
     failed_fonts: RefCell<HashMap<PendingFontKey, String>>,
     expired_font_faces: RefCell<HashSet<FontDisplayUsageKey>>,
     page_generation: u64,
@@ -433,6 +610,7 @@ impl KatzBrowserSession {
     /// cookie jar and worker pool. Use `new` for isolated session storage.
     pub fn with_network_loader(network: KatzNetworkLoader) -> Self {
         let (font_completion_tx, font_completion_rx) = mpsc::channel();
+        let (image_completion_tx, image_completion_rx) = mpsc::channel();
 
         Self {
             engine: KatzEngine::new(),
@@ -444,12 +622,241 @@ impl KatzBrowserSession {
             font_completion_rx: RefCell::new(font_completion_rx),
             pending_fonts: RefCell::new(HashMap::new()),
             failed_fonts: RefCell::new(HashMap::new()),
+            image_cache: RefCell::new(ImageCache::default()),
+            image_completion_tx,
+            image_completion_rx: RefCell::new(image_completion_rx),
+            pending_images: RefCell::new(HashSet::new()),
+            image_page_budget: RefCell::new(ImagePageBudget::default()),
+            image_node_keys: RefCell::new(HashMap::new()),
             expired_font_faces: RefCell::new(HashSet::new()),
             page_generation: 0,
             font_page_budget: RefCell::new(FontPageBudget::default()),
             last_layout_request: RefCell::new(None),
             reflowed_layout: RefCell::new(None),
         }
+    }
+
+    fn image_sizes_for_layout(&self) -> HashMap<NodeId, (u32, u32)> {
+        let node_keys = self.image_node_keys.borrow();
+        let mut cache = self.image_cache.borrow_mut();
+
+        node_keys
+            .iter()
+            .filter_map(|(node_id, key)| {
+                cache
+                    .get(key)
+                    .map(|bitmap| (*node_id, (bitmap.width(), bitmap.height())))
+            })
+            .collect()
+    }
+
+    /// Return decoded images for the active page, keyed by DOM node index.
+    ///
+    /// The returned Arcs keep cached pixel buffers alive without copying them.
+    pub fn images_for_render(&self) -> HashMap<usize, Arc<ImageBitmap>> {
+        let node_keys = self.image_node_keys.borrow();
+        let mut cache = self.image_cache.borrow_mut();
+
+        node_keys
+            .iter()
+            .filter_map(|(node_id, key)| cache.get(key).map(|bitmap| (node_id.index(), bitmap)))
+            .collect()
+    }
+
+    /// Discover HTML images and submit bounded asynchronous resource requests.
+    ///
+    /// The network workers only fetch bytes. Decoding and cache mutation are
+    /// performed on the browser-session owner thread.
+    fn schedule_image_requests(&self) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.image_node_keys.borrow_mut().clear();
+            return;
+        };
+
+        let Some(document_url) = self
+            .current_url
+            .as_deref()
+            .and_then(|value| Url::parse(value).ok())
+        else {
+            self.image_node_keys.borrow_mut().clear();
+            return;
+        };
+
+        let document = runtime.document();
+        let base_url = document_base_url(&document, &document_url);
+        let origin = document_url.origin().ascii_serialization();
+
+        let mut discovered = Vec::new();
+        let mut stack = vec![document.root()];
+
+        while let Some(node_id) = stack.pop() {
+            let Some(node) = document.get(node_id) else {
+                continue;
+            };
+
+            if let Some(element) = node.element() {
+                if element.namespace == ElementNamespace::Html
+                    && element.tag_name.eq_ignore_ascii_case("img")
+                {
+                    let attribute = |name: &str| {
+                        element
+                            .attributes
+                            .iter()
+                            .find(|attribute| attribute.name.eq_ignore_ascii_case(name))
+                            .map(|attribute| attribute.value.clone())
+                    };
+
+                    if let Some(src) = attribute("src") {
+                        if !src.trim().is_empty() {
+                            discovered.push((node_id, src, attribute("crossorigin")));
+                        }
+                    }
+                }
+            }
+
+            stack.extend(node.children().iter().rev().copied());
+        }
+
+        let mut node_keys = HashMap::new();
+
+        for (node_id, src, crossorigin) in discovered {
+            let Ok(mut image_url) = base_url.join(src.trim()) else {
+                continue;
+            };
+
+            if !matches!(image_url.scheme(), "http" | "https") {
+                continue;
+            }
+
+            image_url.set_fragment(None);
+
+            let key = (origin.clone(), image_url.as_str().to_owned());
+            let pending_key = (self.page_generation, key.clone());
+
+            // A cache hit needs no network request but still consumes this
+            // page's decoded-memory allowance.
+            let cached = self.image_cache.borrow_mut().get(&key);
+
+            if let Some(bitmap) = cached {
+                let charged = self
+                    .image_page_budget
+                    .borrow_mut()
+                    .charge_decoded(&key, bitmap.rgba_bytes().len())
+                    .is_ok();
+
+                if charged {
+                    node_keys.insert(node_id, key);
+                }
+                continue;
+            }
+
+            if self.pending_images.borrow().contains(&pending_key) {
+                node_keys.insert(node_id, key);
+                continue;
+            }
+
+            // Do not repeatedly retry failed resources during the same page.
+            let first_request = {
+                let mut budget = self.image_page_budget.borrow_mut();
+
+                if budget.requested_resources.contains(&key)
+                    || budget.requested_resources.len() >= MAX_IMAGES_PER_PAGE
+                {
+                    false
+                } else {
+                    budget.requested_resources.insert(key.clone());
+                    true
+                }
+            };
+
+            if !first_request {
+                continue;
+            }
+
+            let pending_count = self
+                .pending_images
+                .borrow()
+                .iter()
+                .filter(|(generation, _)| *generation == self.page_generation)
+                .count();
+
+            if pending_count >= MAX_PENDING_IMAGE_REQUESTS {
+                self.image_page_budget
+                    .borrow_mut()
+                    .requested_resources
+                    .remove(&key);
+                continue;
+            }
+
+            let Some(reserved_bytes) = self.image_page_budget.borrow_mut().reserve_download()
+            else {
+                self.image_page_budget
+                    .borrow_mut()
+                    .requested_resources
+                    .remove(&key);
+                continue;
+            };
+
+            let request = ScriptResourceRequest {
+                src: image_url.as_str().to_owned(),
+                origin: origin.clone(),
+                base_url: None,
+                max_bytes: reserved_bytes,
+            };
+
+            let options = match crossorigin.as_deref() {
+                None => ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::NoCors,
+                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                },
+                Some(value) if value.eq_ignore_ascii_case("use-credentials") => {
+                    ScriptResourceFetchOptions {
+                        mode: ScriptResourceRequestMode::Cors,
+                        credentials_mode: ScriptResourceCredentialsMode::Include,
+                    }
+                }
+                Some(_) => ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::Cors,
+                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                },
+            };
+
+            self.pending_images.borrow_mut().insert(pending_key.clone());
+
+            let completion_tx = self.image_completion_tx.clone();
+            let completion_key = key.clone();
+            let generation = self.page_generation;
+
+            match self.network.start_load_binary_resource(
+                &request,
+                &options,
+                Box::new(move |result| {
+                    let _ = completion_tx.send(ImageResourceCompletion {
+                        generation,
+                        key: completion_key,
+                        reserved_bytes,
+                        result,
+                    });
+                }),
+            ) {
+                Ok(()) => {
+                    node_keys.insert(node_id, key);
+                }
+                Err(error) => {
+                    self.pending_images.borrow_mut().remove(&pending_key);
+                    self.image_page_budget
+                        .borrow_mut()
+                        .cancel_download(reserved_bytes);
+                    self.image_page_budget
+                        .borrow_mut()
+                        .requested_resources
+                        .remove(&key);
+                    eprintln!("Image request could not be scheduled: {error:?}");
+                }
+            }
+        }
+
+        *self.image_node_keys.borrow_mut() = node_keys;
     }
 
     /// Navigate to an absolute HTTP or HTTPS URL.
@@ -502,6 +909,11 @@ impl KatzBrowserSession {
             generation: self.page_generation,
             ..FontPageBudget::default()
         };
+        *self.image_page_budget.borrow_mut() = ImagePageBudget {
+            generation: self.page_generation,
+            ..ImagePageBudget::default()
+        };
+        self.image_node_keys.borrow_mut().clear();
         self.failed_fonts.borrow_mut().clear();
         self.expired_font_faces.borrow_mut().clear();
         self.last_layout_request.borrow_mut().take();
@@ -759,6 +1171,129 @@ impl KatzBrowserSession {
                     report
                         .reflow_errors
                         .push(format!("layout reflow failed: {error:?}"));
+                }
+            }
+        }
+
+        report
+    }
+
+    /// Process completed image downloads on the browser-session owner thread.
+    ///
+    /// Successful decodes are cached. If the active page has a previous layout,
+    /// an updated layout is queued for retrieval through take_reflowed_layout().
+    pub fn process_async_image_completions(&self) -> ImageCompletionReport {
+        let mut report = ImageCompletionReport::default();
+        let mut should_reflow = false;
+
+        loop {
+            let completion = match self.image_completion_rx.borrow().try_recv() {
+                Ok(completion) => completion,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+
+            report.completed += 1;
+
+            let pending_key = (completion.generation, completion.key.clone());
+            self.pending_images.borrow_mut().remove(&pending_key);
+
+            let active_page = completion.generation == self.page_generation
+                && self.image_page_budget.borrow().generation == completion.generation;
+
+            let fetched = match completion.result {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    if active_page {
+                        self.image_page_budget
+                            .borrow_mut()
+                            .cancel_download(completion.reserved_bytes);
+                    }
+
+                    report.failed += 1;
+                    report
+                        .errors
+                        .push(format!("image request failed: {error:?}"));
+                    continue;
+                }
+            };
+
+            if active_page {
+                let settle_result = self
+                    .image_page_budget
+                    .borrow_mut()
+                    .settle_download(completion.reserved_bytes, fetched.response.body.len());
+
+                if let Err(message) = settle_result {
+                    report.failed += 1;
+                    report.errors.push(message);
+                    continue;
+                }
+            }
+
+            let media_type = fetched
+                .response
+                .content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim();
+
+            if !media_type.eq_ignore_ascii_case("image/png")
+                && !media_type.eq_ignore_ascii_case("image/jpeg")
+            {
+                report.failed += 1;
+                report.errors.push(format!(
+                    "unsupported image Content-Type: {}",
+                    fetched.response.content_type
+                ));
+                continue;
+            }
+
+            let bitmap = match katz_image::decode_image(&fetched.response.body) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    report.failed += 1;
+                    report
+                        .errors
+                        .push(format!("image decoding failed: {error}"));
+                    continue;
+                }
+            };
+
+            if active_page {
+                if let Err(message) = self
+                    .image_page_budget
+                    .borrow_mut()
+                    .charge_decoded(&completion.key, bitmap.rgba_bytes().len())
+                {
+                    report.failed += 1;
+                    report.errors.push(message);
+                    continue;
+                }
+            }
+
+            self.image_cache
+                .borrow_mut()
+                .insert(completion.key, Arc::new(bitmap));
+
+            report.loaded += 1;
+
+            if active_page {
+                should_reflow = true;
+            }
+        }
+
+        if should_reflow {
+            match self.reflow_last_layout() {
+                Ok(Some(reflowed)) => {
+                    *self.reflowed_layout.borrow_mut() = Some(reflowed);
+                    report.reflowed = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("image-triggered layout reflow failed: {error:?}"));
                 }
             }
         }
@@ -1135,24 +1670,28 @@ impl KatzBrowserSession {
         let mut report = request.stylesheet_report;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
+        self.schedule_image_requests();
+        let image_sizes = self.image_sizes_for_layout();
 
-        let discovery_layout = layout_document_with_fonts(
+        let discovery_layout = layout_document_with_fonts_and_image_sizes(
             &document,
             &styles,
             request.options,
             &[],
             request.fallback_font.as_ref(),
+            &image_sizes,
         );
 
         let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
         report.fonts = font_report;
 
-        let layout = layout_document_with_fonts(
+        let layout = layout_document_with_fonts_and_image_sizes(
             &document,
             &styles,
             request.options,
             &fonts,
             request.fallback_font.as_ref(),
+            &image_sizes,
         );
 
         Ok(Some(ReflowedLayout {
@@ -1193,10 +1732,26 @@ impl KatzBrowserSession {
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
-        let discovery_layout = layout_document_with_fonts(&document, &styles, options, &[], None);
+        self.schedule_image_requests();
+        let image_sizes = self.image_sizes_for_layout();
+        let discovery_layout = layout_document_with_fonts_and_image_sizes(
+            &document,
+            &styles,
+            options,
+            &[],
+            None,
+            &image_sizes,
+        );
         let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
         report.fonts = font_report;
-        let layout = layout_document_with_fonts(&document, &styles, options, &fonts, None);
+        let layout = layout_document_with_fonts_and_image_sizes(
+            &document,
+            &styles,
+            options,
+            &fonts,
+            None,
+            &image_sizes,
+        );
         self.remember_layout_request(options, styles.clone(), report.clone(), None);
         Ok(StyledLayout {
             layout,
@@ -1225,11 +1780,26 @@ impl KatzBrowserSession {
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
-        let discovery_layout =
-            layout_document_with_fonts(&document, &styles, options, &[], Some(font));
+        self.schedule_image_requests();
+        let image_sizes = self.image_sizes_for_layout();
+        let discovery_layout = layout_document_with_fonts_and_image_sizes(
+            &document,
+            &styles,
+            options,
+            &[],
+            Some(font),
+            &image_sizes,
+        );
         let (fonts, font_report) = self.load_font_faces(&styles, &discovery_layout);
         report.fonts = font_report;
-        let layout = layout_document_with_fonts(&document, &styles, options, &fonts, Some(font));
+        let layout = layout_document_with_fonts_and_image_sizes(
+            &document,
+            &styles,
+            options,
+            &fonts,
+            Some(font),
+            &image_sizes,
+        );
         self.remember_layout_request(options, styles.clone(), report.clone(), Some(font.clone()));
         Ok((layout, report))
     }
@@ -2430,6 +3000,145 @@ mod external_stylesheet_loading_tests {
                 .any(|usage| usage.family == "Recent Fallback"),
             "a later face use must not inherit another face's elapsed timer"
         );
+    }
+
+    #[test]
+    fn browser_fetches_decodes_and_exposes_images_for_rendering() {
+        // A valid 2x1 RGBA PNG: one opaque red pixel followed by one opaque blue pixel.
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 14, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 0, 66, 255, 1, 15, 249, 3, 253, 133, 17, 153, 118, 0, 0, 0, 0, 73, 69, 78, 68,
+            174, 66, 96, 130,
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/tiny.png"></body></html>"#,
+                            ),
+                            "/tiny.png" => respond_bytes(&mut stream, "image/png", png),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("image element should exist")
+        };
+
+        let (initial_layout, _) = session
+            .layout(LayoutOptions::new(200.0))
+            .expect("initial page layout should succeed");
+
+        let (initial_image_width, initial_image_height) = initial_layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("initial layout should contain the image");
+
+        assert_eq!(initial_image_width, 300.0);
+        assert_eq!(initial_image_height, 150.0);
+        assert!(session.images_for_render().is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let image_report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the image resource completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(image_report.completed, 1);
+        assert_eq!(image_report.loaded, 1);
+        assert_eq!(image_report.failed, 0);
+        assert!(image_report.errors.is_empty());
+        assert!(
+            image_report.reflowed,
+            "a loaded image should trigger reflow"
+        );
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("image completion should queue an updated layout");
+
+        let (decoded_image_width, decoded_image_height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the image");
+
+        assert_eq!(decoded_image_width, 2.0);
+        assert_eq!(decoded_image_height, 1.0);
+
+        let images = session.images_for_render();
+        assert_eq!(
+            images.len(),
+            1,
+            "one decoded image should be exposed to rendering"
+        );
+
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded bitmap should be keyed by its DOM node");
+
+        assert_eq!(bitmap.width(), 2);
+        assert_eq!(bitmap.height(), 1);
+        assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(bitmap.pixel_at(1, 0), Some([0, 0, 255, 255]));
+
+        let requests = server.join().expect("image test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/tiny.png".to_owned()));
     }
 
     #[test]
