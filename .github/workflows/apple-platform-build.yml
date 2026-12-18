@@ -66,6 +66,9 @@ jobs:
     runs-on: macos-26
 
     steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
       - name: Download Apple Silicon binary
         uses: actions/download-artifact@v4
         with:
