@@ -1241,6 +1241,7 @@ impl KatzBrowserSession {
             if !media_type.eq_ignore_ascii_case("image/png")
                 && !media_type.eq_ignore_ascii_case("image/jpeg")
                 && !media_type.eq_ignore_ascii_case("image/webp")
+                && !media_type.eq_ignore_ascii_case("image/svg+xml")
             {
                 report.failed += 1;
                 report.errors.push(format!(
@@ -3001,6 +3002,125 @@ mod external_stylesheet_loading_tests {
                 .any(|usage| usage.family == "Recent Fallback"),
             "a later face use must not inherit another face's elapsed timer"
         );
+    }
+
+    #[test]
+    fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="2" height="1" viewBox="0 0 2 1">
+                <rect x="0" y="0" width="1" height="1" fill="#ff0000"/>
+                <rect x="1" y="0" width="1" height="1"
+                      fill="#0000ff" fill-opacity="0.5"/>
+            </svg>
+        "##;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/tiny.svg"></body></html>"#,
+                            ),
+                            "/tiny.svg" => respond_bytes(&mut stream, "image/svg+xml", svg),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("SVG image element should exist")
+        };
+
+        session
+            .layout(LayoutOptions::new(200.0))
+            .expect("initial SVG page layout should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for SVG image completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert!(report.reflowed);
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("SVG completion should queue an updated layout");
+
+        let (width, height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the SVG image");
+
+        assert_eq!(width, 2.0);
+        assert_eq!(height, 1.0);
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded SVG bitmap should be exposed to rendering");
+
+        assert_eq!((bitmap.width(), bitmap.height()), (2, 1));
+        assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(bitmap.pixel_at(1, 0), Some([0, 0, 255, 128]));
+
+        let requests = server.join().expect("SVG test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/tiny.svg".to_owned()));
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl fmt::Display for ImageDecodeError {
                 write!(f, "encoded image exceeds the {limit}-byte limit")
             }
             Self::UnsupportedFormat => {
-                write!(f, "only PNG, JPEG, and WebP images are supported")
+                write!(f, "only PNG, JPEG, WebP, and SVG images are supported")
             }
             Self::InvalidDimensions => {
                 write!(f, "image dimensions must be nonzero")
@@ -106,10 +106,80 @@ fn validate_dimensions(width: u32, height: u32) -> Result<u64, ImageDecodeError>
     Ok(pixel_count)
 }
 
-/// Decode PNG, JPEG, or WebP bytes into a bounded RGBA8 bitmap.
+/// Parse and rasterize an SVG using a bounded, isolated resource policy.
+fn decode_svg(bytes: &[u8]) -> Result<ImageBitmap, ImageDecodeError> {
+    // Never allow SVG image references to read local files or load remote URLs.
+    let options = resvg::usvg::Options {
+        resources_dir: None,
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+
+    let tree = resvg::usvg::Tree::from_data_nested(bytes, &options)
+        .map_err(|error| ImageDecodeError::Decode(format!("SVG parsing failed: {error:?}")))?;
+
+    let svg_size = tree.size();
+    let raw_width = svg_size.width();
+    let raw_height = svg_size.height();
+
+    if !raw_width.is_finite() || !raw_height.is_finite() || raw_width <= 0.0 || raw_height <= 0.0 {
+        return Err(ImageDecodeError::InvalidDimensions);
+    }
+
+    let rounded_width = raw_width.round().max(1.0);
+    let rounded_height = raw_height.round().max(1.0);
+
+    if rounded_width > MAX_IMAGE_DIMENSION as f32 || rounded_height > MAX_IMAGE_DIMENSION as f32 {
+        return Err(ImageDecodeError::ImageDimensionsTooLarge {
+            width: rounded_width.min(u32::MAX as f32) as u32,
+            height: rounded_height.min(u32::MAX as f32) as u32,
+        });
+    }
+
+    let width = rounded_width as u32;
+    let height = rounded_height as u32;
+    let pixel_count = validate_dimensions(width, height)?;
+
+    let expected_bytes = pixel_count
+        .checked_mul(4)
+        .and_then(|length| usize::try_from(length).ok())
+        .ok_or(ImageDecodeError::ImageDimensionsTooLarge { width, height })?;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
+        ImageDecodeError::Decode("could not allocate SVG raster buffer".to_owned())
+    })?;
+
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::default(),
+        &mut pixmap.as_mut(),
+    );
+
+    // tiny-skia stores premultiplied pixels; Katz ImageBitmap uses straight RGBA.
+    let rgba = pixmap.take_demultiplied();
+
+    if rgba.len() != expected_bytes {
+        return Err(ImageDecodeError::DecodedBufferLengthMismatch {
+            expected: expected_bytes,
+            actual: rgba.len(),
+        });
+    }
+
+    Ok(ImageBitmap {
+        width,
+        height,
+        rgba: rgba.into_boxed_slice(),
+    })
+}
+
+/// Decode PNG, JPEG, WebP, or static SVG bytes into a bounded RGBA8 bitmap.
 ///
 /// Format is detected from the encoded bytes rather than the filename or
 /// response Content-Type. Dimensions are checked before full decoding.
+/// SVG external and embedded image references are deliberately disabled.
 pub fn decode_image(bytes: &[u8]) -> Result<ImageBitmap, ImageDecodeError> {
     if bytes.is_empty() {
         return Err(ImageDecodeError::EmptyInput);
@@ -119,6 +189,16 @@ pub fn decode_image(bytes: &[u8]) -> Result<ImageBitmap, ImageDecodeError> {
         return Err(ImageDecodeError::EncodedDataTooLarge {
             limit: MAX_ENCODED_IMAGE_BYTES,
         });
+    }
+
+    if bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        == Some(b'<')
+        || bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        return decode_svg(bytes);
     }
 
     let reader = ImageReader::new(Cursor::new(bytes))
@@ -239,6 +319,71 @@ mod tests {
         assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
         assert_eq!(bitmap.pixel_at(0, 0), Some([12, 34, 56, 128]));
         assert_eq!(bitmap.rgba_bytes().len(), 4);
+    }
+
+    #[test]
+    fn decodes_svg_shapes_and_preserves_transparency() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="2" height="1" viewBox="0 0 2 1">
+                <rect x="0" y="0" width="1" height="1" fill="#ff0000"/>
+                <rect x="1" y="0" width="1" height="1"
+                      fill="#0000ff" fill-opacity="0.5"/>
+            </svg>
+        "##;
+
+        let bitmap = decode_image(svg).unwrap();
+
+        assert_eq!((bitmap.width(), bitmap.height()), (2, 1));
+        assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(bitmap.pixel_at(1, 0), Some([0, 0, 255, 128]));
+    }
+
+    #[test]
+    fn svg_dimensions_are_checked_before_raster_allocation() {
+        let svg = br#"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="8193" height="1">
+                <rect width="8193" height="1" fill="red"/>
+            </svg>
+        "#;
+
+        assert!(matches!(
+            decode_image(svg),
+            Err(ImageDecodeError::ImageDimensionsTooLarge {
+                width: 8193,
+                height: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn malformed_svg_is_rejected() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect>"#;
+
+        assert!(matches!(
+            decode_image(svg),
+            Err(ImageDecodeError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn svg_nested_external_and_data_images_are_not_loaded() {
+        let svg = br#"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="3" height="1" viewBox="0 0 3 1">
+                <image href="file:///etc/passwd" x="0" y="0" width="1" height="1"/>
+                <image href="https://example.invalid/image.png"
+                       x="1" y="0" width="1" height="1"/>
+                <image href="data:image/png;base64,AAAA"
+                       x="2" y="0" width="1" height="1"/>
+            </svg>
+        "#;
+
+        let bitmap = decode_image(svg).unwrap();
+
+        assert_eq!((bitmap.width(), bitmap.height()), (3, 1));
+        assert_eq!(bitmap.rgba_bytes(), &[0; 12]);
     }
 
     #[test]
