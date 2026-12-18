@@ -3195,6 +3195,181 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
+    fn svg_text_decorations_paths_and_baselines_survive_browser_image_loading() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="360" height="300" viewBox="0 0 360 300">
+                <text x="8" y="38" font-family="DejaVu Sans"
+                      font-size="22" fill="#000000"
+                      text-decoration="underline">UNDERLINE</text>
+                <text x="8" y="82" font-family="DejaVu Sans"
+                      font-size="22" fill="#000000"
+                      text-decoration="overline">OVERLINE</text>
+                <text x="8" y="126" font-family="DejaVu Sans"
+                      font-size="22" fill="#000000"
+                      text-decoration="line-through">LINE THROUGH</text>
+
+                <text x="8" y="176" font-family="DejaVu Sans"
+                      font-size="24" fill="#000000">
+                    <tspan>BASE</tspan>
+                    <tspan baseline-shift="super" font-size="16">SUPER</tspan>
+                </text>
+                <text x="8" y="220" font-family="DejaVu Sans"
+                      font-size="24" fill="#000000">
+                    <tspan>BASE</tspan>
+                    <tspan baseline-shift="sub" font-size="16">SUB</tspan>
+                </text>
+
+                <defs>
+                    <path id="browser-curve" d="M 180 286 C 220 198, 300 198, 352 286"/>
+                </defs>
+                <text font-family="DejaVu Sans" font-size="22" fill="#000000">
+                    <textPath href="#browser-curve" startOffset="0%">Katz Browser</textPath>
+                </text>
+            </svg>
+        "##;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/decorations.svg"></body></html>"#,
+                            ),
+                            "/decorations.svg" => respond_bytes(&mut stream, "image/svg+xml", svg),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("SVG text feature test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("SVG image element should exist")
+        };
+
+        session
+            .layout(LayoutOptions::new(380.0))
+            .expect("initial SVG text feature page layout should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for decorated SVG image completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert!(report.reflowed);
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("SVG completion should queue an updated layout");
+        let (width, height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the SVG image");
+        assert_eq!(width, 360.0);
+        assert_eq!(height, 300.0);
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded SVG text feature bitmap should be exposed to rendering");
+        assert_eq!((bitmap.width(), bitmap.height()), (360, 300));
+
+        let bounds = |x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+            let mut result: Option<(u32, u32, u32, u32)> = None;
+
+            for y in y_range {
+                for x in x_range.clone() {
+                    let index = ((y * bitmap.width() + x) * 4) as usize;
+                    if bitmap.rgba_bytes()[index + 3] == 0 {
+                        continue;
+                    }
+
+                    result = Some(match result {
+                        Some((min_x, min_y, max_x, max_y)) => {
+                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                        }
+                        None => (x, y, x, y),
+                    });
+                }
+            }
+
+            result
+        };
+
+        bounds(0..360, 0..46).expect("underlined SVG text should render in browser image");
+        bounds(0..360, 46..90).expect("overlined SVG text should render in browser image");
+        bounds(0..360, 90..134).expect("struck-through SVG text should render in browser image");
+        bounds(0..360, 134..190).expect("superscript SVG text should render in browser image");
+        bounds(0..360, 190..238).expect("subscript SVG text should render in browser image");
+
+        let path_bounds = bounds(160..360, 200..300)
+            .expect("textPath should render along the referenced browser SVG path");
+        assert!(
+            path_bounds.3 - path_bounds.1 > 15,
+            "curved text should occupy a visibly curved vertical region: {path_bounds:?}"
+        );
+
+        let requests = server
+            .join()
+            .expect("SVG text feature test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/decorations.svg".to_owned()));
+    }
+
+    #[test]
     fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"

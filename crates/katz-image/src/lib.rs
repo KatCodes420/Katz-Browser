@@ -480,6 +480,119 @@ mod tests {
     }
 
     #[test]
+    fn svg_text_decorations_render_all_three_lines() {
+        let render = |decoration: Option<&str>| {
+            let decoration_attribute = decoration
+                .map(|value| format!("text-decoration=\"{value}\""))
+                .unwrap_or_default();
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="300" height="80" viewBox="0 0 300 80">
+                    <text x="12" y="54"
+                          font-family="DejaVu Sans"
+                          font-size="34"
+                          fill="#000000"
+                          {decoration_attribute}>KATZ KATZ</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let plain = render(None);
+        for decoration in ["underline", "overline", "line-through"] {
+            let decorated = render(Some(decoration));
+            let changed_pixels = plain
+                .rgba_bytes()
+                .chunks_exact(4)
+                .zip(decorated.rgba_bytes().chunks_exact(4))
+                .filter(|(plain_pixel, decorated_pixel)| plain_pixel != decorated_pixel)
+                .count();
+
+            assert!(
+                changed_pixels > 5,
+                "{decoration} should add visible decoration pixels; only {changed_pixels} pixels changed"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_baseline_shifts_move_text_above_and_below_alphabetic_baseline() {
+        let render = |shift: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="220" height="100" viewBox="0 0 220 100">
+                    <text x="12" y="68"
+                          font-family="DejaVu Sans"
+                          font-size="36"
+                          fill="#000000"><tspan baseline-shift="{shift}">Katz</tspan></text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let normal = render("baseline");
+        let superscript = render("super");
+        let subscript = render("sub");
+
+        let normal_bounds =
+            svg_visible_bounds(&normal, 0..220, 0..100).expect("baseline text should render");
+        let superscript_bounds = svg_visible_bounds(&superscript, 0..220, 0..100)
+            .expect("superscript text should render");
+        let subscript_bounds =
+            svg_visible_bounds(&subscript, 0..220, 0..100).expect("subscript text should render");
+
+        let vertical_midpoint_twice = |bounds: (u32, u32, u32, u32)| bounds.1 + bounds.3;
+        assert!(
+            vertical_midpoint_twice(superscript_bounds) < vertical_midpoint_twice(normal_bounds),
+            "superscript should move glyphs above the alphabetic baseline: {normal_bounds:?} vs {superscript_bounds:?}"
+        );
+        assert!(
+            vertical_midpoint_twice(subscript_bounds) > vertical_midpoint_twice(normal_bounds),
+            "subscript should move glyphs below the alphabetic baseline: {normal_bounds:?} vs {subscript_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn svg_text_path_positions_text_along_referenced_curve() {
+        let straight_svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="320" height="160" viewBox="0 0 320 160">
+                <text x="12" y="130" font-family="DejaVu Sans"
+                      font-size="24" fill="#000000">Katz Path</text>
+            </svg>
+        "##;
+        let curved_svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="320" height="160" viewBox="0 0 320 160">
+                <defs>
+                    <path id="curve" d="M 8 130 C 80 2, 240 2, 312 130"/>
+                </defs>
+                <text font-family="DejaVu Sans" font-size="24" fill="#000000">
+                    <textPath href="#curve" startOffset="0%">Katz Path</textPath>
+                </text>
+            </svg>
+        "##;
+
+        let straight = decode_image(straight_svg).unwrap();
+        let curved = decode_image(curved_svg).unwrap();
+        let straight_bounds =
+            svg_visible_bounds(&straight, 0..320, 0..160).expect("straight text should render");
+        let curved_bounds =
+            svg_visible_bounds(&curved, 0..320, 0..160).expect("textPath glyphs should render");
+        let straight_height = straight_bounds.3 - straight_bounds.1;
+        let curved_height = curved_bounds.3 - curved_bounds.1;
+
+        assert!(
+            curved_height > straight_height + 12,
+            "textPath should follow the curved path and occupy a taller vertical region: {straight_bounds:?} vs {curved_bounds:?}"
+        );
+    }
+
+    #[test]
     fn svg_text_selects_bold_italic_and_bold_italic_font_faces() {
         let render = |weight: &str, style: &str| {
             let svg = format!(
