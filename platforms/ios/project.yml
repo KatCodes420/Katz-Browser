@@ -1,0 +1,52 @@
+name: KatzBrowser
+
+options:
+  bundleIdPrefix: com.katcodes420
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+targets:
+  KatzBrowser:
+    type: application
+    platform: iOS
+
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+      - path: Resources/DejaVu-COPYRIGHT.txt
+        buildPhase: resources
+
+    dependencies:
+      - framework: Build/KatzGui.xcframework
+        embed: false
+
+    configFiles:
+      Debug: Config/RustLinking.xcconfig
+      Release: Config/RustLinking.xcconfig
+
+    settings:
+      base:
+        PRODUCT_NAME: KatzBrowser
+        PRODUCT_BUNDLE_IDENTIFIER: com.katcodes420.katzbrowser
+        INFOPLIST_FILE: Config/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: YES
+        ENABLE_BITCODE: NO
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGN_STYLE: Automatic
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Include"
+
+schemes:
+  KatzBrowser:
+    build:
+      targets:
+        KatzBrowser: all
+    run:
+      config: Debug
+    archive:
+      config: Release

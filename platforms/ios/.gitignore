@@ -1,0 +1,7 @@
+Build/
+DerivedData/
+Config/RustLinking.xcconfig
+KatzBrowser.xcodeproj/
+*.xcarchive
+*.ipa
+Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png

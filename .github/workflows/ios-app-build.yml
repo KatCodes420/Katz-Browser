@@ -1,0 +1,137 @@
+name: iOS application build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "platforms/ios/**"
+      - "scripts/macos/create_app_icon.swift"
+      - ".github/workflows/ios-app-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-app:
+    name: Build Katz Browser iOS application
+    runs-on: macos-26
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Rust iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Katz Browser app icon
+        run: |
+          set -euo pipefail
+
+          ICON_DIR="$RUNNER_TEMP/katz-browser-icon"
+
+          swift scripts/macos/create_app_icon.swift "$ICON_DIR"
+
+          test -s "$ICON_DIR/icon_512x512@2x.png"
+
+          cp "$ICON_DIR/icon_512x512@2x.png" \
+            platforms/ios/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+
+      - name: Build Rust XCFramework
+        run: platforms/ios/scripts/build-rust.sh
+
+      - name: Generate Xcode project
+        working-directory: platforms/ios
+        run: xcodegen generate
+
+      - name: Build iOS Simulator application
+        run: |
+          set -euo pipefail
+
+          xcodebuild \
+            -project platforms/ios/KatzBrowser.xcodeproj \
+            -scheme KatzBrowser \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/KatzBrowser-Simulator" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          SIM_APP="$RUNNER_TEMP/KatzBrowser-Simulator/Build/Products/Debug-iphonesimulator/KatzBrowser.app"
+          test -d "$SIM_APP"
+
+      - name: Archive unsigned iOS device application
+        run: |
+          set -euo pipefail
+
+          xcodebuild \
+            -project platforms/ios/KatzBrowser.xcodeproj \
+            -scheme KatzBrowser \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/KatzBrowser.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
+
+      - name: Verify iOS application archive
+        run: |
+          set -euo pipefail
+
+          APP="$RUNNER_TEMP/KatzBrowser.xcarchive/Products/Applications/KatzBrowser.app"
+
+          test -d "$APP"
+          test -s "$APP/KatzBrowser"
+
+          plutil -lint "$APP/Info.plist"
+
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleIdentifier" \
+            "$APP/Info.plist"
+
+          lipo -verify_arch arm64 "$APP/KatzBrowser"
+
+          test -s "$APP/DejaVu-COPYRIGHT.txt"
+
+          echo "Unsigned iOS application archive verified."
+
+      - name: Package build artifacts
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ios-artifacts"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/KatzBrowser.xcarchive" \
+            "$RUNNER_TEMP/ios-artifacts/KatzBrowser-iOS-unsigned.xcarchive.zip"
+
+          SIM_APP="$RUNNER_TEMP/KatzBrowser-Simulator/Build/Products/Debug-iphonesimulator/KatzBrowser.app"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$SIM_APP" \
+            "$RUNNER_TEMP/ios-artifacts/KatzBrowser-iOS-Simulator.app.zip"
+
+          cd "$RUNNER_TEMP/ios-artifacts"
+
+          shasum -a 256 *.zip > SHA256SUMS-IOS
+
+      - name: Upload iOS application artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Katz-Browser-iOS-unsigned-build
+          path: |
+            ${{ runner.temp }}/ios-artifacts/KatzBrowser-iOS-unsigned.xcarchive.zip
+            ${{ runner.temp }}/ios-artifacts/KatzBrowser-iOS-Simulator.app.zip
+            ${{ runner.temp }}/ios-artifacts/SHA256SUMS-IOS
+          if-no-files-found: error
+          retention-days: 30
