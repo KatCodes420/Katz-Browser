@@ -1209,14 +1209,15 @@ mod tests {
 
     #[test]
     fn redirect_taint_suppresses_credentials_and_serializes_null_origin() {
-        // Both loopback addresses reach this one listener, but they are
-        // different origins because their IP addresses differ.
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        // Different loopback ports provide distinct origins on every platform.
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let port_b = listener_b.local_addr().unwrap().port();
 
-        let url_a = Url::parse(&format!("http://127.0.0.1:{port}/script.js")).unwrap();
-        let url_b = Url::parse(&format!("http://127.0.0.2:{port}/script.js")).unwrap();
-        let url_a_final = Url::parse(&format!("http://127.0.0.1:{port}/final.js")).unwrap();
+        let url_a = Url::parse(&format!("http://127.0.0.1:{port_a}/script.js")).unwrap();
+        let url_b = Url::parse(&format!("http://127.0.0.1:{port_b}/script.js")).unwrap();
+        let url_a_final = Url::parse(&format!("http://127.0.0.1:{port_a}/final.js")).unwrap();
         let origin = url_a.origin().ascii_serialization();
 
         let responses = vec![
@@ -1237,13 +1238,17 @@ mod tests {
             ),
         ];
 
-        listener.set_nonblocking(true).unwrap();
+        listener_a.set_nonblocking(true).unwrap();
+        listener_b.set_nonblocking(true).unwrap();
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_thread = Arc::clone(&captured);
 
         let server = thread::spawn(move || {
-            for response_text in responses {
+            for (listener, response_text) in [&listener_a, &listener_b, &listener_a]
+                .into_iter()
+                .zip(responses)
+            {
                 let deadline = std::time::Instant::now() + Duration::from_secs(3);
 
                 let (mut stream, _) = loop {
