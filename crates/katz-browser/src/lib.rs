@@ -3008,10 +3008,12 @@ mod external_stylesheet_loading_tests {
     fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"
-                 width="2" height="1" viewBox="0 0 2 1">
+                 width="120" height="32" viewBox="0 0 120 32">
                 <rect x="0" y="0" width="1" height="1" fill="#ff0000"/>
                 <rect x="1" y="0" width="1" height="1"
                       fill="#0000ff" fill-opacity="0.5"/>
+                <text x="2" y="25" font-family="DejaVu Sans"
+                      font-size="22" fill="#ffffff">Katz</text>
             </svg>
         "##;
 
@@ -3105,17 +3107,37 @@ mod external_stylesheet_loading_tests {
             .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
             .expect("reflowed layout should contain the SVG image");
 
-        assert_eq!(width, 2.0);
-        assert_eq!(height, 1.0);
+        assert_eq!(width, 120.0);
+        assert_eq!(height, 32.0);
 
         let images = session.images_for_render();
         let bitmap = images
             .get(&image_node.index())
             .expect("decoded SVG bitmap should be exposed to rendering");
 
-        assert_eq!((bitmap.width(), bitmap.height()), (2, 1));
+        assert_eq!((bitmap.width(), bitmap.height()), (120, 32));
         assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
         assert_eq!(bitmap.pixel_at(1, 0), Some([0, 0, 255, 128]));
+
+        let visible_text_pixels = bitmap
+            .rgba_bytes()
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(index, pixel)| index % 120 >= 3 && pixel[3] > 0)
+            .count();
+
+        assert!(
+            visible_text_pixels > 50,
+            "browser-decoded SVG should contain visible text glyphs, got {visible_text_pixels}"
+        );
+
+        assert!(
+            bitmap
+                .rgba_bytes()
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 255, 255, 255]),
+            "opaque white SVG text pixels should be present"
+        );
 
         let requests = server.join().expect("SVG test HTTP server panicked");
         assert_eq!(requests.len(), 2);

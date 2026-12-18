@@ -109,14 +109,23 @@ fn validate_dimensions(width: u32, height: u32) -> Result<u64, ImageDecodeError>
 /// Parse and rasterize an SVG using a bounded, isolated resource policy.
 fn decode_svg(bytes: &[u8]) -> Result<ImageBitmap, ImageDecodeError> {
     // Never allow SVG image references to read local files or load remote URLs.
-    let options = resvg::usvg::Options {
+    let mut options = resvg::usvg::Options {
         resources_dir: None,
+        font_family: "DejaVu Sans".to_owned(),
         image_href_resolver: resvg::usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
         },
         ..Default::default()
     };
+
+    // Use only the bundled font. Do not scan system font directories or load
+    // font resources referenced by the SVG.
+    let font_db = options.fontdb_mut();
+    font_db.load_font_data(include_bytes!("../assets/DejaVuSans.ttf").to_vec());
+    font_db.set_sans_serif_family("DejaVu Sans");
+    font_db.set_serif_family("DejaVu Sans");
+    font_db.set_monospace_family("DejaVu Sans");
 
     let tree = resvg::usvg::Tree::from_data_nested(bytes, &options)
         .map_err(|error| ImageDecodeError::Decode(format!("SVG parsing failed: {error:?}")))?;
@@ -319,6 +328,67 @@ mod tests {
         assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
         assert_eq!(bitmap.pixel_at(0, 0), Some([12, 34, 56, 128]));
         assert_eq!(bitmap.rgba_bytes().len(), 4);
+    }
+
+    #[test]
+    fn renders_svg_text_with_bundled_dejavu_font() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="120" height="32" viewBox="0 0 120 32">
+                <text x="2" y="25"
+                      font-family="DejaVu Sans"
+                      font-size="22"
+                      fill="#ffffff">Katz</text>
+            </svg>
+        "##;
+
+        let bitmap = decode_image(svg).unwrap();
+        let visible_pixels = bitmap
+            .rgba_bytes()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[3] != 0)
+            .count();
+
+        assert_eq!((bitmap.width(), bitmap.height()), (120, 32));
+        assert!(
+            visible_pixels > 50,
+            "SVG text should produce visible glyph pixels, got {visible_pixels}"
+        );
+        assert!(
+            bitmap
+                .rgba_bytes()
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 255, 255, 255]),
+            "opaque white glyph pixels should be present"
+        );
+    }
+
+    #[test]
+    fn svg_text_uses_bundled_font_for_default_and_generic_families() {
+        let svg = br#"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="260" height="48" viewBox="0 0 260 48">
+                <text x="2" y="18" font-size="14">Default</text>
+                <text x="2" y="42" font-size="14"
+                      font-family="sans-serif">Sans</text>
+                <text x="85" y="42" font-size="14"
+                      font-family="serif">Serif</text>
+                <text x="170" y="42" font-size="14"
+                      font-family="monospace">Mono</text>
+            </svg>
+        "#;
+
+        let bitmap = decode_image(svg).unwrap();
+        let visible_pixels = bitmap
+            .rgba_bytes()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[3] != 0)
+            .count();
+
+        assert!(
+            visible_pixels > 100,
+            "default and generic SVG font families should render glyphs, got {visible_pixels}"
+        );
     }
 
     #[test]
