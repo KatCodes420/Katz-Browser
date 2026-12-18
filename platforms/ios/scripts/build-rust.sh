@@ -33,8 +33,10 @@ build_target() {
     }
 
     local flags
-    flags="$(sed -n \
-        's/^note: native-static-libs: //p' "$log" | tail -n 1)"
+    # Strip ANSI color codes and tolerate leading whitespace in rustc output.
+    flags="$(perl -pe 's/\e\[[0-9;]*[[:alpha:]]//g' "$log" |
+        sed -nE 's/^[[:space:]]*note: native-static-libs:[[:space:]]*//p' |
+        tail -n 1)"
 
     if [[ -z "$flags" ]]; then
         echo "Could not obtain native linker flags for $target." >&2
