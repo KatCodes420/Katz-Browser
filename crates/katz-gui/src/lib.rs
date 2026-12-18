@@ -1,4 +1,11 @@
 use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::thread;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use fontdue::{Font as UiFont, FontSettings};
 
@@ -15,6 +22,7 @@ use katz_browser::{KatzBrowserSession, KeyboardEventData, MouseEventData};
 use katz_css::{ComputedStyles, MediaContext, MediaType};
 use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
 use katz_layout::{LayoutBox, LayoutOptions, LayoutTree, Rect};
+use katz_media::{AudioFrame, MediaError, VideoFrame, WebmOpusDecoder, WebmVp9Decoder};
 use katz_render::{RenderOptions, Renderer, ScrollOffset};
 use softbuffer::{Context, Surface};
 use winit::{
@@ -2591,12 +2599,861 @@ struct PageInputEdit {
     selection: Option<(usize, usize)>,
 }
 
+// Prebuffer 2.5 seconds to cover WSLg's large PulseAudio callbacks.
+const AUDIO_STARTUP_BUFFER_MS: u64 = 2_500;
+const AUDIO_QUEUE_CHUNKS: usize = 2_048;
+
+/// Counts audio output starvation without blocking the real-time callback.
+#[derive(Default)]
+struct AudioUnderrunStats {
+    silent_frames: AtomicU64,
+    callbacks: AtomicU64,
+    output_callbacks: AtomicU64,
+    output_frames: Arc<AtomicU64>,
+    max_callback_frames: AtomicU64,
+}
+
+impl AudioUnderrunStats {
+    fn record_output_callback(&self, output_samples: usize, channels: usize) {
+        if channels == 0 {
+            return;
+        }
+
+        let frames = output_samples.div_ceil(channels) as u64;
+        self.output_callbacks.fetch_add(1, Ordering::Relaxed);
+        self.output_frames.fetch_add(frames, Ordering::Relaxed);
+        self.max_callback_frames
+            .fetch_max(frames, Ordering::Relaxed);
+    }
+
+    fn callback_snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.output_callbacks.load(Ordering::Relaxed),
+            self.output_frames.load(Ordering::Relaxed),
+            self.max_callback_frames.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record_underrun(&self, missing_samples: usize, channels: usize) {
+        if missing_samples == 0 || channels == 0 {
+            return;
+        }
+
+        let missing_frames = missing_samples.div_ceil(channels);
+        self.silent_frames
+            .fetch_add(missing_frames as u64, Ordering::Relaxed);
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        (
+            self.silent_frames.load(Ordering::Relaxed),
+            self.callbacks.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Media clock driven by frames submitted to the audio output device.
+#[derive(Clone)]
+struct AudioPlaybackClock {
+    output_frames: Arc<AtomicU64>,
+    sample_rate: u32,
+}
+
+impl AudioPlaybackClock {
+    fn new(output_frames: Arc<AtomicU64>, sample_rate: u32) -> Self {
+        Self {
+            output_frames,
+            sample_rate,
+        }
+    }
+
+    fn media_time_seconds(&self) -> f64 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+
+        self.output_frames.load(Ordering::Relaxed) as f64 / f64::from(self.sample_rate)
+    }
+}
+
+/// Keeps the audio output stream alive for the lifetime of video playback.
+struct LocalAudioPlayback {
+    _stream: cpal::Stream,
+    _worker_thread: thread::JoinHandle<()>,
+    underrun_stats: Arc<AudioUnderrunStats>,
+    output_rate: u32,
+    clock: AudioPlaybackClock,
+}
+
+impl LocalAudioPlayback {
+    fn spawn(path: &Path) -> Result<Option<Self>, Box<dyn Error>> {
+        // Video-only WebM files remain valid playback inputs.
+        let decoder = match WebmOpusDecoder::open(path) {
+            Ok(decoder) => decoder,
+            Err(MediaError::Unsupported(message)) => {
+                eprintln!("Audio playback unavailable: {message}");
+                return Ok(None);
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
+
+        // Use the platform's default native audio backend.
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| io::Error::other("No default audio output device found."))?;
+
+        let supported_config = device.default_output_config()?;
+        let sample_format = supported_config.sample_format();
+        let config: cpal::StreamConfig = supported_config.into();
+
+        let output_rate = config.sample_rate;
+        let output_channels = usize::from(config.channels);
+
+        if output_rate == 0 || output_channels == 0 || output_channels > 8 {
+            return Err(io::Error::other("Unsupported audio output dimensions.").into());
+        }
+
+        // Buffer enough decoded packets to absorb short scheduling delays.
+        let (sender, receiver) = sync_channel(AUDIO_QUEUE_CHUNKS);
+        let (ready_sender, ready_receiver) = sync_channel(1);
+
+        let worker_thread = thread::Builder::new()
+            .name("katz-opus-audio".to_owned())
+            .spawn(move || {
+                decode_audio_file(decoder, sender, ready_sender, output_rate, output_channels);
+            })?;
+
+        // Start the device only after the decoder has queued initial audio.
+        ready_receiver
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "Opus audio decoder did not prebuffer playback: {error}"
+                ))
+            })?;
+
+        let underrun_stats = Arc::new(AudioUnderrunStats::default());
+        let clock = AudioPlaybackClock::new(Arc::clone(&underrun_stats.output_frames), output_rate);
+
+        let stream_result = match sample_format {
+            cpal::SampleFormat::F32 => build_audio_stream::<f32>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::I16 => build_audio_stream::<i16>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::U16 => build_audio_stream::<u16>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::I32 => build_audio_stream::<i32>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::U32 => build_audio_stream::<u32>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::I8 => build_audio_stream::<i8>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::U8 => build_audio_stream::<u8>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::F64 => build_audio_stream::<f64>(
+                &device,
+                config,
+                receiver,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            format => {
+                return Err(io::Error::other(format!(
+                    "Unsupported audio output sample format: {format}"
+                ))
+                .into());
+            }
+        };
+
+        let stream = stream_result?;
+
+        stream.play()?;
+
+        eprintln!(
+            "Audio output started: {output_rate} Hz, {output_channels} channels, {sample_format}"
+        );
+
+        Ok(Some(Self {
+            _stream: stream,
+            _worker_thread: worker_thread,
+            underrun_stats,
+            output_rate,
+            clock,
+        }))
+    }
+}
+
+impl Drop for LocalAudioPlayback {
+    fn drop(&mut self) {
+        let _ = self._stream.pause();
+
+        let (silent_frames, underrun_callbacks) = self.underrun_stats.snapshot();
+        let (output_callbacks, output_frames, max_callback_frames) =
+            self.underrun_stats.callback_snapshot();
+
+        let silent_ms = silent_frames as f64 * 1_000.0 / f64::from(self.output_rate);
+        let max_callback_ms = max_callback_frames as f64 * 1_000.0 / f64::from(self.output_rate);
+
+        let average_callback_frames = output_frames
+            .checked_div(output_callbacks)
+            .unwrap_or_default();
+        let average_callback_ms =
+            average_callback_frames as f64 * 1_000.0 / f64::from(self.output_rate);
+
+        eprintln!(
+            "Audio playback diagnostics: {underrun_callbacks} underrun callbacks, {silent_frames} silent frames ({silent_ms:.2} ms); {output_callbacks} total callbacks, average {average_callback_frames} frames ({average_callback_ms:.2} ms), maximum {max_callback_frames} frames ({max_callback_ms:.2} ms) per callback."
+        );
+    }
+}
+
+/// Creates a CPAL stream whose callback consumes decoded audio without blocking.
+fn build_audio_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    receiver: Receiver<Vec<f32>>,
+    underrun_stats: Arc<AudioUnderrunStats>,
+    output_channels: usize,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let mut current_samples = Vec::new();
+    let mut sample_offset = 0_usize;
+
+    device.build_output_stream::<T, _, _>(
+        config,
+        move |output: &mut [T], _| {
+            fill_audio_output(
+                output,
+                &receiver,
+                &mut current_samples,
+                &mut sample_offset,
+                &underrun_stats,
+                output_channels,
+            );
+        },
+        |error| {
+            eprintln!("Audio output stream error: {error}");
+        },
+        None,
+    )
+}
+
+/// Fills the device buffer from queued samples, using silence on underrun.
+fn fill_audio_output<T>(
+    output: &mut [T],
+    receiver: &Receiver<Vec<f32>>,
+    current_samples: &mut Vec<f32>,
+    sample_offset: &mut usize,
+    underrun_stats: &AudioUnderrunStats,
+    output_channels: usize,
+) where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    underrun_stats.record_output_callback(output.len(), output_channels);
+
+    let mut written = 0_usize;
+
+    while written < output.len() {
+        if *sample_offset >= current_samples.len() {
+            match receiver.try_recv() {
+                Ok(samples) => {
+                    *current_samples = samples;
+                    *sample_offset = 0;
+
+                    if current_samples.is_empty() {
+                        continue;
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    underrun_stats.record_underrun(output.len() - written, output_channels);
+
+                    for sample in &mut output[written..] {
+                        *sample = T::from_sample(0.0_f32);
+                    }
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    // The decoder has finished or stopped; this is not starvation.
+                    for sample in &mut output[written..] {
+                        *sample = T::from_sample(0.0_f32);
+                    }
+                    return;
+                }
+            }
+        }
+
+        let available = (output.len() - written).min(current_samples.len() - *sample_offset);
+
+        for index in 0..available {
+            let value = current_samples[*sample_offset + index].clamp(-1.0, 1.0);
+            output[written + index] = T::from_sample(value);
+        }
+
+        written += available;
+        *sample_offset += available;
+    }
+}
+
+/// Decodes Opus packets and converts them to the output device's format.
+fn decode_audio_file(
+    mut decoder: WebmOpusDecoder,
+    sender: SyncSender<Vec<f32>>,
+    ready_sender: SyncSender<()>,
+    output_rate: u32,
+    output_channels: usize,
+) {
+    let mut ready_sender = Some(ready_sender);
+    let mut queued_frames = 0_u64;
+    let startup_frames = u64::from(output_rate) * AUDIO_STARTUP_BUFFER_MS / 1_000;
+    let mut pending_samples = Vec::new();
+
+    let fade_samples = audio_fade_frames(output_rate).saturating_mul(output_channels);
+
+    let result = (|| -> Result<(), String> {
+        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
+            let samples = convert_audio_frame(frame, output_rate, output_channels)?;
+
+            if samples.is_empty() {
+                continue;
+            }
+
+            // Retain the final 80 ms for a smooth fade across packet boundaries.
+            pending_samples.extend(samples);
+
+            if pending_samples.len() > fade_samples {
+                let send_sample_count = pending_samples.len() - fade_samples;
+                let outgoing_samples: Vec<f32> =
+                    pending_samples.drain(..send_sample_count).collect();
+                let outgoing_frames = (outgoing_samples.len() / output_channels) as u64;
+
+                sender
+                    .send(outgoing_samples)
+                    .map_err(|_| "Audio output receiver was closed.".to_owned())?;
+
+                queued_frames = queued_frames.saturating_add(outgoing_frames);
+
+                if queued_frames >= startup_frames {
+                    if let Some(ready) = ready_sender.take() {
+                        let _ = ready.send(());
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    })();
+
+    if !pending_samples.is_empty() {
+        let final_frames = (pending_samples.len() / output_channels) as u64;
+        fade_out_audio(&mut pending_samples, output_rate, output_channels);
+
+        if sender.send(pending_samples).is_ok() {
+            queued_frames = queued_frames.saturating_add(final_frames);
+
+            if queued_frames >= startup_frames {
+                if let Some(ready) = ready_sender.take() {
+                    let _ = ready.send(());
+                }
+            }
+        }
+    }
+
+    // Short files start once all their available audio has been queued.
+    if let Some(ready) = ready_sender.take() {
+        let _ = ready.send(());
+    }
+
+    if let Err(error) = result {
+        eprintln!("Opus audio worker stopped: {error}");
+    }
+}
+/// Returns the number of frames in an 80 ms audio fade.
+fn audio_fade_frames(sample_rate: u32) -> usize {
+    (sample_rate as usize * 80 / 1_000).max(1)
+}
+
+/// Smoothly fades the end of interleaved audio over 80 ms.
+fn fade_out_audio(samples: &mut [f32], sample_rate: u32, channels: usize) {
+    if channels == 0 {
+        return;
+    }
+
+    let total_frames = samples.len() / channels;
+    let fade_frames = audio_fade_frames(sample_rate).min(total_frames);
+
+    if fade_frames == 0 {
+        return;
+    }
+
+    let fade_start = total_frames - fade_frames;
+
+    for frame in 0..fade_frames {
+        let progress = (frame + 1) as f32 / fade_frames as f32;
+        let gain = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
+
+        for channel in 0..channels {
+            samples[(fade_start + frame) * channels + channel] *= gain;
+        }
+    }
+}
+
+/// Resamples an interleaved Opus packet and maps it to the output channel layout.
+fn convert_audio_frame(
+    frame: AudioFrame,
+    output_rate: u32,
+    output_channels: usize,
+) -> Result<Vec<f32>, String> {
+    if frame.sample_rate == 0
+        || frame.channels == 0
+        || frame.channels > 8
+        || output_rate == 0
+        || output_channels == 0
+        || output_channels > 8
+        || frame.samples.len() % frame.channels != 0
+    {
+        return Err("Invalid decoded audio dimensions.".to_owned());
+    }
+
+    let source_frames = frame.samples.len() / frame.channels;
+
+    if source_frames == 0 {
+        return Ok(Vec::new());
+    }
+
+    let output_frames = ((source_frames as u64 * u64::from(output_rate)
+        + u64::from(frame.sample_rate) / 2)
+        / u64::from(frame.sample_rate)) as usize;
+
+    let output_len = output_frames
+        .checked_mul(output_channels)
+        .ok_or_else(|| "Resampled audio buffer size overflow.".to_owned())?;
+
+    let mut output = Vec::with_capacity(output_len);
+
+    for output_frame in 0..output_frames {
+        let source_position =
+            output_frame as f64 * f64::from(frame.sample_rate) / f64::from(output_rate);
+
+        let first = (source_position.floor() as usize).min(source_frames - 1);
+        let second = (first + 1).min(source_frames - 1);
+        let fraction = (source_position - first as f64) as f32;
+
+        let mut interpolated = [0.0_f32; 8];
+
+        for (channel, sample) in interpolated.iter_mut().enumerate().take(frame.channels) {
+            let a = frame.samples[first * frame.channels + channel];
+            let b = frame.samples[second * frame.channels + channel];
+            let value = a + (b - a) * fraction;
+
+            if !value.is_finite() {
+                return Err("Decoded audio contains a non-finite sample.".to_owned());
+            }
+
+            *sample = value.clamp(-1.0, 1.0);
+        }
+
+        if output_channels == 1 {
+            let mono = interpolated[..frame.channels].iter().sum::<f32>() / frame.channels as f32;
+
+            output.push(mono);
+        } else {
+            for channel in 0..output_channels {
+                let source_channel = if frame.channels == 1 {
+                    0
+                } else {
+                    channel.min(frame.channels - 1)
+                };
+
+                output.push(interpolated[source_channel]);
+            }
+        }
+    }
+
+    Ok(output)
+}
+
+enum VideoWorkerMessage {
+    Frame(GuiVideoFrame),
+    Finished,
+    Failed(String),
+}
+
+/// Decodes WebM frames away from the GUI event loop.
+/// The bounded channel limits queued decoded-frame memory.
+struct LocalVideoPlayback {
+    receiver: Receiver<VideoWorkerMessage>,
+    current_frame: Option<GuiVideoFrame>,
+    next_frame: Option<GuiVideoFrame>,
+    started_at: Option<Instant>,
+    media_start_seconds: Option<f64>,
+    audio_clock: Option<AudioPlaybackClock>,
+    finished: bool,
+}
+
+impl LocalVideoPlayback {
+    fn spawn(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let path = path.to_path_buf();
+        let (sender, receiver) = sync_channel(2);
+
+        let _worker_thread = thread::Builder::new()
+            .name("katz-vp9-decoder".to_owned())
+            .spawn(move || decode_video_file(path, sender))?;
+
+        Ok(Self {
+            receiver,
+            current_frame: None,
+            next_frame: None,
+            started_at: None,
+            media_start_seconds: None,
+            audio_clock: None,
+            finished: false,
+        })
+    }
+
+    fn frame(&self) -> Option<&GuiVideoFrame> {
+        self.current_frame.as_ref()
+    }
+
+    fn receive_next_frame(&mut self) -> Result<(), String> {
+        if self.next_frame.is_some() || self.finished {
+            return Ok(());
+        }
+
+        match self.receiver.try_recv() {
+            Ok(VideoWorkerMessage::Frame(frame)) => {
+                self.next_frame = Some(frame);
+            }
+            Ok(VideoWorkerMessage::Finished) => {
+                self.finished = true;
+            }
+            Ok(VideoWorkerMessage::Failed(error)) => {
+                self.finished = true;
+                return Err(error);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.finished = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn frame_media_offset(&self, frame: &GuiVideoFrame) -> f64 {
+        let timestamp = frame
+            .timestamp_seconds
+            .filter(|seconds| seconds.is_finite())
+            .or(self.media_start_seconds)
+            .unwrap_or(0.0);
+
+        let media_start = self.media_start_seconds.unwrap_or(timestamp);
+        (timestamp - media_start).clamp(0.0, 86_400.0)
+    }
+
+    fn frame_deadline(&self, frame: &GuiVideoFrame) -> Instant {
+        let delay = Duration::from_secs_f64(self.frame_media_offset(frame));
+
+        self.started_at
+            .and_then(|start| start.checked_add(delay))
+            .unwrap_or_else(Instant::now)
+    }
+
+    fn frame_is_due(&self, frame: &GuiVideoFrame, now: Instant) -> bool {
+        if let Some(clock) = &self.audio_clock {
+            self.frame_media_offset(frame) <= clock.media_time_seconds()
+        } else {
+            self.frame_deadline(frame) <= now
+        }
+    }
+
+    fn next_frame_deadline(&self, now: Instant) -> Option<Instant> {
+        let frame = self.next_frame.as_ref()?;
+
+        if let Some(clock) = &self.audio_clock {
+            let remaining = (self.frame_media_offset(frame) - clock.media_time_seconds()).max(0.0);
+
+            Some(
+                now.checked_add(Duration::from_secs_f64(remaining))
+                    .unwrap_or(now),
+            )
+        } else {
+            Some(self.frame_deadline(frame))
+        }
+    }
+
+    /// Presents the newest frame whose timestamp is due.
+    /// Frames that are already late are skipped instead of shown in a burst.
+    fn advance(&mut self, now: Instant) -> Result<bool, String> {
+        let mut changed = false;
+
+        if self.current_frame.is_none() {
+            self.receive_next_frame()?;
+
+            let Some(frame) = self.next_frame.take() else {
+                return Ok(false);
+            };
+
+            self.media_start_seconds = Some(
+                frame
+                    .timestamp_seconds
+                    .filter(|seconds| seconds.is_finite())
+                    .unwrap_or(0.0),
+            );
+            self.started_at = Some(now);
+            self.current_frame = Some(frame);
+            changed = true;
+        }
+
+        while {
+            self.receive_next_frame()?;
+            self.next_frame
+                .as_ref()
+                .is_some_and(|frame| self.frame_is_due(frame, now))
+        } {
+            self.current_frame = self.next_frame.take();
+            changed = true;
+        }
+
+        Ok(changed)
+    }
+}
+
+/// Demuxes and decodes the video on the worker thread.
+/// GUI-ready video frame using the renderer's packed 0x00RRGGBB format.
+struct GuiVideoFrame {
+    width: u32,
+    height: u32,
+    timestamp_seconds: Option<f64>,
+    pixels: Vec<u32>,
+}
+
+/// Convert decoder RGBA bytes to packed RGB pixels.
+/// This work happens on the decoder worker, not during window drawing.
+fn prepare_video_frame(frame: VideoFrame) -> Result<GuiVideoFrame, String> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err("Decoded video frame has zero dimensions.".to_owned());
+    }
+
+    let pixel_count = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .ok_or_else(|| "Decoded frame pixel count overflow.".to_owned())?;
+
+    let expected_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "Decoded RGBA buffer size overflow.".to_owned())?;
+
+    if frame.rgba.len() != expected_bytes {
+        return Err(format!(
+            "Decoded RGBA buffer has {} bytes; expected {expected_bytes}.",
+            frame.rgba.len()
+        ));
+    }
+
+    let mut pixels = Vec::with_capacity(pixel_count);
+
+    for rgba in frame.rgba.chunks_exact(4) {
+        pixels.push((u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]));
+    }
+
+    Ok(GuiVideoFrame {
+        width: frame.width,
+        height: frame.height,
+        timestamp_seconds: frame.timestamp_seconds(),
+        pixels,
+    })
+}
+
+/// Demuxes, decodes and prepares video frames on the worker thread.
+fn decode_video_file(path: PathBuf, sender: SyncSender<VideoWorkerMessage>) {
+    let result = (|| -> Result<(), String> {
+        let mut decoder = WebmVp9Decoder::open(&path).map_err(|error| error.to_string())?;
+
+        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
+            let frame = prepare_video_frame(frame)?;
+
+            sender
+                .send(VideoWorkerMessage::Frame(frame))
+                .map_err(|_| "Video playback receiver was closed.".to_owned())?;
+        }
+
+        Ok(())
+    })();
+
+    let message = match result {
+        Ok(()) => VideoWorkerMessage::Finished,
+        Err(error) => VideoWorkerMessage::Failed(error),
+    };
+
+    let _ = sender.send(message);
+}
+
+/// Draw a video frame over the page area, preserving its aspect ratio.
+/// The browser toolbar remains untouched.
+fn draw_video_frame(
+    frame: &GuiVideoFrame,
+    destination: &mut [u32],
+    width: u32,
+    height: u32,
+    toolbar_height: u32,
+) -> bool {
+    if width == 0 || height == 0 || frame.width == 0 || frame.height == 0 {
+        return false;
+    }
+
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+
+    let Some(destination_len) = width_usize.checked_mul(height_usize) else {
+        return false;
+    };
+    if destination.len() != destination_len {
+        return false;
+    }
+
+    let Some(source_len) = (frame.width as usize).checked_mul(frame.height as usize) else {
+        return false;
+    };
+    if frame.pixels.len() != source_len {
+        return false;
+    }
+
+    let top = toolbar_height.min(height);
+    let content_height = height - top;
+    if content_height == 0 {
+        return false;
+    }
+
+    // Clear the video viewport and letterbox areas.
+    for row in destination.chunks_exact_mut(width_usize).skip(top as usize) {
+        row.fill(0);
+    }
+
+    let scale_x = f64::from(width) / f64::from(frame.width);
+    let scale_y = f64::from(content_height) / f64::from(frame.height);
+    let scale = scale_x.min(scale_y);
+
+    let display_width = (f64::from(frame.width) * scale)
+        .round()
+        .clamp(1.0, f64::from(width)) as u32;
+    let display_height = (f64::from(frame.height) * scale)
+        .round()
+        .clamp(1.0, f64::from(content_height)) as u32;
+
+    let x_offset = (width - display_width) / 2;
+    let y_offset = top + (content_height - display_height) / 2;
+
+    let source_width = frame.width as usize;
+    let source_height = frame.height as usize;
+    let display_width_usize = display_width as usize;
+
+    let source_width_max = (frame.width - 1) as f64;
+    let source_height_max = (frame.height - 1) as f64;
+
+    for destination_y in 0..display_height {
+        let source_y = (((f64::from(destination_y) + 0.5) * f64::from(frame.height)
+            / f64::from(display_height))
+            - 0.5)
+            .clamp(0.0, source_height_max);
+
+        let y0 = source_y.floor() as usize;
+        let y1 = (y0 + 1).min(source_height - 1);
+        let ty = source_y - y0 as f64;
+
+        let destination_start =
+            (y_offset as usize + destination_y as usize) * width_usize + x_offset as usize;
+
+        for destination_x in 0..display_width {
+            let source_x = (((f64::from(destination_x) + 0.5) * f64::from(frame.width)
+                / f64::from(display_width))
+                - 0.5)
+                .clamp(0.0, source_width_max);
+
+            let x0 = source_x.floor() as usize;
+            let x1 = (x0 + 1).min(source_width - 1);
+            let tx = source_x - x0 as f64;
+
+            let top_left = frame.pixels[y0 * source_width + x0];
+            let top_right = frame.pixels[y0 * source_width + x1];
+            let bottom_left = frame.pixels[y1 * source_width + x0];
+            let bottom_right = frame.pixels[y1 * source_width + x1];
+
+            let interpolate = |shift: u32| -> u32 {
+                let tl = f64::from((top_left >> shift) & 0xff);
+                let tr = f64::from((top_right >> shift) & 0xff);
+                let bl = f64::from((bottom_left >> shift) & 0xff);
+                let br = f64::from((bottom_right >> shift) & 0xff);
+
+                let upper = tl + (tr - tl) * tx;
+                let lower = bl + (br - bl) * tx;
+
+                (upper + (lower - upper) * ty).round().clamp(0.0, 255.0) as u32
+            };
+
+            let pixel = (interpolate(16) << 16) | (interpolate(8) << 8) | interpolate(0);
+
+            let index = destination_start + destination_x as usize;
+            if let Some(slot) = destination.get_mut(index) {
+                *slot = pixel;
+            } else {
+                return false;
+            }
+        }
+
+        // Defensive check for the end of the destination row.
+        if destination_start + display_width_usize > destination.len() {
+            return false;
+        }
+    }
+
+    true
+}
+
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
     surface: Option<WindowSurface>,
     session: KatzBrowserSession,
     renderer: Renderer,
+    video: Option<LocalVideoPlayback>,
+    _audio: Option<LocalAudioPlayback>,
     ui_font: UiFont,
     toolbar: BrowserToolbar,
     page_input: Option<PageInputEdit>,
@@ -2619,7 +3476,11 @@ struct KatzGui {
 }
 
 impl KatzGui {
-    fn new(context: Context<OwnedDisplayHandle>, address: &str) -> Result<Self, Box<dyn Error>> {
+    fn new(
+        context: Context<OwnedDisplayHandle>,
+        address: &str,
+        video_path: Option<&Path>,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut session = KatzBrowserSession::new()?;
         let navigation = session.navigate(address)?;
         let final_url = navigation.final_url.clone();
@@ -2631,6 +3492,15 @@ impl KatzGui {
             .map_err(|error| io::Error::other(format!("Could not load toolbar font: {error:?}")))?;
         let renderer = Renderer::from_font_bytes(font_bytes)?;
         let page_title = document_page_title(&session).unwrap_or_else(|| final_url.clone());
+        let mut video = video_path.map(LocalVideoPlayback::spawn).transpose()?;
+        let audio = video_path
+            .map(LocalAudioPlayback::spawn)
+            .transpose()?
+            .flatten();
+
+        if let (Some(video), Some(audio)) = (video.as_mut(), audio.as_ref()) {
+            video.audio_clock = Some(audio.clock.clone());
+        }
 
         Ok(Self {
             context,
@@ -2638,6 +3508,8 @@ impl KatzGui {
             surface: None,
             session,
             renderer,
+            video,
+            _audio: audio,
             ui_font,
             toolbar: BrowserToolbar::new(final_url.clone(), page_title.clone()),
             page_input: None,
@@ -2775,6 +3647,18 @@ impl KatzGui {
 
             if end <= composed.len() {
                 composed[start..end].copy_from_slice(source);
+            }
+        }
+
+        if let Some(frame) = self.video.as_ref().and_then(LocalVideoPlayback::frame) {
+            if !draw_video_frame(
+                frame,
+                &mut composed,
+                render_width,
+                render_height,
+                TOOLBAR_HEIGHT_PX,
+            ) {
+                eprintln!("Could not composite the local video frame.");
             }
         }
 
@@ -4265,7 +5149,20 @@ impl ApplicationHandler<()> for KatzGui {
 
         let _font_report = self.session.process_async_font_completions();
         let image_report = self.session.process_async_image_completions();
-        let mut page_changed = image_report.reflowed;
+        let now = Instant::now();
+        let video_result = self.video.as_mut().map(|video| video.advance(now));
+
+        let video_changed = match video_result {
+            Some(Ok(changed)) => changed,
+            Some(Err(error)) => {
+                eprintln!("Local video playback stopped: {error}");
+                self.video = None;
+                false
+            }
+            None => false,
+        };
+
+        let mut page_changed = image_report.reflowed || video_changed;
 
         if let Some(reflowed) = self.session.take_reflowed_layout() {
             self.layout = Some(reflowed.layout);
@@ -4284,9 +5181,26 @@ impl ApplicationHandler<()> for KatzGui {
             self.request_redraw();
         }
 
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(50),
-        ));
+        // Keep the normal asynchronous browser poll while also waking at
+        // the next video presentation timestamp when it is sooner.
+        let poll_interval = if self
+            .video
+            .as_ref()
+            .is_some_and(|video| video.audio_clock.is_some())
+        {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(50)
+        };
+
+        let fallback_wake = now + poll_interval;
+        let next_wake = self
+            .video
+            .as_ref()
+            .and_then(|video| video.next_frame_deadline(now))
+            .map_or(fallback_wake, |deadline| deadline.min(fallback_wake));
+
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 }
 
@@ -4345,9 +5259,13 @@ fn load_system_font() -> Result<Vec<u8>, io::Error> {
     ))
 }
 
-fn run_with_event_loop(event_loop: EventLoop<()>, address: &str) -> Result<(), Box<dyn Error>> {
+fn run_with_event_loop(
+    event_loop: EventLoop<()>,
+    address: &str,
+    video_path: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
     let context = Context::new(event_loop.owned_display_handle())?;
-    let mut app = KatzGui::new(context, address)?;
+    let mut app = KatzGui::new(context, address, video_path)?;
 
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -4355,13 +5273,18 @@ fn run_with_event_loop(event_loop: EventLoop<()>, address: &str) -> Result<(), B
 
 /// Starts Katz Browser using the native desktop event loop.
 pub fn run_desktop(address: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address)
+    run_with_event_loop(EventLoop::new()?, address, None)
+}
+
+/// Starts the desktop browser with a local WebM video test overlay.
+pub fn run_desktop_with_video(address: &str, video_path: &Path) -> Result<(), Box<dyn Error>> {
+    run_with_event_loop(EventLoop::new()?, address, Some(video_path))
 }
 
 /// Starts Katz Browser from an iOS application entry point.
 #[cfg(target_os = "ios")]
 pub fn run_ios(address: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address)
+    run_with_event_loop(EventLoop::new()?, address, None)
 }
 
 /// Starts Katz Browser using the Android activity supplied by Winit.
@@ -4375,7 +5298,173 @@ pub fn run_android(
     let mut builder = EventLoop::builder();
     builder.with_android_app(android_app);
 
-    run_with_event_loop(builder.build()?, address)
+    run_with_event_loop(builder.build()?, address, None)
+}
+
+#[cfg(test)]
+mod video_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn background_worker_delivers_decoded_video_frames() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../katz-media/tests/fixtures/tiny-vp9.webm");
+
+        assert!(fixture.is_file(), "VP9 test fixture must exist");
+
+        let mut playback =
+            LocalVideoPlayback::spawn(&fixture).expect("decoder worker should start");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while Instant::now() < deadline {
+            let changed = playback
+                .advance(Instant::now())
+                .expect("background decoding should succeed");
+
+            if changed {
+                let frame = playback.frame().expect("current video frame");
+                assert_eq!(frame.width, 64);
+                assert_eq!(frame.height, 48);
+                return;
+            }
+
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        panic!("background decoder did not deliver a frame within three seconds");
+    }
+
+    fn timestamped_test_frame(timestamp: f64) -> GuiVideoFrame {
+        GuiVideoFrame {
+            width: 1,
+            height: 1,
+            timestamp_seconds: Some(timestamp),
+            pixels: vec![0],
+        }
+    }
+
+    #[test]
+    fn audio_clock_holds_video_frames_until_their_timestamp() {
+        let (sender, receiver) = sync_channel(4);
+        assert!(
+            sender
+                .send(VideoWorkerMessage::Frame(timestamped_test_frame(0.0)))
+                .is_ok()
+        );
+        assert!(
+            sender
+                .send(VideoWorkerMessage::Frame(timestamped_test_frame(0.1)))
+                .is_ok()
+        );
+
+        let stats = Arc::new(AudioUnderrunStats::default());
+        let clock = AudioPlaybackClock::new(Arc::clone(&stats.output_frames), 44_100);
+
+        let mut playback = LocalVideoPlayback {
+            receiver,
+            current_frame: None,
+            next_frame: None,
+            started_at: None,
+            media_start_seconds: None,
+            audio_clock: Some(clock),
+            finished: false,
+        };
+
+        let now = Instant::now();
+
+        assert!(playback.advance(now).expect("first frame should present"));
+        assert_eq!(
+            playback.frame().and_then(|frame| frame.timestamp_seconds),
+            Some(0.0)
+        );
+
+        assert!(!playback.advance(now).expect("future frame should wait"));
+        assert_eq!(
+            playback.frame().and_then(|frame| frame.timestamp_seconds),
+            Some(0.0)
+        );
+
+        // Advance the simulated audio output clock by 100 ms.
+        stats.record_output_callback(8_820, 2);
+
+        assert!(playback.advance(now).expect("second frame should present"));
+        assert_eq!(
+            playback.frame().and_then(|frame| frame.timestamp_seconds),
+            Some(0.1)
+        );
+    }
+
+    #[test]
+    fn audio_clock_skips_video_frames_that_are_already_late() {
+        let (sender, receiver) = sync_channel(8);
+
+        for timestamp in [0.0, 0.03, 0.06, 0.1] {
+            assert!(
+                sender
+                    .send(VideoWorkerMessage::Frame(timestamped_test_frame(timestamp)))
+                    .is_ok()
+            );
+        }
+
+        let stats = Arc::new(AudioUnderrunStats::default());
+
+        // The audio clock is already at 100 ms when video catches up.
+        stats.record_output_callback(8_820, 2);
+
+        let clock = AudioPlaybackClock::new(Arc::clone(&stats.output_frames), 44_100);
+
+        let mut playback = LocalVideoPlayback {
+            receiver,
+            current_frame: None,
+            next_frame: None,
+            started_at: None,
+            media_start_seconds: None,
+            audio_clock: Some(clock),
+            finished: false,
+        };
+
+        assert!(
+            playback
+                .advance(Instant::now())
+                .expect("late frames should be skipped")
+        );
+
+        assert_eq!(
+            playback.frame().and_then(|frame| frame.timestamp_seconds),
+            Some(0.1)
+        );
+    }
+
+    #[test]
+    fn video_frame_is_centered_and_keeps_toolbar_pixels_untouched() {
+        let frame = prepare_video_frame(VideoFrame {
+            width: 2,
+            height: 1,
+            pts: Some(0),
+            time_base: Default::default(),
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        })
+        .unwrap();
+
+        assert_eq!(frame.pixels, vec![0x00ff_0000, 0x0000_ff00]);
+
+        let mut pixels = vec![0x0012_3456; 4 * 4];
+
+        assert!(draw_video_frame(&frame, &mut pixels, 4, 4, 1));
+
+        // The toolbar row is not part of the video viewport.
+        assert_eq!(&pixels[0..4], &[0x0012_3456; 4]);
+
+        // The 2:1 frame is centered and enlarged to 4x2.
+        assert_eq!(pixels[4], 0x00ff_0000);
+        assert_eq!(pixels[7], 0x0000_ff00);
+        assert_eq!(pixels[8], 0x00ff_0000);
+        assert_eq!(pixels[11], 0x0000_ff00);
+
+        // The remaining content row is the letterbox background.
+        assert_eq!(&pixels[12..16], &[0; 4]);
+    }
 }
 
 #[cfg(test)]
@@ -6653,5 +7742,355 @@ mod toolbar_tests {
             geometry.forward.x as f64 + 1.0,
             geometry.forward.y as f64 + 1.0,
         ));
+    }
+}
+
+#[cfg(test)]
+mod audio_fade_tests {
+    use super::fade_out_audio;
+
+    #[test]
+    fn final_audio_packet_fades_smoothly_to_silence() {
+        const CHANNELS: usize = 2;
+        const TOTAL_FRAMES: usize = 4_410;
+        const FADE_FRAMES: usize = 3_528;
+
+        let mut samples = vec![0.5_f32; TOTAL_FRAMES * CHANNELS];
+
+        fade_out_audio(&mut samples, 44_100, CHANNELS);
+
+        let fade_start = TOTAL_FRAMES - FADE_FRAMES;
+
+        assert_eq!(samples[0], 0.5);
+        assert_eq!(samples[(fade_start - 1) * CHANNELS], 0.5);
+        assert!(samples[fade_start * CHANNELS] < samples[(fade_start - 1) * CHANNELS]);
+        assert!(
+            samples[(fade_start + FADE_FRAMES / 2) * CHANNELS]
+                > samples[(TOTAL_FRAMES - 100) * CHANNELS]
+        );
+        assert!(samples[(TOTAL_FRAMES - 100) * CHANNELS] > 0.0);
+        assert_eq!(samples[samples.len() - 2], 0.0);
+        assert_eq!(samples[samples.len() - 1], 0.0);
+    }
+}
+
+#[cfg(test)]
+mod audio_underrun_tests {
+    use super::*;
+
+    #[test]
+    fn audio_playback_clock_tracks_output_frames() {
+        let stats = AudioUnderrunStats::default();
+        let clock = AudioPlaybackClock::new(Arc::clone(&stats.output_frames), 44_100);
+
+        assert_eq!(clock.media_time_seconds(), 0.0);
+
+        // 8,820 interleaved stereo samples represent 4,410 frames.
+        stats.record_output_callback(8_820, 2);
+
+        assert!((clock.media_time_seconds() - 0.1).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn empty_queue_counts_silent_output_frames() {
+        let (_sender, receiver) = sync_channel::<Vec<f32>>(1);
+        let stats = AudioUnderrunStats::default();
+        let mut current_samples = Vec::new();
+        let mut sample_offset = 0;
+        let mut output = [1.0_f32; 8];
+
+        fill_audio_output(
+            &mut output,
+            &receiver,
+            &mut current_samples,
+            &mut sample_offset,
+            &stats,
+            2,
+        );
+
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert_eq!(stats.snapshot(), (4, 1));
+    }
+
+    #[test]
+    fn audio_output_recovers_when_samples_arrive_after_underrun() {
+        let (sender, receiver) = sync_channel::<Vec<f32>>(2);
+        let stats = AudioUnderrunStats::default();
+        let mut current_samples = Vec::new();
+        let mut sample_offset = 0;
+
+        sender.send(vec![0.25; 4]).expect("queue initial audio");
+        let mut first_output = [0.0_f32; 4];
+
+        fill_audio_output(
+            &mut first_output,
+            &receiver,
+            &mut current_samples,
+            &mut sample_offset,
+            &stats,
+            2,
+        );
+
+        assert_eq!(first_output, [0.25; 4]);
+        assert_eq!(stats.snapshot(), (0, 0));
+
+        let mut starved_output = [1.0_f32; 4];
+
+        fill_audio_output(
+            &mut starved_output,
+            &receiver,
+            &mut current_samples,
+            &mut sample_offset,
+            &stats,
+            2,
+        );
+
+        assert_eq!(starved_output, [0.0; 4]);
+        assert_eq!(stats.snapshot(), (2, 1));
+
+        sender.send(vec![-0.5; 4]).expect("queue recovered audio");
+        let mut recovered_output = [0.0_f32; 4];
+
+        fill_audio_output(
+            &mut recovered_output,
+            &receiver,
+            &mut current_samples,
+            &mut sample_offset,
+            &stats,
+            2,
+        );
+
+        assert_eq!(recovered_output, [-0.5; 4]);
+        assert_eq!(stats.snapshot(), (2, 1));
+    }
+
+    #[test]
+    fn callback_stats_track_total_and_maximum_buffer_sizes() {
+        let stats = AudioUnderrunStats::default();
+
+        stats.record_output_callback(8, 2);
+        stats.record_output_callback(12, 2);
+
+        assert_eq!(stats.callback_snapshot(), (2, 10, 6));
+    }
+
+    #[test]
+    fn disconnected_audio_queue_does_not_count_as_underrun() {
+        let (sender, receiver) = sync_channel::<Vec<f32>>(1);
+        drop(sender);
+
+        let stats = AudioUnderrunStats::default();
+        let mut current_samples = Vec::new();
+        let mut sample_offset = 0;
+        let mut output = [1.0_f32; 4];
+
+        fill_audio_output(
+            &mut output,
+            &receiver,
+            &mut current_samples,
+            &mut sample_offset,
+            &stats,
+            2,
+        );
+
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert_eq!(stats.snapshot(), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod audio_quality_tests {
+    use super::*;
+
+    const OUTPUT_RATE: u32 = 44_100;
+    const OUTPUT_CHANNELS: usize = 2;
+
+    const FIXTURE: &[u8] = include_bytes!("../../katz-media/tests/fixtures/tiny-vp9-opus.webm");
+
+    fn rms(samples: &[f32]) -> f64 {
+        let energy: f64 = samples
+            .iter()
+            .map(|&sample| f64::from(sample) * f64::from(sample))
+            .sum();
+
+        (energy / samples.len() as f64).sqrt()
+    }
+
+    fn decode_fixture() -> (Vec<f32>, Vec<usize>) {
+        let mut decoder = WebmOpusDecoder::from_bytes(FIXTURE).expect("audio fixture should open");
+
+        let mut output = Vec::new();
+        let mut boundaries = Vec::new();
+        let mut pending: Option<Vec<f32>> = None;
+
+        while let Some(frame) = decoder.next_frame().expect("Opus should decode") {
+            assert_eq!(frame.sample_rate, 48_000);
+            assert_eq!(frame.channels, 1);
+
+            let samples = convert_audio_frame(frame, OUTPUT_RATE, OUTPUT_CHANNELS)
+                .expect("audio conversion should succeed");
+
+            if let Some(previous) = pending.replace(samples) {
+                output.extend(previous);
+                boundaries.push(output.len() / OUTPUT_CHANNELS);
+            }
+        }
+
+        if let Some(mut final_packet) = pending {
+            boundaries.push(output.len() / OUTPUT_CHANNELS);
+            fade_out_audio(&mut final_packet, OUTPUT_RATE, OUTPUT_CHANNELS);
+            output.extend(final_packet);
+        }
+
+        (output, boundaries)
+    }
+
+    #[test]
+    fn decoded_audio_has_correct_duration_and_stereo_output() {
+        let (samples, _) = decode_fixture();
+
+        assert_eq!(samples.len() % OUTPUT_CHANNELS, 0);
+
+        let frames = samples.len() / OUTPUT_CHANNELS;
+        let duration = frames as f64 / f64::from(OUTPUT_RATE);
+
+        assert!(
+            (1.35..=1.55).contains(&duration),
+            "unexpected audio duration: {duration:.4}s"
+        );
+
+        for pair in samples.chunks_exact(2) {
+            assert_eq!(pair[0], pair[1], "mono-to-stereo channels should match");
+        }
+    }
+
+    #[test]
+    fn decoded_audio_is_finite_and_not_clipped() {
+        let (samples, _) = decode_fixture();
+
+        assert!(!samples.is_empty());
+
+        for sample in &samples {
+            assert!(sample.is_finite(), "audio contains a non-finite sample");
+            assert!(sample.abs() <= 1.0, "audio sample clipped: {sample}");
+        }
+
+        let stable =
+            &samples[OUTPUT_RATE as usize / 5 * 2..samples.len() - OUTPUT_RATE as usize / 10 * 2];
+
+        let level = rms(stable);
+
+        assert!(
+            (0.02..0.20).contains(&level),
+            "unexpected tone RMS level: {level:.5}"
+        );
+    }
+
+    #[test]
+    fn decoded_tone_frequency_is_close_to_440_hz() {
+        let (samples, _) = decode_fixture();
+
+        let mono: Vec<f32> = samples
+            .chunks_exact(OUTPUT_CHANNELS)
+            .map(|frame| frame[0])
+            .collect();
+
+        let start = OUTPUT_RATE as usize / 10;
+        let end = mono.len() - OUTPUT_RATE as usize / 10;
+        let stable = &mono[start..end];
+
+        let positive_crossings = stable
+            .windows(2)
+            .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+            .count();
+
+        let duration = (stable.len() - 1) as f64 / f64::from(OUTPUT_RATE);
+        let frequency = positive_crossings as f64 / duration;
+
+        assert!(
+            (435.0..=445.0).contains(&frequency),
+            "expected approximately 440 Hz, measured {frequency:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn decoded_audio_has_no_large_packet_boundary_discontinuities() {
+        let (samples, boundaries) = decode_fixture();
+
+        assert!(boundaries.len() > 10, "expected multiple audio packets");
+
+        let mut maximum_boundary_jump = 0.0_f32;
+        let mut maximum_internal_jump = 0.0_f32;
+
+        let frames = samples.len() / OUTPUT_CHANNELS;
+        let boundary_set: std::collections::HashSet<usize> = boundaries.into_iter().collect();
+
+        for frame in 1..frames {
+            let jump =
+                (samples[frame * OUTPUT_CHANNELS] - samples[(frame - 1) * OUTPUT_CHANNELS]).abs();
+
+            if boundary_set.contains(&frame) {
+                maximum_boundary_jump = maximum_boundary_jump.max(jump);
+            } else {
+                maximum_internal_jump = maximum_internal_jump.max(jump);
+            }
+        }
+
+        assert!(
+            maximum_boundary_jump <= 0.05,
+            "large packet-edge discontinuity: {maximum_boundary_jump:.5}"
+        );
+
+        assert!(
+            maximum_boundary_jump <= maximum_internal_jump * 4.0 + 0.005,
+            "packet joins are much rougher than normal samples: \
+             boundary={maximum_boundary_jump:.5}, \
+             internal={maximum_internal_jump:.5}"
+        );
+    }
+
+    #[test]
+    fn final_audio_fades_smoothly_to_silence() {
+        let (samples, _) = decode_fixture();
+
+        let mono: Vec<f32> = samples
+            .chunks_exact(OUTPUT_CHANNELS)
+            .map(|frame| frame[0])
+            .collect();
+
+        let fade_frames = OUTPUT_RATE as usize / 200;
+        let before_window = OUTPUT_RATE as usize / 50; // 20 ms
+        let tail_window = OUTPUT_RATE as usize / 1_000; // 1 ms
+        let fade_start = mono.len() - fade_frames;
+
+        assert!(fade_start >= before_window);
+
+        let before_start = fade_start - before_window;
+        let tail_start = mono.len() - tail_window;
+
+        let before = rms(&mono[before_start..fade_start]);
+        let tail = rms(&mono[tail_start..]);
+
+        eprintln!("Audio fade RMS: before={before:.6}, tail={tail:.6}");
+
+        assert!(before > 0.01, "audio should be audible before its fade");
+        assert!(
+            tail < before * 0.35,
+            "final audio did not fade enough: before={before:.5}, tail={tail:.5}"
+        );
+
+        assert_eq!(mono.last().copied(), Some(0.0));
+    }
+
+    #[test]
+    fn fade_out_reaches_exact_silence() {
+        let mut samples = vec![0.5_f32; 4_410 * OUTPUT_CHANNELS];
+
+        fade_out_audio(&mut samples, OUTPUT_RATE, OUTPUT_CHANNELS);
+
+        assert_eq!(samples[0], 0.5);
+        assert!(samples[samples.len() - 2] >= 0.0);
+        assert_eq!(samples[samples.len() - 2], 0.0);
+        assert_eq!(samples[samples.len() - 1], 0.0);
     }
 }

@@ -138,6 +138,11 @@ fun registerRustBuild(name: String, target: String) =
             "PATH",
             "${ndkBin.get()}:${System.getenv("PATH") ?: ""}"
         )
+
+        val targetKey = target.replace('-', '_')
+        environment("CC_$targetKey", "${ndkBin.get()}/${target}26-clang")
+        environment("CXX_$targetKey", "${ndkBin.get()}/${target}26-clang++")
+        environment("AR_$targetKey", "${ndkBin.get()}/llvm-ar")
     }
 
 val buildRustArm64 = registerRustBuild(
@@ -191,7 +196,7 @@ android {
 
     defaultConfig {
         applicationId = "com.katcodes420.katzbrowser"
-        minSdk = 22
+        minSdk = 26
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"

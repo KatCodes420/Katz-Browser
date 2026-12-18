@@ -1,6 +1,6 @@
-# Android NDK linkers. API 21 is the 64-bit Android minimum.
+# Android NDK linkers. CPAL's AAudio backend requires Android API 26.
 [target.aarch64-linux-android]
-linker = "aarch64-linux-android21-clang"
+linker = "aarch64-linux-android26-clang"
 
 [target.x86_64-linux-android]
-linker = "x86_64-linux-android21-clang"
+linker = "x86_64-linux-android26-clang"

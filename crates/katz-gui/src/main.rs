@@ -1,12 +1,45 @@
-use std::{error::Error, io};
+use std::{error::Error, io, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let address = std::env::args().nth(1).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Usage: cargo run -p katz-gui -- https://example.com",
-        )
-    })?;
+    let mut args = std::env::args().skip(1);
+    let mut address: Option<String> = None;
+    let mut video_path: Option<PathBuf> = None;
 
-    katz_gui::run_desktop(&address)
+    while let Some(argument) = args.next() {
+        if argument == "--video" {
+            if video_path.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--video may only be specified once",
+                )
+                .into());
+            }
+
+            let path = args.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--video requires a file path")
+            })?;
+
+            video_path = Some(PathBuf::from(path));
+        } else if argument.starts_with('-') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unknown option: {argument}"),
+            )
+            .into());
+        } else if address.replace(argument).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Only one page URL may be supplied",
+            )
+            .into());
+        }
+    }
+
+    // A macOS .app launched from Finder receives no URL arguments.
+    let address = address.unwrap_or_else(|| "https://example.com".to_owned());
+
+    match video_path {
+        Some(path) => katz_gui::run_desktop_with_video(&address, &path),
+        None => katz_gui::run_desktop(&address),
+    }
 }
