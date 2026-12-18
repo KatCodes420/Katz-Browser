@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --licenses < <(yes) >/dev/null
           sdkmanager \
             "platforms;android-37" \
             "build-tools;37.0.0" \
