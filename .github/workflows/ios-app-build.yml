@@ -71,6 +71,40 @@ jobs:
           SIM_APP="$RUNNER_TEMP/KatzBrowser-Simulator/Build/Products/Debug-iphonesimulator/KatzBrowser.app"
           test -d "$SIM_APP"
 
+      - name: Launch Katz Browser in iOS Simulator
+        run: |
+          set -euo pipefail
+
+          SIM_APP="$RUNNER_TEMP/KatzBrowser-Simulator/Build/Products/Debug-iphonesimulator/KatzBrowser.app"
+
+          DEVICE_ID="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin).get("devices", {})
+          for runtime_devices in devices.values():
+              for device in runtime_devices:
+                  if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
+                      print(device["udid"])
+                      raise SystemExit(0)
+          raise SystemExit("No available iPhone simulator found")
+          ')"
+
+          echo "Selected iPhone simulator: $DEVICE_ID"
+
+          xcrun simctl boot "$DEVICE_ID"
+          xcrun simctl bootstatus "$DEVICE_ID" -b
+          xcrun simctl install "$DEVICE_ID" "$SIM_APP"
+
+          xcrun simctl launch "$DEVICE_ID" com.katcodes420.katzbrowser
+
+          sleep 5
+
+          xcrun simctl io "$DEVICE_ID" screenshot \
+            "$RUNNER_TEMP/KatzBrowser-iOS-Simulator-SmokeTest.png"
+
+          test -s "$RUNNER_TEMP/KatzBrowser-iOS-Simulator-SmokeTest.png"
+
+          echo "Katz Browser simulator launch test completed."
+
       - name: Archive unsigned iOS device application
         run: |
           set -euo pipefail
@@ -123,7 +157,9 @@ jobs:
 
           cd "$RUNNER_TEMP/ios-artifacts"
 
-          shasum -a 256 *.zip > SHA256SUMS-IOS
+          cp "$RUNNER_TEMP/KatzBrowser-iOS-Simulator-SmokeTest.png" \
+            "$RUNNER_TEMP/ios-artifacts/KatzBrowser-iOS-Simulator-SmokeTest.png"
+          shasum -a 256 *.zip *.png > SHA256SUMS-IOS
 
       - name: Upload iOS application artifacts
         uses: actions/upload-artifact@v4
@@ -132,6 +168,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ios-artifacts/KatzBrowser-iOS-unsigned.xcarchive.zip
             ${{ runner.temp }}/ios-artifacts/KatzBrowser-iOS-Simulator.app.zip
+            ${{ runner.temp }}/ios-artifacts/KatzBrowser-iOS-Simulator-SmokeTest.png
             ${{ runner.temp }}/ios-artifacts/SHA256SUMS-IOS
           if-no-files-found: error
           retention-days: 30
