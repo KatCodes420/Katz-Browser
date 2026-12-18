@@ -1240,6 +1240,7 @@ impl KatzBrowserSession {
 
             if !media_type.eq_ignore_ascii_case("image/png")
                 && !media_type.eq_ignore_ascii_case("image/jpeg")
+                && !media_type.eq_ignore_ascii_case("image/webp")
             {
                 report.failed += 1;
                 report.errors.push(format!(
@@ -3000,6 +3001,122 @@ mod external_stylesheet_loading_tests {
                 .any(|usage| usage.family == "Recent Fallback"),
             "a later face use must not inherit another face's elapsed timer"
         );
+    }
+
+    #[test]
+    fn browser_fetches_decodes_and_exposes_webp_images_for_rendering() {
+        use image::{ExtendedColorType, ImageEncoder};
+
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .write_image(&[12, 34, 56, 128], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/tiny.webp"></body></html>"#,
+                            ),
+                            "/tiny.webp" => respond_bytes(&mut stream, "image/webp", &webp),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("WebP image element should exist")
+        };
+
+        session
+            .layout(LayoutOptions::new(200.0))
+            .expect("initial WebP page layout should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for WebP image completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert!(report.reflowed);
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("WebP completion should queue an updated layout");
+
+        let (width, height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the WebP image");
+
+        assert_eq!(width, 1.0);
+        assert_eq!(height, 1.0);
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded WebP bitmap should be exposed to rendering");
+
+        assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
+        assert_eq!(bitmap.pixel_at(0, 0), Some([12, 34, 56, 128]));
+
+        let requests = server.join().expect("WebP test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/tiny.webp".to_owned()));
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl fmt::Display for ImageDecodeError {
                 write!(f, "encoded image exceeds the {limit}-byte limit")
             }
             Self::UnsupportedFormat => {
-                write!(f, "only PNG and JPEG images are supported")
+                write!(f, "only PNG, JPEG, and WebP images are supported")
             }
             Self::InvalidDimensions => {
                 write!(f, "image dimensions must be nonzero")
@@ -106,7 +106,7 @@ fn validate_dimensions(width: u32, height: u32) -> Result<u64, ImageDecodeError>
     Ok(pixel_count)
 }
 
-/// Decode PNG or JPEG bytes into a bounded RGBA8 bitmap.
+/// Decode PNG, JPEG, or WebP bytes into a bounded RGBA8 bitmap.
 ///
 /// Format is detected from the encoded bytes rather than the filename or
 /// response Content-Type. Dimensions are checked before full decoding.
@@ -126,7 +126,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<ImageBitmap, ImageDecodeError> {
         .map_err(|error| ImageDecodeError::Decode(error.to_string()))?;
 
     match reader.format() {
-        Some(ImageFormat::Png | ImageFormat::Jpeg) => {}
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP) => {}
         _ => return Err(ImageDecodeError::UnsupportedFormat),
     }
 
@@ -219,6 +219,26 @@ mod tests {
         assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
         assert_eq!(bitmap.rgba_bytes().len(), 4);
         assert_eq!(bitmap.pixel_at(0, 0).unwrap()[3], 255);
+    }
+
+    fn make_webp() -> Vec<u8> {
+        let mut bytes = Vec::new();
+
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .write_image(&[12, 34, 56, 128], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+
+        bytes
+    }
+
+    #[test]
+    fn decodes_lossless_webp_and_preserves_alpha() {
+        let encoded = make_webp();
+        let bitmap = decode_image(&encoded).unwrap();
+
+        assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
+        assert_eq!(bitmap.pixel_at(0, 0), Some([12, 34, 56, 128]));
+        assert_eq!(bitmap.rgba_bytes().len(), 4);
     }
 
     #[test]
