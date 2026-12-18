@@ -593,6 +593,151 @@ mod tests {
     }
 
     #[test]
+    fn svg_text_length_supports_spacing_and_spacing_and_glyph_scaling() {
+        let render = |text: &str, text_length: Option<u32>, adjust: &str| {
+            let length_attribute = text_length
+                .map(|length| format!("textLength=\"{length}\""))
+                .unwrap_or_default();
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="280" height="100" viewBox="0 0 280 100">
+                    <text x="12" y="68"
+                          font-family="DejaVu Sans"
+                          font-size="36"
+                          fill="#000000"
+                          lengthAdjust="{adjust}"
+                          {length_attribute}>{text}</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let natural = render("Katz", None, "spacing");
+        let spacing = render("Katz", Some(190), "spacing");
+        let spacing_and_glyphs = render("Katz", Some(190), "spacingAndGlyphs");
+
+        let natural_bounds =
+            svg_visible_bounds(&natural, 0..280, 0..100).expect("natural text should render");
+        let spacing_bounds = svg_visible_bounds(&spacing, 0..280, 0..100)
+            .expect("spacing-adjusted text should render");
+        let glyph_bounds = svg_visible_bounds(&spacing_and_glyphs, 0..280, 0..100)
+            .expect("spacing-and-glyphs text should render");
+
+        let width = |bounds: (u32, u32, u32, u32)| bounds.2 - bounds.0;
+
+        assert!(
+            width(spacing_bounds) > width(natural_bounds) + 45,
+            "textLength with spacing should increase text advance: {natural_bounds:?} vs {spacing_bounds:?}"
+        );
+        assert!(
+            width(glyph_bounds) > width(natural_bounds) + 45,
+            "textLength with spacingAndGlyphs should increase rendered width: {natural_bounds:?} vs {glyph_bounds:?}"
+        );
+
+        let normal_glyph = render("M", None, "spacing");
+        let scaled_glyph = render("M", Some(150), "spacingAndGlyphs");
+        let normal_glyph_bounds = svg_visible_bounds(&normal_glyph, 0..280, 0..100)
+            .expect("unadjusted single glyph should render");
+        let scaled_glyph_bounds = svg_visible_bounds(&scaled_glyph, 0..280, 0..100)
+            .expect("scaled single glyph should render");
+
+        assert!(
+            width(scaled_glyph_bounds) > width(normal_glyph_bounds) * 2,
+            "spacingAndGlyphs should scale a single glyph, while spacing alone cannot: {normal_glyph_bounds:?} vs {scaled_glyph_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn svg_tspan_coordinate_lists_and_nested_positions_are_applied() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="320" height="145" viewBox="0 0 320 145">
+                <text font-family="DejaVu Sans" font-size="26" fill="#000000">
+                    <tspan x="12 112 212" y="40">ABC</tspan>
+                    <tspan x="12 70 128" y="100">DEF<tspan x="230">G</tspan>H</tspan>
+                </text>
+            </svg>
+        "##;
+
+        let bitmap = decode_image(svg).unwrap();
+
+        let first = svg_visible_bounds(&bitmap, 0..75, 0..55)
+            .expect("first character coordinate should render");
+        let second = svg_visible_bounds(&bitmap, 85..175, 0..55)
+            .expect("second character coordinate should render");
+        let third = svg_visible_bounds(&bitmap, 185..280, 0..55)
+            .expect("third character coordinate should render");
+
+        assert!(
+            second.0 > first.0 + 50 && third.0 > second.0 + 50,
+            "the x coordinate list should position successive characters independently: {first:?}, {second:?}, {third:?}"
+        );
+
+        let nested_first = svg_visible_bounds(&bitmap, 0..65, 55..145)
+            .expect("first nested tspan character should render");
+        let nested_second = svg_visible_bounds(&bitmap, 60..120, 55..145)
+            .expect("second nested tspan character should render");
+        let nested_third = svg_visible_bounds(&bitmap, 120..190, 55..145)
+            .expect("third nested tspan character should render");
+        let nested_override = svg_visible_bounds(&bitmap, 210..320, 55..145)
+            .expect("nested tspan x override should render");
+
+        assert!(
+            nested_first.0 < nested_second.0 && nested_second.0 < nested_third.0,
+            "the parent tspan coordinate list should position D, E, and F: {nested_first:?}, {nested_second:?}, {nested_third:?}"
+        );
+        assert!(
+            nested_override.0 >= 210,
+            "the nested tspan x coordinate should override the next character position: {nested_override:?}"
+        );
+    }
+
+    #[test]
+    fn svg_tspan_rotate_list_rotates_each_character() {
+        let render = |rotate: Option<&str>| {
+            let rotate_attribute = rotate
+                .map(|value| format!("rotate=\"{value}\""))
+                .unwrap_or_default();
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="320" height="180" viewBox="0 0 320 180">
+                    <text x="80" y="112"
+                          font-family="DejaVu Sans"
+                          font-size="42"
+                          fill="#000000"
+                          {rotate_attribute}>MMMM</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let normal = render(None);
+        let rotated = render(Some("45"));
+
+        let normal_bounds =
+            svg_visible_bounds(&normal, 0..320, 0..180).expect("normal text should render");
+        let rotated_bounds =
+            svg_visible_bounds(&rotated, 0..320, 0..180).expect("rotated text should render");
+
+        let normal_height = normal_bounds.3 - normal_bounds.1;
+        let rotated_height = rotated_bounds.3 - rotated_bounds.1;
+
+        assert_ne!(
+            normal.rgba_bytes(),
+            rotated.rgba_bytes(),
+            "a 45-degree rotation list should change the rendered glyph pixels"
+        );
+        assert!(
+            rotated_height > normal_height + 8,
+            "rotating each glyph should increase the visible vertical extent: {normal_bounds:?} vs {rotated_bounds:?}"
+        );
+    }
+
+    #[test]
     fn svg_text_selects_bold_italic_and_bold_italic_font_faces() {
         let render = |weight: &str, style: &str| {
             let svg = format!(

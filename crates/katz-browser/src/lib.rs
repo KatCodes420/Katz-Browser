@@ -3370,6 +3370,181 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
+    fn svg_text_length_and_advanced_tspans_survive_browser_image_loading() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="420" height="310" viewBox="0 0 420 310">
+                <text x="12" y="40" font-family="DejaVu Sans"
+                      font-size="28" fill="#000000"
+                      textLength="210" lengthAdjust="spacing">Katz</text>
+                <text x="12" y="90" font-family="DejaVu Sans"
+                      font-size="28" fill="#000000"
+                      textLength="210" lengthAdjust="spacingAndGlyphs">Katz</text>
+
+                <text font-family="DejaVu Sans" font-size="26" fill="#000000">
+                    <tspan x="12 112 212" y="145">ABC</tspan>
+                    <tspan x="12 70 128" y="205">DEF<tspan x="250">G</tspan>H</tspan>
+                </text>
+
+                <text x="80" y="285" font-family="DejaVu Sans"
+                      font-size="36" fill="#000000" rotate="45">MMMM</text>
+            </svg>
+        "##;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/text-length.svg"></body></html>"#,
+                            ),
+                            "/text-length.svg" => respond_bytes(&mut stream, "image/svg+xml", svg),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("SVG text length test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("SVG image element should exist")
+        };
+
+        session
+            .layout(LayoutOptions::new(440.0))
+            .expect("initial SVG text length page layout should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for SVG text length image completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert!(report.reflowed);
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("SVG completion should queue an updated layout");
+        let (width, height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the SVG image");
+
+        assert_eq!(width, 420.0);
+        assert_eq!(height, 310.0);
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded SVG text length bitmap should be exposed to rendering");
+
+        assert_eq!((bitmap.width(), bitmap.height()), (420, 310));
+
+        let bounds = |x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+            let mut result: Option<(u32, u32, u32, u32)> = None;
+
+            for y in y_range {
+                for x in x_range.clone() {
+                    let index = ((y * bitmap.width() + x) * 4) as usize;
+                    if bitmap.rgba_bytes()[index + 3] == 0 {
+                        continue;
+                    }
+
+                    result = Some(match result {
+                        Some((min_x, min_y, max_x, max_y)) => {
+                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                        }
+                        None => (x, y, x, y),
+                    });
+                }
+            }
+
+            result
+        };
+
+        let spacing = bounds(0..300, 0..58)
+            .expect("spacing-adjusted text should render in the browser image");
+        let scaled = bounds(0..300, 58..108)
+            .expect("spacing-and-glyphs text should render in the browser image");
+
+        assert!(
+            spacing.2 - spacing.0 > 100,
+            "textLength spacing should expand browser-rendered text: {spacing:?}"
+        );
+        assert!(
+            scaled.2 - scaled.0 > 100,
+            "textLength spacingAndGlyphs should expand browser-rendered text: {scaled:?}"
+        );
+
+        bounds(0..75, 108..165)
+            .expect("first individually positioned tspan character should render");
+        bounds(85..175, 108..165)
+            .expect("second individually positioned tspan character should render");
+        bounds(185..280, 108..165)
+            .expect("third individually positioned tspan character should render");
+
+        bounds(210..420, 165..240).expect("nested tspan coordinate override should render");
+        bounds(0..420, 235..310).expect("per-character rotated text should render");
+
+        let requests = server
+            .join()
+            .expect("SVG text length test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/text-length.svg".to_owned()));
+    }
+
+    #[test]
     fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"
