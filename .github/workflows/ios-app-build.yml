@@ -99,7 +99,7 @@ jobs:
             -c "Print :CFBundleIdentifier" \
             "$APP/Info.plist"
 
-          lipo -verify_arch arm64 "$APP/KatzBrowser"
+          lipo "$APP/KatzBrowser" -verify_arch arm64
 
           test -s "$APP/DejaVu-COPYRIGHT.txt"
 
