@@ -738,6 +738,105 @@ mod tests {
     }
 
     #[test]
+    fn svg_vertical_writing_mode_positions_text_in_a_vertical_column() {
+        let render = |writing_mode: Option<&str>| {
+            let mode_attribute = writing_mode
+                .map(|value| format!("writing-mode=\"{value}\""))
+                .unwrap_or_default();
+
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="260" height="180" viewBox="0 0 260 180">
+                    <text x="120" y="24"
+                          font-family="DejaVu Sans"
+                          font-size="30"
+                          fill="#000000"
+                          {mode_attribute}>KATZ</text>
+                </svg>
+                "##
+            );
+
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let horizontal = render(None);
+        let vertical = render(Some("tb"));
+
+        let horizontal_bounds =
+            svg_visible_bounds(&horizontal, 0..260, 0..180).expect("horizontal text should render");
+        let vertical_bounds =
+            svg_visible_bounds(&vertical, 0..260, 0..180).expect("vertical text should render");
+
+        let width = |bounds: (u32, u32, u32, u32)| bounds.2 - bounds.0;
+        let height = |bounds: (u32, u32, u32, u32)| bounds.3 - bounds.1;
+
+        assert!(
+            width(horizontal_bounds) > height(horizontal_bounds) * 2,
+            "left-to-right text should occupy a horizontal region: {horizontal_bounds:?}"
+        );
+        assert!(
+            height(vertical_bounds) > width(vertical_bounds) * 2,
+            "top-to-bottom writing should occupy a vertical column: {vertical_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn svg_dominant_and_alignment_baselines_change_horizontal_text_position() {
+        let render = |baseline_attribute: &str, value: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="240" height="110" viewBox="0 0 240 110">
+                    <text x="12" y="68"
+                          font-family="DejaVu Sans"
+                          font-size="34"
+                          fill="#000000"
+                          {baseline_attribute}="{value}">Katz</text>
+                </svg>
+                "##
+            );
+
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let alphabetic_dominant = render("dominant-baseline", "alphabetic");
+        let hanging_dominant = render("dominant-baseline", "hanging");
+        let alphabetic_alignment = render("alignment-baseline", "alphabetic");
+        let central_alignment = render("alignment-baseline", "central");
+
+        let bounds = |bitmap: &ImageBitmap| {
+            svg_visible_bounds(bitmap, 0..240, 0..110)
+                .expect("baseline-positioned text should render")
+        };
+
+        let alphabetic_dominant_bounds = bounds(&alphabetic_dominant);
+        let hanging_dominant_bounds = bounds(&hanging_dominant);
+        let alphabetic_alignment_bounds = bounds(&alphabetic_alignment);
+        let central_alignment_bounds = bounds(&central_alignment);
+
+        assert_ne!(
+            alphabetic_dominant.rgba_bytes(),
+            hanging_dominant.rgba_bytes(),
+            "hanging dominant-baseline should change glyph placement"
+        );
+        assert_ne!(
+            alphabetic_alignment.rgba_bytes(),
+            central_alignment.rgba_bytes(),
+            "central alignment-baseline should change glyph placement"
+        );
+
+        assert_ne!(
+            alphabetic_dominant_bounds.1, hanging_dominant_bounds.1,
+            "hanging dominant-baseline should shift the rendered top edge: {alphabetic_dominant_bounds:?} vs {hanging_dominant_bounds:?}"
+        );
+        assert_ne!(
+            alphabetic_alignment_bounds.1, central_alignment_bounds.1,
+            "central alignment-baseline should shift the rendered top edge: {alphabetic_alignment_bounds:?} vs {central_alignment_bounds:?}"
+        );
+    }
+
+    #[test]
     fn svg_text_selects_bold_italic_and_bold_italic_font_faces() {
         let render = |weight: &str, style: &str| {
             let svg = format!(

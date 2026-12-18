@@ -3545,6 +3545,189 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
+    fn svg_vertical_writing_and_baselines_survive_browser_image_loading() {
+        let svg = br##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 width="400" height="230" viewBox="0 0 400 230">
+                <text x="85" y="10" writing-mode="tb"
+                      font-family="DejaVu Sans" font-size="24"
+                      fill="#000000">VERTICAL</text>
+
+                <text x="150" y="80" dominant-baseline="alphabetic"
+                      font-family="DejaVu Sans" font-size="24"
+                      fill="#000000">BASE</text>
+                <text x="275" y="80" dominant-baseline="hanging"
+                      font-family="DejaVu Sans" font-size="24"
+                      fill="#000000">BASE</text>
+
+                <text x="150" y="165" alignment-baseline="alphabetic"
+                      font-family="DejaVu Sans" font-size="24"
+                      fill="#000000">ALIGN</text>
+                <text x="275" y="165" alignment-baseline="central"
+                      font-family="DejaVu Sans" font-size="24"
+                      fill="#000000">ALIGN</text>
+            </svg>
+        "##;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><html><body><img id="image" src="/vertical-text.svg"></body></html>"#,
+                            ),
+                            "/vertical-text.svg" => {
+                                respond_bytes(&mut stream, "image/svg+xml", svg)
+                            }
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("SVG vertical text test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let image_node = {
+            let document = session.runtime().unwrap().document();
+            find_id(&document, document.root(), "image").expect("SVG image element should exist")
+        };
+
+        session
+            .layout(LayoutOptions::new(420.0))
+            .expect("initial vertical SVG page layout should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = loop {
+            let report = session.process_async_image_completions();
+            if report.completed > 0 {
+                break report;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for vertical SVG image completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert!(report.reflowed);
+
+        let reflowed = session
+            .take_reflowed_layout()
+            .expect("SVG completion should queue an updated layout");
+
+        let (width, height) = reflowed
+            .layout
+            .boxes()
+            .into_iter()
+            .find(|layout_box| layout_box.node_id == image_node)
+            .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
+            .expect("reflowed layout should contain the SVG image");
+
+        assert_eq!(width, 400.0);
+        assert_eq!(height, 230.0);
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded vertical SVG bitmap should be exposed to rendering");
+
+        assert_eq!((bitmap.width(), bitmap.height()), (400, 230));
+
+        let bounds = |x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+            let mut result: Option<(u32, u32, u32, u32)> = None;
+
+            for y in y_range {
+                for x in x_range.clone() {
+                    let index = ((y * bitmap.width() + x) * 4) as usize;
+                    if bitmap.rgba_bytes()[index + 3] == 0 {
+                        continue;
+                    }
+
+                    result = Some(match result {
+                        Some((min_x, min_y, max_x, max_y)) => {
+                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                        }
+                        None => (x, y, x, y),
+                    });
+                }
+            }
+
+            result
+        };
+
+        let vertical =
+            bounds(50..135, 0..150).expect("vertical writing should render a column of glyphs");
+
+        assert!(
+            vertical.3 - vertical.1 > (vertical.2 - vertical.0) * 2,
+            "browser-rendered vertical writing should occupy a tall, narrow region: {vertical:?}"
+        );
+
+        let alphabetic_dominant =
+            bounds(140..245, 35..110).expect("alphabetic dominant-baseline text should render");
+        let hanging_dominant =
+            bounds(260..370, 35..110).expect("hanging dominant-baseline text should render");
+        let alphabetic_alignment =
+            bounds(140..245, 120..205).expect("alphabetic alignment-baseline text should render");
+        let central_alignment =
+            bounds(260..370, 120..205).expect("central alignment-baseline text should render");
+
+        assert_ne!(
+            alphabetic_dominant.1, hanging_dominant.1,
+            "dominant-baseline should affect browser-rendered glyph position: {alphabetic_dominant:?} vs {hanging_dominant:?}"
+        );
+        assert_ne!(
+            alphabetic_alignment.1, central_alignment.1,
+            "alignment-baseline should affect browser-rendered glyph position: {alphabetic_alignment:?} vs {central_alignment:?}"
+        );
+
+        let requests = server
+            .join()
+            .expect("SVG vertical text test HTTP server panicked");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/vertical-text.svg".to_owned()));
+    }
+
+    #[test]
     fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"
