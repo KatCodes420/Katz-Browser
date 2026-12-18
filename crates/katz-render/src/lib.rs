@@ -706,13 +706,7 @@ mod tests {
     use katz_layout::{LayoutOptions, layout_document};
 
     fn system_test_font() -> Option<Vec<u8>> {
-        let candidates = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-        ];
-
-        candidates.iter().find_map(|path| std::fs::read(path).ok())
+        Some(include_bytes!("../../katz-image/assets/DejaVuSans.ttf").to_vec())
     }
 
     #[test]
