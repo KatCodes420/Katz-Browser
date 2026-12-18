@@ -123,6 +123,9 @@ fn decode_svg(bytes: &[u8]) -> Result<ImageBitmap, ImageDecodeError> {
     // font resources referenced by the SVG.
     let font_db = options.fontdb_mut();
     font_db.load_font_data(include_bytes!("../assets/DejaVuSans.ttf").to_vec());
+    font_db.load_font_data(include_bytes!("../assets/DejaVuSans-Bold.ttf").to_vec());
+    font_db.load_font_data(include_bytes!("../assets/DejaVuSans-Oblique.ttf").to_vec());
+    font_db.load_font_data(include_bytes!("../assets/DejaVuSans-BoldOblique.ttf").to_vec());
     font_db.set_sans_serif_family("DejaVu Sans");
     font_db.set_serif_family("DejaVu Sans");
     font_db.set_monospace_family("DejaVu Sans");
@@ -328,6 +331,70 @@ mod tests {
         assert_eq!((bitmap.width(), bitmap.height()), (1, 1));
         assert_eq!(bitmap.pixel_at(0, 0), Some([12, 34, 56, 128]));
         assert_eq!(bitmap.rgba_bytes().len(), 4);
+    }
+
+    #[test]
+    fn svg_text_selects_bold_italic_and_bold_italic_font_faces() {
+        let render = |weight: &str, style: &str| {
+            let svg = format!(
+                r##"
+                <svg xmlns="http://www.w3.org/2000/svg"
+                     width="200" height="64" viewBox="0 0 200 64">
+                    <text x="8" y="48"
+                          font-family="DejaVu Sans"
+                          font-size="40"
+                          font-weight="{weight}"
+                          font-style="{style}"
+                          fill="#000000">Katz</text>
+                </svg>
+                "##
+            );
+            decode_image(svg.as_bytes()).unwrap()
+        };
+
+        let regular = render("normal", "normal");
+        let bold = render("bold", "normal");
+        let italic = render("normal", "italic");
+        let bold_italic = render("bold", "italic");
+
+        for (name, bitmap) in [
+            ("regular", &regular),
+            ("bold", &bold),
+            ("italic", &italic),
+            ("bold italic", &bold_italic),
+        ] {
+            let visible_pixels = bitmap
+                .rgba_bytes()
+                .chunks_exact(4)
+                .filter(|pixel| pixel[3] > 0)
+                .count();
+
+            assert!(
+                visible_pixels > 100,
+                "{name} SVG text should render visible glyphs; got {visible_pixels} pixels"
+            );
+        }
+
+        assert_ne!(
+            regular.rgba_bytes(),
+            bold.rgba_bytes(),
+            "bold should select a distinct bold face"
+        );
+        assert_ne!(
+            regular.rgba_bytes(),
+            italic.rgba_bytes(),
+            "italic should select a distinct oblique face"
+        );
+        assert_ne!(
+            bold.rgba_bytes(),
+            bold_italic.rgba_bytes(),
+            "bold italic should select the combined face"
+        );
+        assert_ne!(
+            italic.rgba_bytes(),
+            bold_italic.rgba_bytes(),
+            "bold italic should differ from regular italic"
+        );
     }
 
     #[test]

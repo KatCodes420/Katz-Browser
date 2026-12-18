@@ -3008,12 +3008,22 @@ mod external_stylesheet_loading_tests {
     fn browser_fetches_decodes_and_exposes_svg_images_for_rendering() {
         let svg = br##"
             <svg xmlns="http://www.w3.org/2000/svg"
-                 width="120" height="32" viewBox="0 0 120 32">
+                 width="160" height="112" viewBox="0 0 160 112">
                 <rect x="0" y="0" width="1" height="1" fill="#ff0000"/>
                 <rect x="1" y="0" width="1" height="1"
                       fill="#0000ff" fill-opacity="0.5"/>
-                <text x="2" y="25" font-family="DejaVu Sans"
-                      font-size="22" fill="#ffffff">Katz</text>
+                <text x="4" y="24" font-family="DejaVu Sans"
+                      font-size="20" font-weight="normal"
+                      font-style="normal" fill="#ffffff">Katz</text>
+                <text x="4" y="50" font-family="DejaVu Sans"
+                      font-size="20" font-weight="bold"
+                      font-style="normal" fill="#ffffff">Katz</text>
+                <text x="4" y="76" font-family="DejaVu Sans"
+                      font-size="20" font-weight="normal"
+                      font-style="italic" fill="#ffffff">Katz</text>
+                <text x="4" y="102" font-family="DejaVu Sans"
+                      font-size="20" font-weight="bold"
+                      font-style="italic" fill="#ffffff">Katz</text>
             </svg>
         "##;
 
@@ -3107,36 +3117,59 @@ mod external_stylesheet_loading_tests {
             .map(|layout_box| (layout_box.content_box.width, layout_box.content_box.height))
             .expect("reflowed layout should contain the SVG image");
 
-        assert_eq!(width, 120.0);
-        assert_eq!(height, 32.0);
+        assert_eq!(width, 160.0);
+        assert_eq!(height, 112.0);
 
         let images = session.images_for_render();
         let bitmap = images
             .get(&image_node.index())
             .expect("decoded SVG bitmap should be exposed to rendering");
 
-        assert_eq!((bitmap.width(), bitmap.height()), (120, 32));
+        assert_eq!((bitmap.width(), bitmap.height()), (160, 112));
         assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
         assert_eq!(bitmap.pixel_at(1, 0), Some([0, 0, 255, 128]));
 
-        let visible_text_pixels = bitmap
-            .rgba_bytes()
-            .chunks_exact(4)
-            .enumerate()
-            .filter(|(index, pixel)| index % 120 >= 3 && pixel[3] > 0)
-            .count();
+        let glyph_region = |top: u32, bottom: u32| {
+            let mut pixels = Vec::new();
+            for y in top..bottom {
+                let start = ((y * 160 + 3) * 4) as usize;
+                let end = ((y * 160 + 130) * 4) as usize;
+                pixels.extend_from_slice(&bitmap.rgba_bytes()[start..end]);
+            }
+            pixels
+        };
 
-        assert!(
-            visible_text_pixels > 50,
-            "browser-decoded SVG should contain visible text glyphs, got {visible_text_pixels}"
+        let regular = glyph_region(0, 27);
+        let bold = glyph_region(27, 53);
+        let italic = glyph_region(53, 79);
+        let bold_italic = glyph_region(79, 106);
+
+        for (name, pixels) in [
+            ("regular", &regular),
+            ("bold", &bold),
+            ("italic", &italic),
+            ("bold italic", &bold_italic),
+        ] {
+            let visible = pixels.chunks_exact(4).filter(|pixel| pixel[3] > 0).count();
+
+            assert!(
+                visible > 40,
+                "browser SVG {name} text should have visible glyph pixels, got {visible}"
+            );
+        }
+
+        assert_ne!(regular, bold, "browser should render a distinct bold face");
+        assert_ne!(
+            regular, italic,
+            "browser should render a distinct italic face"
         );
-
-        assert!(
-            bitmap
-                .rgba_bytes()
-                .chunks_exact(4)
-                .any(|pixel| pixel == [255, 255, 255, 255]),
-            "opaque white SVG text pixels should be present"
+        assert_ne!(
+            bold, bold_italic,
+            "browser should render bold italic distinctly"
+        );
+        assert_ne!(
+            italic, bold_italic,
+            "browser should render italic variants distinctly"
         );
 
         let requests = server.join().expect("SVG test HTTP server panicked");
