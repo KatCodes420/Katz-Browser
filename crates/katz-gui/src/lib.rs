@@ -27,7 +27,6 @@ use katz_render::{RenderOptions, Renderer, ScrollOffset};
 use softbuffer::{Context, Surface};
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
     keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
@@ -4940,9 +4939,12 @@ impl ApplicationHandler<()> for KatzGui {
             return;
         }
 
-        let attributes = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(1024.0, 768.0));
+        let attributes = Window::default_attributes().with_title(self.title.clone());
+
+        // Desktop windows get a convenient starting size. On iOS, leave
+        // the size unset so Winit uses the device's full screen bounds.
+        #[cfg(not(target_os = "ios"))]
+        let attributes = attributes.with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
 
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Rc::new(window),
