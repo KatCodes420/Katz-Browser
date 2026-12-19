@@ -7,7 +7,7 @@
 //! owner thread when it wants completed async scripts to execute.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     rc::Rc,
@@ -39,6 +39,12 @@ use katz_layout::{
 };
 use katz_net::{BinaryResourceFetchResponse, KatzNetworkLoader};
 use url::Url;
+
+/// Maximum size of a downloaded WebM media resource (64 MiB).
+pub const MAX_MEDIA_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Initially permit one in-flight media download per browser session.
+const MAX_PENDING_MEDIA_REQUESTS: usize = 1;
 
 /// Errors produced while navigating or operating a browser session.
 #[derive(Debug)]
@@ -299,6 +305,35 @@ struct ImageResourceCompletion {
     generation: u64,
     key: ImageCacheKey,
     reserved_bytes: usize,
+    result: Result<BinaryResourceFetchResponse, ScriptResourceError>,
+}
+
+/// A successfully fetched WebM media resource.
+#[derive(Debug)]
+pub struct MediaResource {
+    /// Identifier returned by request_media_resource().
+    pub request_id: u64,
+    /// Final resource URL after redirects.
+    pub final_url: String,
+    /// Response Content-Type.
+    pub content_type: String,
+    /// Owned response bytes, ready to transfer to a decoder.
+    pub body: Vec<u8>,
+}
+
+/// Results drained from the asynchronous media-resource queue.
+#[derive(Debug, Default)]
+pub struct MediaResourceCompletionReport {
+    pub completed: usize,
+    pub failed: usize,
+    pub stale: usize,
+    pub resources: Vec<MediaResource>,
+    pub errors: Vec<String>,
+}
+
+struct MediaResourceCompletion {
+    generation: u64,
+    request_id: u64,
     result: Result<BinaryResourceFetchResponse, ScriptResourceError>,
 }
 
@@ -586,6 +621,10 @@ pub struct KatzBrowserSession {
     image_cache: RefCell<ImageCache>,
     image_completion_tx: Sender<ImageResourceCompletion>,
     image_completion_rx: RefCell<Receiver<ImageResourceCompletion>>,
+    media_completion_tx: Sender<MediaResourceCompletion>,
+    media_completion_rx: RefCell<Receiver<MediaResourceCompletion>>,
+    pending_media: RefCell<HashMap<u64, u64>>,
+    next_media_request_id: Cell<u64>,
     pending_images: RefCell<HashSet<PendingImageKey>>,
     image_page_budget: RefCell<ImagePageBudget>,
     image_node_keys: RefCell<HashMap<NodeId, ImageCacheKey>>,
@@ -611,6 +650,7 @@ impl KatzBrowserSession {
     pub fn with_network_loader(network: KatzNetworkLoader) -> Self {
         let (font_completion_tx, font_completion_rx) = mpsc::channel();
         let (image_completion_tx, image_completion_rx) = mpsc::channel();
+        let (media_completion_tx, media_completion_rx) = mpsc::channel();
 
         Self {
             engine: KatzEngine::new(),
@@ -625,6 +665,10 @@ impl KatzBrowserSession {
             image_cache: RefCell::new(ImageCache::default()),
             image_completion_tx,
             image_completion_rx: RefCell::new(image_completion_rx),
+            media_completion_tx,
+            media_completion_rx: RefCell::new(media_completion_rx),
+            pending_media: RefCell::new(HashMap::new()),
+            next_media_request_id: Cell::new(1),
             pending_images: RefCell::new(HashSet::new()),
             image_page_budget: RefCell::new(ImagePageBudget::default()),
             image_node_keys: RefCell::new(HashMap::new()),
@@ -1173,6 +1217,180 @@ impl KatzBrowserSession {
                         .push(format!("layout reflow failed: {error:?}"));
                 }
             }
+        }
+
+        report
+    }
+
+    /// Fetch a WebM media resource asynchronously for the active document.
+    ///
+    /// The request uses the session's existing network loader, redirect and
+    /// HTTPS policies, and its same-origin cookie context. The first version
+    /// accepts only HTTP(S) URLs and buffers at most 64 MiB.
+    ///
+    /// The response is delivered by process_async_media_completions() on the
+    /// browser-session owner thread. Network workers never mutate the session.
+    pub fn request_media_resource(&self, src: &str) -> Result<u64, String> {
+        let src = src.trim();
+        if src.is_empty() {
+            return Err("The media URL is empty.".to_owned());
+        }
+
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "Cannot fetch media before a document is loaded.".to_owned())?;
+
+        let document_url = self
+            .current_url
+            .as_deref()
+            .and_then(|value| Url::parse(value).ok())
+            .ok_or_else(|| "The active document URL is unavailable.".to_owned())?;
+
+        let document = runtime.document();
+        let base_url = document_base_url(&document, &document_url);
+
+        let mut media_url = base_url
+            .join(src)
+            .map_err(|error| format!("Invalid media URL: {error}"))?;
+
+        if !matches!(media_url.scheme(), "http" | "https") {
+            return Err(format!(
+                "Unsupported media URL scheme: {}",
+                media_url.scheme()
+            ));
+        }
+
+        media_url.set_fragment(None);
+
+        if self.pending_media.borrow().len() >= MAX_PENDING_MEDIA_REQUESTS {
+            return Err("A media resource request is already in progress.".to_owned());
+        }
+
+        let request_id = self.next_media_request_id.get();
+        let next_request_id = request_id
+            .checked_add(1)
+            .ok_or_else(|| "Media request ID space exhausted.".to_owned())?;
+
+        let request = ScriptResourceRequest {
+            src: media_url.as_str().to_owned(),
+            origin: document_url.origin().ascii_serialization(),
+            base_url: None,
+            max_bytes: MAX_MEDIA_RESOURCE_BYTES,
+        };
+
+        // Native media playback uses No-CORS semantics by default. Credentials
+        // are sent only for same-origin requests.
+        let options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+        };
+
+        let generation = self.page_generation;
+        let completion_tx = self.media_completion_tx.clone();
+
+        self.pending_media
+            .borrow_mut()
+            .insert(request_id, generation);
+        self.next_media_request_id.set(next_request_id);
+
+        match self.network.start_load_binary_resource(
+            &request,
+            &options,
+            Box::new(move |result| {
+                let _ = completion_tx.send(MediaResourceCompletion {
+                    generation,
+                    request_id,
+                    result,
+                });
+            }),
+        ) {
+            Ok(()) => Ok(request_id),
+            Err(error) => {
+                self.pending_media.borrow_mut().remove(&request_id);
+                Err(format!("Could not schedule media request: {error:?}"))
+            }
+        }
+    }
+
+    /// Drain media downloads on the browser-session owner thread.
+    ///
+    /// Results from previous document generations are discarded. Only
+    /// video/webm responses are accepted by this initial VP9 playback path.
+    pub fn process_async_media_completions(&self) -> MediaResourceCompletionReport {
+        let mut report = MediaResourceCompletionReport::default();
+
+        loop {
+            let completion = match self.media_completion_rx.borrow().try_recv() {
+                Ok(completion) => completion,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+
+            report.completed += 1;
+
+            let pending_generation = self
+                .pending_media
+                .borrow_mut()
+                .remove(&completion.request_id);
+
+            if pending_generation != Some(completion.generation)
+                || completion.generation != self.page_generation
+            {
+                report.stale += 1;
+                continue;
+            }
+
+            let fetched = match completion.result {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    report.failed += 1;
+                    report
+                        .errors
+                        .push(format!("Media request failed: {error:?}"));
+                    continue;
+                }
+            };
+
+            if fetched.response.body.len() > MAX_MEDIA_RESOURCE_BYTES {
+                report.failed += 1;
+                report.errors.push(format!(
+                    "Media response exceeded the {}-byte limit.",
+                    MAX_MEDIA_RESOURCE_BYTES
+                ));
+                continue;
+            }
+
+            let media_type = fetched
+                .response
+                .content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim();
+
+            if !media_type.eq_ignore_ascii_case("video/webm") {
+                report.failed += 1;
+                report.errors.push(format!(
+                    "Unsupported media Content-Type: {}",
+                    fetched.response.content_type
+                ));
+                continue;
+            }
+
+            let Some(final_url) = fetched.response.final_url else {
+                report.failed += 1;
+                report
+                    .errors
+                    .push("The media response did not contain a final URL.".to_owned());
+                continue;
+            };
+
+            report.resources.push(MediaResource {
+                request_id: completion.request_id,
+                final_url,
+                content_type: fetched.response.content_type,
+                body: fetched.response.body,
+            });
         }
 
         report
@@ -2463,6 +2681,265 @@ mod tests {
         }
 
         String::from_utf8_lossy(&request).into_owned()
+    }
+
+    #[test]
+    fn fetches_webm_media_resource_asynchronously() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let reply = match path {
+                    "/index.html" => http_response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\n",
+                        "<html><body><p>Media fetch test</p></body></html>",
+                    ),
+                    "/clip.webm" => http_response(
+                        "200 OK",
+                        "Content-Type: video/webm\r\n",
+                        "webm-payload-for-network-test",
+                    ),
+                    other => panic!("Unexpected media test request path: {other}"),
+                };
+
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        let document_url = format!("http://{address}/index.html");
+        session.navigate(&document_url).unwrap();
+
+        let request_id = session
+            .request_media_resource("clip.webm")
+            .expect("media request should be scheduled");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut resource = None;
+
+        while Instant::now() < deadline {
+            let report = session.process_async_media_completions();
+
+            assert_eq!(
+                report.failed, 0,
+                "media request failed: {:?}",
+                report.errors
+            );
+
+            if let Some(completed) = report.resources.into_iter().next() {
+                resource = Some(completed);
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        server.join().unwrap();
+
+        let resource = resource.expect("media request should complete before timeout");
+        assert_eq!(resource.request_id, request_id);
+        assert_eq!(resource.content_type, "video/webm");
+        assert!(resource.final_url.ends_with("/clip.webm"));
+        assert_eq!(resource.body, b"webm-payload-for-network-test");
+    }
+
+    #[test]
+    fn rejects_non_webm_media_content_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let reply = match path {
+                    "/index.html" => http_response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\n",
+                        "<html><body>Media MIME test</body></html>",
+                    ),
+                    "/clip.webm" => http_response(
+                        "200 OK",
+                        "Content-Type: video/mp4\r\n",
+                        "not-a-webm-resource",
+                    ),
+                    other => panic!("Unexpected MIME test request path: {other}"),
+                };
+
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        session
+            .request_media_resource("clip.webm")
+            .expect("media request should be scheduled");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut final_report = None;
+
+        while Instant::now() < deadline {
+            let report = session.process_async_media_completions();
+
+            if report.completed > 0 {
+                final_report = Some(report);
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        server.join().unwrap();
+
+        let report = final_report.expect("MIME response should complete");
+        assert_eq!(report.failed, 1);
+        assert!(report.resources.is_empty());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("video/mp4")),
+            "Expected unsupported MIME error, got: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn discards_old_media_completion_after_navigation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (media_started_tx, media_started_rx) = std::sync::mpsc::channel();
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let reply = match path {
+                    "/first.html" => http_response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\n",
+                        "<html><body>First page</body></html>",
+                    ),
+                    "/old.webm" => {
+                        media_started_tx.send(()).unwrap();
+                        thread::sleep(Duration::from_millis(200));
+                        http_response("200 OK", "Content-Type: video/webm\r\n", "old-page-video")
+                    }
+                    "/second.html" => http_response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\n",
+                        "<html><body>Second page</body></html>",
+                    ),
+                    "/new.webm" => {
+                        http_response("200 OK", "Content-Type: video/webm\r\n", "new-page-video")
+                    }
+                    other => panic!("Unexpected navigation test request path: {other}"),
+                };
+
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+
+        session
+            .navigate(&format!("http://{address}/first.html"))
+            .unwrap();
+
+        session
+            .request_media_resource("old.webm")
+            .expect("old-page media request should be scheduled");
+
+        media_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server should receive old media request");
+
+        session
+            .navigate(&format!("http://{address}/second.html"))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stale_report = None;
+
+        while Instant::now() < deadline {
+            let report = session.process_async_media_completions();
+
+            if report.completed > 0 {
+                stale_report = Some(report);
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let report = stale_report.expect("old media completion should arrive");
+        assert_eq!(report.stale, 1);
+        assert!(report.resources.is_empty());
+        assert_eq!(report.failed, 0);
+
+        // Once the stale request is drained, the current page can fetch media.
+        let new_request_id = session
+            .request_media_resource("new.webm")
+            .expect("new-page media request should be accepted");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut new_resource = None;
+
+        while Instant::now() < deadline {
+            let report = session.process_async_media_completions();
+
+            assert_eq!(
+                report.failed, 0,
+                "new-page media request failed: {:?}",
+                report.errors
+            );
+
+            if let Some(resource) = report.resources.into_iter().next() {
+                new_resource = Some(resource);
+                break;
+            }
+
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        server.join().unwrap();
+
+        let resource = new_resource.expect("new-page video should complete");
+        assert_eq!(resource.request_id, new_request_id);
+        assert_eq!(resource.body, b"new-page-video");
+        assert!(resource.final_url.ends_with("/new.webm"));
     }
 
     #[test]
