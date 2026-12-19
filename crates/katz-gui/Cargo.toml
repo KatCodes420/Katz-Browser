@@ -19,6 +19,7 @@ fontdue = "0.9.5"
 softbuffer = "0.4.8"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 cpal = "0.18.2"
+rtrb = "0.4.1"
 
 [dev-dependencies]
 katz-core = { path = "../katz-core" }

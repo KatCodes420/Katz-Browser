@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rtrb::{Consumer, Producer, RingBuffer};
 
 use fontdue::{Font as UiFont, FontSettings};
 
@@ -2600,7 +2601,7 @@ struct PageInputEdit {
 
 // Prebuffer 2.5 seconds to cover WSLg's large PulseAudio callbacks.
 const AUDIO_STARTUP_BUFFER_MS: u64 = 2_500;
-const AUDIO_QUEUE_CHUNKS: usize = 2_048;
+const AUDIO_RING_BUFFER_SECONDS: usize = 4;
 
 /// Counts audio output starvation without blocking the real-time callback.
 #[derive(Default)]
@@ -2697,6 +2698,23 @@ impl LocalAudioPlayback {
             Err(error) => return Err(Box::new(error)),
         };
 
+        Self::spawn_decoder(decoder)
+    }
+
+    fn spawn_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Option<Self>, Box<dyn Error>> {
+        let decoder = match WebmOpusDecoder::from_shared_bytes(bytes) {
+            Ok(decoder) => decoder,
+            Err(MediaError::Unsupported(message)) => {
+                eprintln!("Remote audio unavailable: {message}");
+                return Ok(None);
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
+
+        Self::spawn_decoder(decoder)
+    }
+
+    fn spawn_decoder(decoder: WebmOpusDecoder) -> Result<Option<Self>, Box<dyn Error>> {
         // Use the platform's default native audio backend.
         let host = cpal::default_host();
         let device = host
@@ -2714,14 +2732,28 @@ impl LocalAudioPlayback {
             return Err(io::Error::other("Unsupported audio output dimensions.").into());
         }
 
-        // Buffer enough decoded packets to absorb short scheduling delays.
-        let (sender, receiver) = sync_channel(AUDIO_QUEUE_CHUNKS);
+        // Allocate four seconds of interleaved samples before playback.
+        let ring_capacity = usize::try_from(output_rate)
+            .ok()
+            .and_then(|rate| rate.checked_mul(output_channels))
+            .and_then(|samples_per_second| {
+                samples_per_second.checked_mul(AUDIO_RING_BUFFER_SECONDS)
+            })
+            .ok_or_else(|| io::Error::other("Audio ring buffer capacity overflow."))?;
+
+        let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
         let (ready_sender, ready_receiver) = sync_channel(1);
 
         let worker_thread = thread::Builder::new()
             .name("katz-opus-audio".to_owned())
             .spawn(move || {
-                decode_audio_file(decoder, sender, ready_sender, output_rate, output_channels);
+                decode_audio_file(
+                    decoder,
+                    producer,
+                    ready_sender,
+                    output_rate,
+                    output_channels,
+                );
             })?;
 
         // Start the device only after the decoder has queued initial audio.
@@ -2740,56 +2772,56 @@ impl LocalAudioPlayback {
             cpal::SampleFormat::F32 => build_audio_stream::<f32>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::I16 => build_audio_stream::<i16>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::U16 => build_audio_stream::<u16>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::I32 => build_audio_stream::<i32>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::U32 => build_audio_stream::<u32>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::I8 => build_audio_stream::<i8>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::U8 => build_audio_stream::<u8>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
             cpal::SampleFormat::F64 => build_audio_stream::<f64>(
                 &device,
                 config,
-                receiver,
+                consumer,
                 Arc::clone(&underrun_stats),
                 output_channels,
             ),
@@ -2842,31 +2874,23 @@ impl Drop for LocalAudioPlayback {
     }
 }
 
-/// Creates a CPAL stream whose callback consumes decoded audio without blocking.
+/// Creates a CPAL stream whose callback consumes samples from an SPSC ring.
 fn build_audio_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    receiver: Receiver<Vec<f32>>,
+    consumer: Consumer<f32>,
     underrun_stats: Arc<AudioUnderrunStats>,
     output_channels: usize,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
-    let mut current_samples = Vec::new();
-    let mut sample_offset = 0_usize;
+    let mut consumer = consumer;
 
     device.build_output_stream::<T, _, _>(
         config,
         move |output: &mut [T], _| {
-            fill_audio_output(
-                output,
-                &receiver,
-                &mut current_samples,
-                &mut sample_offset,
-                &underrun_stats,
-                output_channels,
-            );
+            fill_audio_output(output, &mut consumer, &underrun_stats, output_channels);
         },
         |error| {
             eprintln!("Audio output stream error: {error}");
@@ -2875,12 +2899,10 @@ where
     )
 }
 
-/// Fills the device buffer from queued samples, using silence on underrun.
+/// Reads from the ring without allocating or waiting for the producer.
 fn fill_audio_output<T>(
     output: &mut [T],
-    receiver: &Receiver<Vec<f32>>,
-    current_samples: &mut Vec<f32>,
-    sample_offset: &mut usize,
+    consumer: &mut Consumer<f32>,
     underrun_stats: &AudioUnderrunStats,
     output_channels: usize,
 ) where
@@ -2891,50 +2913,49 @@ fn fill_audio_output<T>(
     let mut written = 0_usize;
 
     while written < output.len() {
-        if *sample_offset >= current_samples.len() {
-            match receiver.try_recv() {
-                Ok(samples) => {
-                    *current_samples = samples;
-                    *sample_offset = 0;
-
-                    if current_samples.is_empty() {
-                        continue;
-                    }
-                }
-                Err(TryRecvError::Empty) => {
+        match consumer.pop() {
+            Ok(value) => {
+                output[written] = T::from_sample(value.clamp(-1.0, 1.0));
+                written += 1;
+            }
+            Err(_) => {
+                if !consumer.is_abandoned() {
                     underrun_stats.record_underrun(output.len() - written, output_channels);
+                }
 
-                    for sample in &mut output[written..] {
-                        *sample = T::from_sample(0.0_f32);
-                    }
-                    return;
+                for sample in &mut output[written..] {
+                    *sample = T::from_sample(0.0_f32);
                 }
-                Err(TryRecvError::Disconnected) => {
-                    // The decoder has finished or stopped; this is not starvation.
-                    for sample in &mut output[written..] {
-                        *sample = T::from_sample(0.0_f32);
-                    }
-                    return;
-                }
+                return;
             }
         }
-
-        let available = (output.len() - written).min(current_samples.len() - *sample_offset);
-
-        for index in 0..available {
-            let value = current_samples[*sample_offset + index].clamp(-1.0, 1.0);
-            output[written + index] = T::from_sample(value);
-        }
-
-        written += available;
-        *sample_offset += available;
     }
 }
 
-/// Decodes Opus packets and converts them to the output device's format.
+/// Writes samples into the ring on the decoder worker thread.
+fn push_audio_samples(producer: &mut Producer<f32>, mut samples: &[f32]) -> Result<(), String> {
+    while !samples.is_empty() {
+        if producer.is_abandoned() {
+            return Err("Audio output consumer was closed.".to_owned());
+        }
+
+        let (written, remaining) = producer.push_partial_slice(samples);
+
+        if written.is_empty() {
+            // Only the background worker waits when the ring is full.
+            thread::sleep(Duration::from_millis(1));
+        } else {
+            samples = remaining;
+        }
+    }
+
+    Ok(())
+}
+
+/// Decodes Opus packets and writes interleaved samples to the SPSC ring.
 fn decode_audio_file(
     mut decoder: WebmOpusDecoder,
-    sender: SyncSender<Vec<f32>>,
+    mut producer: Producer<f32>,
     ready_sender: SyncSender<()>,
     output_rate: u32,
     output_channels: usize,
@@ -2963,9 +2984,7 @@ fn decode_audio_file(
                     pending_samples.drain(..send_sample_count).collect();
                 let outgoing_frames = (outgoing_samples.len() / output_channels) as u64;
 
-                sender
-                    .send(outgoing_samples)
-                    .map_err(|_| "Audio output receiver was closed.".to_owned())?;
+                push_audio_samples(&mut producer, &outgoing_samples)?;
 
                 queued_frames = queued_frames.saturating_add(outgoing_frames);
 
@@ -2984,18 +3003,23 @@ fn decode_audio_file(
         let final_frames = (pending_samples.len() / output_channels) as u64;
         fade_out_audio(&mut pending_samples, output_rate, output_channels);
 
-        if sender.send(pending_samples).is_ok() {
-            queued_frames = queued_frames.saturating_add(final_frames);
+        if let Err(error) = push_audio_samples(&mut producer, &pending_samples) {
+            eprintln!("Opus audio worker stopped: {error}");
+            return;
+        }
 
-            if queued_frames >= startup_frames {
-                if let Some(ready) = ready_sender.take() {
-                    let _ = ready.send(());
-                }
+        queued_frames = queued_frames.saturating_add(final_frames);
+
+        if queued_frames >= startup_frames {
+            if let Some(ready) = ready_sender.take() {
+                let _ = ready.send(());
             }
         }
     }
 
-    // Short files start once all their available audio has been queued.
+    // Dropping the producer marks end-of-stream for the audio callback.
+    drop(producer);
+
     if let Some(ready) = ready_sender.take() {
         let _ = ready.send(());
     }
@@ -3004,6 +3028,7 @@ fn decode_audio_file(
         eprintln!("Opus audio worker stopped: {error}");
     }
 }
+
 /// Returns the number of frames in an 80 ms audio fade.
 fn audio_fade_frames(sample_rate: u32) -> usize {
     (sample_rate as usize * 80 / 1_000).max(1)
@@ -3147,12 +3172,12 @@ impl LocalVideoPlayback {
         })
     }
 
-    fn spawn_bytes(bytes: Vec<u8>) -> Result<Self, Box<dyn Error>> {
+    fn spawn_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Self, Box<dyn Error>> {
         let (sender, receiver) = sync_channel(2);
 
         let _worker_thread = thread::Builder::new()
             .name("katz-vp9-network-decoder".to_owned())
-            .spawn(move || decode_video_bytes(bytes, sender))?;
+            .spawn(move || decode_video_shared_bytes(bytes, sender))?;
 
         Ok(Self {
             receiver,
@@ -3342,10 +3367,11 @@ fn decode_video_file(path: PathBuf, sender: SyncSender<VideoWorkerMessage>) {
     let _ = sender.send(message);
 }
 
-/// Decodes an owned network response away from the GUI event loop.
-fn decode_video_bytes(bytes: Vec<u8>, sender: SyncSender<VideoWorkerMessage>) {
+/// Decodes a shared network response away from the GUI event loop.
+fn decode_video_shared_bytes(bytes: Arc<Vec<u8>>, sender: SyncSender<VideoWorkerMessage>) {
     let result = (|| -> Result<(), String> {
-        let mut decoder = WebmVp9Decoder::from_vec(bytes).map_err(|error| error.to_string())?;
+        let mut decoder =
+            WebmVp9Decoder::from_shared_bytes(bytes).map_err(|error| error.to_string())?;
 
         while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
             let frame = prepare_video_frame(frame)?;
@@ -3495,6 +3521,7 @@ struct KatzGui {
     renderer: Renderer,
     video: Option<LocalVideoPlayback>,
     _audio: Option<LocalAudioPlayback>,
+    pending_remote_audio: Option<Receiver<Result<Option<LocalAudioPlayback>, String>>>,
     ui_font: UiFont,
     toolbar: BrowserToolbar,
     page_input: Option<PageInputEdit>,
@@ -3560,6 +3587,7 @@ impl KatzGui {
             renderer,
             video,
             _audio: audio,
+            pending_remote_audio: None,
             ui_font,
             toolbar: BrowserToolbar::new(final_url.clone(), page_title.clone()),
             page_input: None,
@@ -5211,11 +5239,36 @@ impl ApplicationHandler<()> for KatzGui {
 
         for resource in media_report.resources {
             let final_url = resource.final_url;
+            let shared_bytes = Arc::new(resource.body);
 
-            match LocalVideoPlayback::spawn_bytes(resource.body) {
+            match LocalVideoPlayback::spawn_shared_bytes(Arc::clone(&shared_bytes)) {
                 Ok(playback) => {
                     self.video = Some(playback);
-                    eprintln!("Started remote WebM video: {final_url}");
+                    self._audio = None;
+                    self.pending_remote_audio = None;
+
+                    let (audio_sender, audio_receiver) = std::sync::mpsc::channel();
+                    let audio_bytes = Arc::clone(&shared_bytes);
+
+                    match thread::Builder::new()
+                        .name("katz-remote-audio-startup".to_owned())
+                        .spawn(move || {
+                            let result = LocalAudioPlayback::spawn_shared_bytes(audio_bytes)
+                                .map_err(|error| error.to_string());
+
+                            let _ = audio_sender.send(result);
+                        }) {
+                        Ok(_startup_thread) => {
+                            self.pending_remote_audio = Some(audio_receiver);
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "Could not start remote audio initialization: {error}.                                  Continuing with video only."
+                            );
+                        }
+                    }
+
+                    eprintln!("Started remote WebM video decoder: {final_url}");
                 }
                 Err(error) => {
                     eprintln!("Could not start remote WebM decoder: {error}");
@@ -5223,8 +5276,45 @@ impl ApplicationHandler<()> for KatzGui {
             }
         }
 
+        // Wait for audio prebuffering to finish before starting video timing.
+        let audio_start_result = self
+            .pending_remote_audio
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+
+        match audio_start_result {
+            Some(Ok(Ok(Some(audio)))) => {
+                if let Some(video) = self.video.as_mut() {
+                    video.audio_clock = Some(audio.clock.clone());
+                }
+
+                self._audio = Some(audio);
+                self.pending_remote_audio = None;
+                eprintln!("Remote Opus audio output started.");
+            }
+            Some(Ok(Ok(None))) => {
+                self.pending_remote_audio = None;
+                eprintln!("Remote WebM has no Opus audio track; continuing video only.");
+            }
+            Some(Ok(Err(error))) => {
+                self.pending_remote_audio = None;
+                eprintln!("Remote audio unavailable: {error}. Continuing video only.");
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.pending_remote_audio = None;
+                eprintln!("Remote audio startup worker disconnected; continuing video only.");
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+
+        let audio_initializing = self.pending_remote_audio.is_some();
         let now = Instant::now();
-        let video_result = self.video.as_mut().map(|video| video.advance(now));
+
+        let video_result = if audio_initializing {
+            None
+        } else {
+            self.video.as_mut().map(|video| video.advance(now))
+        };
 
         let video_changed = match video_result {
             Some(Ok(changed)) => changed,
@@ -5438,8 +5528,8 @@ mod video_overlay_tests {
             .join("../katz-media/tests/fixtures/tiny-vp9.webm");
 
         let bytes = fs::read(&fixture).expect("VP9 fixture should be readable");
-        let mut playback =
-            LocalVideoPlayback::spawn_bytes(bytes).expect("network decoder worker should start");
+        let mut playback = LocalVideoPlayback::spawn_shared_bytes(Arc::new(bytes))
+            .expect("network decoder worker should start");
 
         let deadline = Instant::now() + Duration::from_secs(3);
 
@@ -5460,6 +5550,43 @@ mod video_overlay_tests {
         }
 
         panic!("network decoder did not deliver a frame within three seconds");
+    }
+
+    #[test]
+    fn shared_network_audio_worker_decodes_opus_samples() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../katz-media/tests/fixtures/tiny-vp9-opus.webm");
+
+        let bytes = fs::read(&fixture).expect("combined WebM fixture should be readable");
+        let decoder = WebmOpusDecoder::from_shared_bytes(Arc::new(bytes))
+            .expect("shared Opus decoder should open");
+
+        let (producer, mut consumer) = RingBuffer::<f32>::new(48_000 * 4);
+        let (ready_sender, ready_receiver) = sync_channel(1);
+
+        decode_audio_file(decoder, producer, ready_sender, 48_000, 1);
+
+        ready_receiver
+            .try_recv()
+            .expect("audio worker should report that decoded samples are ready");
+
+        let mut sample_count = 0usize;
+        let mut peak = 0.0_f32;
+
+        while let Ok(sample) = consumer.pop() {
+            assert!(sample.is_finite());
+            peak = peak.max(sample.abs());
+            sample_count += 1;
+        }
+
+        assert!(
+            sample_count > 48_000,
+            "expected over one second of decoded audio, got {sample_count} samples"
+        );
+        assert!(
+            peak > 0.02,
+            "decoded shared-buffer audio should not be silent"
+        );
     }
 
     fn timestamped_test_frame(timestamp: f64) -> GuiVideoFrame {
@@ -7906,34 +8033,44 @@ mod audio_underrun_tests {
     use super::*;
 
     #[test]
+    fn ring_buffer_preserves_samples_across_wraparound() {
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(4);
+
+        producer
+            .push_entire_slice(&[1.0, 2.0, 3.0, 4.0])
+            .expect("initial write should fit");
+
+        assert_eq!(consumer.pop(), Ok(1.0));
+        assert_eq!(consumer.pop(), Ok(2.0));
+
+        producer
+            .push_entire_slice(&[5.0, 6.0])
+            .expect("wrapped write should fit");
+
+        assert_eq!(consumer.pop(), Ok(3.0));
+        assert_eq!(consumer.pop(), Ok(4.0));
+        assert_eq!(consumer.pop(), Ok(5.0));
+        assert_eq!(consumer.pop(), Ok(6.0));
+    }
+
+    #[test]
     fn audio_playback_clock_tracks_output_frames() {
         let stats = AudioUnderrunStats::default();
         let clock = AudioPlaybackClock::new(Arc::clone(&stats.output_frames), 44_100);
 
         assert_eq!(clock.media_time_seconds(), 0.0);
-
-        // 8,820 interleaved stereo samples represent 4,410 frames.
         stats.record_output_callback(8_820, 2);
 
         assert!((clock.media_time_seconds() - 0.1).abs() < 0.000_001);
     }
 
     #[test]
-    fn empty_queue_counts_silent_output_frames() {
-        let (_sender, receiver) = sync_channel::<Vec<f32>>(1);
+    fn empty_ring_counts_silent_output_frames() {
+        let (_producer, mut consumer) = RingBuffer::<f32>::new(8);
         let stats = AudioUnderrunStats::default();
-        let mut current_samples = Vec::new();
-        let mut sample_offset = 0;
         let mut output = [1.0_f32; 8];
 
-        fill_audio_output(
-            &mut output,
-            &receiver,
-            &mut current_samples,
-            &mut sample_offset,
-            &stats,
-            2,
-        );
+        fill_audio_output(&mut output, &mut consumer, &stats, 2);
 
         assert!(output.iter().all(|sample| *sample == 0.0));
         assert_eq!(stats.snapshot(), (4, 1));
@@ -7941,51 +8078,31 @@ mod audio_underrun_tests {
 
     #[test]
     fn audio_output_recovers_when_samples_arrive_after_underrun() {
-        let (sender, receiver) = sync_channel::<Vec<f32>>(2);
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(8);
         let stats = AudioUnderrunStats::default();
-        let mut current_samples = Vec::new();
-        let mut sample_offset = 0;
 
-        sender.send(vec![0.25; 4]).expect("queue initial audio");
+        producer
+            .push_entire_slice(&[0.25; 4])
+            .expect("initial audio should fit");
+
         let mut first_output = [0.0_f32; 4];
-
-        fill_audio_output(
-            &mut first_output,
-            &receiver,
-            &mut current_samples,
-            &mut sample_offset,
-            &stats,
-            2,
-        );
+        fill_audio_output(&mut first_output, &mut consumer, &stats, 2);
 
         assert_eq!(first_output, [0.25; 4]);
         assert_eq!(stats.snapshot(), (0, 0));
 
         let mut starved_output = [1.0_f32; 4];
-
-        fill_audio_output(
-            &mut starved_output,
-            &receiver,
-            &mut current_samples,
-            &mut sample_offset,
-            &stats,
-            2,
-        );
+        fill_audio_output(&mut starved_output, &mut consumer, &stats, 2);
 
         assert_eq!(starved_output, [0.0; 4]);
         assert_eq!(stats.snapshot(), (2, 1));
 
-        sender.send(vec![-0.5; 4]).expect("queue recovered audio");
-        let mut recovered_output = [0.0_f32; 4];
+        producer
+            .push_entire_slice(&[-0.5; 4])
+            .expect("recovered audio should fit");
 
-        fill_audio_output(
-            &mut recovered_output,
-            &receiver,
-            &mut current_samples,
-            &mut sample_offset,
-            &stats,
-            2,
-        );
+        let mut recovered_output = [0.0_f32; 4];
+        fill_audio_output(&mut recovered_output, &mut consumer, &stats, 2);
 
         assert_eq!(recovered_output, [-0.5; 4]);
         assert_eq!(stats.snapshot(), (2, 1));
@@ -8002,23 +8119,14 @@ mod audio_underrun_tests {
     }
 
     #[test]
-    fn disconnected_audio_queue_does_not_count_as_underrun() {
-        let (sender, receiver) = sync_channel::<Vec<f32>>(1);
-        drop(sender);
+    fn abandoned_audio_producer_does_not_count_as_underrun() {
+        let (producer, mut consumer) = RingBuffer::<f32>::new(8);
+        drop(producer);
 
         let stats = AudioUnderrunStats::default();
-        let mut current_samples = Vec::new();
-        let mut sample_offset = 0;
         let mut output = [1.0_f32; 4];
 
-        fill_audio_output(
-            &mut output,
-            &receiver,
-            &mut current_samples,
-            &mut sample_offset,
-            &stats,
-            2,
-        );
+        fill_audio_output(&mut output, &mut consumer, &stats, 2);
 
         assert!(output.iter().all(|sample| *sample == 0.0));
         assert_eq!(stats.snapshot(), (0, 0));

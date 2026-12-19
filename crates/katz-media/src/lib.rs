@@ -7,8 +7,9 @@
 //! media iteration will add color metadata handling and additional formats.
 
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use rusty_vp9::{BitReader, Error as Vp9Error, Vp9Decoder, parse_uncompressed_header};
 use symphonia_core::codecs::CodecParameters;
@@ -133,11 +134,20 @@ impl WebmVp9Decoder {
 
     /// Opens owned WebM data without copying its input buffer.
     pub fn from_vec(bytes: Vec<u8>) -> Result<Self, MediaError> {
+        Self::from_shared_bytes(Arc::new(bytes))
+    }
+
+    /// Opens WebM data shared with other media decoders.
+    ///
+    /// Each decoder receives an independent seek position while sharing the
+    /// same immutable backing allocation.
+    pub fn from_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Self, MediaError> {
         if bytes.len() as u64 > MAX_INPUT_BYTES {
             return Err(MediaError::ResourceLimit("input data exceeds 64 MiB"));
         }
 
-        let source = MemorySource(Cursor::new(bytes));
+        let source = SharedMemorySource { bytes, position: 0 };
+
         Self::from_source(Box::new(source))
     }
 
@@ -258,11 +268,17 @@ impl WebmOpusDecoder {
 
     /// Opens WebM data already held in memory.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MediaError> {
+        Self::from_shared_bytes(Arc::new(bytes.to_vec()))
+    }
+
+    /// Opens WebM data shared with other media decoders.
+    pub fn from_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Self, MediaError> {
         if bytes.len() as u64 > MAX_INPUT_BYTES {
             return Err(MediaError::ResourceLimit("input data exceeds 64 MiB"));
         }
 
-        let source = MemorySource(Cursor::new(bytes.to_vec()));
+        let source = SharedMemorySource { bytes, position: 0 };
+
         Self::from_source(Box::new(source))
     }
 
@@ -545,27 +561,61 @@ fn validate_plane(
     Ok(())
 }
 
-struct MemorySource(Cursor<Vec<u8>>);
+/// Seekable media source with shared immutable storage.
+#[derive(Debug)]
+struct SharedMemorySource {
+    bytes: Arc<Vec<u8>>,
+    position: u64,
+}
 
-impl Read for MemorySource {
+impl Read for SharedMemorySource {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buffer)
+        let start = usize::try_from(self.position).unwrap_or(usize::MAX);
+        let available = self.bytes.len().saturating_sub(start);
+        let count = buffer.len().min(available);
+
+        if count > 0 {
+            buffer[..count].copy_from_slice(&self.bytes[start..start + count]);
+            self.position += count as u64;
+        }
+
+        Ok(count)
     }
 }
 
-impl Seek for MemorySource {
+impl Seek for SharedMemorySource {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(position)
+        let current = i128::from(self.position);
+        let length = self.bytes.len() as i128;
+
+        let next = match position {
+            SeekFrom::Start(offset) => Some(i128::from(offset)),
+            SeekFrom::Current(offset) => current.checked_add(i128::from(offset)),
+            SeekFrom::End(offset) => length.checked_add(i128::from(offset)),
+        }
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "media seek overflow")
+        })?;
+
+        if next < 0 || next > i128::from(u64::MAX) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "media seek position is outside the supported range",
+            ));
+        }
+
+        self.position = next as u64;
+        Ok(self.position)
     }
 }
 
-impl MediaSource for MemorySource {
+impl MediaSource for SharedMemorySource {
     fn is_seekable(&self) -> bool {
         true
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.0.get_ref().len() as u64)
+        Some(self.bytes.len() as u64)
     }
 }
 
@@ -615,6 +665,44 @@ mod tests {
         }
 
         assert_eq!(frame_count, 5);
+    }
+
+    #[test]
+    fn vp9_and_opus_decoders_share_one_webm_buffer() {
+        use std::sync::Arc;
+
+        const AUDIO_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9-opus.webm");
+
+        let shared = Arc::new(AUDIO_FIXTURE.to_vec());
+
+        let mut video = WebmVp9Decoder::from_shared_bytes(Arc::clone(&shared))
+            .expect("shared VP9 input should open");
+
+        let mut audio = WebmOpusDecoder::from_shared_bytes(Arc::clone(&shared))
+            .expect("shared Opus input should open");
+
+        assert_eq!(
+            Arc::strong_count(&shared),
+            3,
+            "both decoders should retain the same backing allocation"
+        );
+
+        let video_frame = video
+            .next_frame()
+            .expect("VP9 frame should decode")
+            .expect("combined fixture should contain video");
+
+        assert_eq!(video_frame.width, 64);
+        assert_eq!(video_frame.height, 48);
+
+        let audio_frame = audio
+            .next_frame()
+            .expect("Opus packet should decode")
+            .expect("combined fixture should contain audio");
+
+        assert_eq!(audio_frame.sample_rate, 48_000);
+        assert_eq!(audio_frame.channels, 1);
+        assert!(!audio_frame.samples.is_empty());
     }
 
     #[test]
