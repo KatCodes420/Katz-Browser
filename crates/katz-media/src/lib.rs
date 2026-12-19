@@ -128,11 +128,16 @@ impl WebmVp9Decoder {
 
     /// Opens WebM data already held in memory.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MediaError> {
+        Self::from_vec(bytes.to_vec())
+    }
+
+    /// Opens owned WebM data without copying its input buffer.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self, MediaError> {
         if bytes.len() as u64 > MAX_INPUT_BYTES {
             return Err(MediaError::ResourceLimit("input data exceeds 64 MiB"));
         }
 
-        let source = MemorySource(Cursor::new(bytes.to_vec()));
+        let source = MemorySource(Cursor::new(bytes));
         Self::from_source(Box::new(source))
     }
 
@@ -569,6 +574,24 @@ mod tests {
     use super::*;
 
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9.webm");
+
+    #[test]
+    fn decodes_vp9_webm_from_owned_bytes() {
+        let mut decoder =
+            WebmVp9Decoder::from_vec(FIXTURE.to_vec()).expect("owned WebM data should open");
+
+        let frame = decoder
+            .next_frame()
+            .expect("first frame should decode")
+            .expect("fixture should contain a video frame");
+
+        assert!(frame.width > 0);
+        assert!(frame.height > 0);
+        assert_eq!(
+            frame.rgba.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+    }
 
     #[test]
     fn decodes_vp9_webm_into_timestamped_rgba_frames() {
