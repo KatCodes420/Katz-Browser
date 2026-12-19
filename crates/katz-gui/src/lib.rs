@@ -3147,6 +3147,24 @@ impl LocalVideoPlayback {
         })
     }
 
+    fn spawn_bytes(bytes: Vec<u8>) -> Result<Self, Box<dyn Error>> {
+        let (sender, receiver) = sync_channel(2);
+
+        let _worker_thread = thread::Builder::new()
+            .name("katz-vp9-network-decoder".to_owned())
+            .spawn(move || decode_video_bytes(bytes, sender))?;
+
+        Ok(Self {
+            receiver,
+            current_frame: None,
+            next_frame: None,
+            started_at: None,
+            media_start_seconds: None,
+            audio_clock: None,
+            finished: false,
+        })
+    }
+
     fn frame(&self) -> Option<&GuiVideoFrame> {
         self.current_frame.as_ref()
     }
@@ -3324,6 +3342,30 @@ fn decode_video_file(path: PathBuf, sender: SyncSender<VideoWorkerMessage>) {
     let _ = sender.send(message);
 }
 
+/// Decodes an owned network response away from the GUI event loop.
+fn decode_video_bytes(bytes: Vec<u8>, sender: SyncSender<VideoWorkerMessage>) {
+    let result = (|| -> Result<(), String> {
+        let mut decoder = WebmVp9Decoder::from_vec(bytes).map_err(|error| error.to_string())?;
+
+        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
+            let frame = prepare_video_frame(frame)?;
+
+            sender
+                .send(VideoWorkerMessage::Frame(frame))
+                .map_err(|_| "Video playback receiver was closed.".to_owned())?;
+        }
+
+        Ok(())
+    })();
+
+    let message = match result {
+        Ok(()) => VideoWorkerMessage::Finished,
+        Err(error) => VideoWorkerMessage::Failed(error),
+    };
+
+    let _ = sender.send(message);
+}
+
 /// Draw a video frame over the page area, preserving its aspect ratio.
 /// The browser toolbar remains untouched.
 fn draw_video_frame(
@@ -3479,12 +3521,21 @@ impl KatzGui {
         context: Context<OwnedDisplayHandle>,
         address: &str,
         video_path: Option<&Path>,
+        media_url: Option<&str>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut session = KatzBrowserSession::new()?;
         let navigation = session.navigate(address)?;
         let final_url = navigation.final_url.clone();
 
         eprintln!("Loaded {final_url}");
+
+        if let Some(media_url) = media_url {
+            let request_id = session
+                .request_media_resource(media_url)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+            eprintln!("Scheduled remote media request {request_id}: {media_url}");
+        }
 
         let font_bytes = load_system_font()?;
         let ui_font = UiFont::from_bytes(font_bytes.clone(), FontSettings::default())
@@ -5151,6 +5202,27 @@ impl ApplicationHandler<()> for KatzGui {
 
         let _font_report = self.session.process_async_font_completions();
         let image_report = self.session.process_async_image_completions();
+
+        let media_report = self.session.process_async_media_completions();
+
+        for error in media_report.errors {
+            eprintln!("Remote media request failed: {error}");
+        }
+
+        for resource in media_report.resources {
+            let final_url = resource.final_url;
+
+            match LocalVideoPlayback::spawn_bytes(resource.body) {
+                Ok(playback) => {
+                    self.video = Some(playback);
+                    eprintln!("Started remote WebM video: {final_url}");
+                }
+                Err(error) => {
+                    eprintln!("Could not start remote WebM decoder: {error}");
+                }
+            }
+        }
+
         let now = Instant::now();
         let video_result = self.video.as_mut().map(|video| video.advance(now));
 
@@ -5272,9 +5344,18 @@ fn run_with_event_loop(
     event_loop: EventLoop<()>,
     address: &str,
     video_path: Option<&Path>,
+    media_url: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
+    if video_path.is_some() && media_url.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose either --video or --video-url, not both.",
+        )
+        .into());
+    }
+
     let context = Context::new(event_loop.owned_display_handle())?;
-    let mut app = KatzGui::new(context, address, video_path)?;
+    let mut app = KatzGui::new(context, address, video_path, media_url)?;
 
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -5282,18 +5363,25 @@ fn run_with_event_loop(
 
 /// Starts Katz Browser using the native desktop event loop.
 pub fn run_desktop(address: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, None)
+    run_with_event_loop(EventLoop::new()?, address, None, None)
 }
 
 /// Starts the desktop browser with a local WebM video test overlay.
 pub fn run_desktop_with_video(address: &str, video_path: &Path) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, Some(video_path))
+    run_with_event_loop(EventLoop::new()?, address, Some(video_path), None)
+}
+
+/// Starts desktop playback of a bounded WebM resource fetched over HTTP(S).
+///
+/// This initial remote playback path supports VP9 video without audio.
+pub fn run_desktop_with_video_url(address: &str, media_url: &str) -> Result<(), Box<dyn Error>> {
+    run_with_event_loop(EventLoop::new()?, address, None, Some(media_url))
 }
 
 /// Starts Katz Browser from an iOS application entry point.
 #[cfg(target_os = "ios")]
 pub fn run_ios(address: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, None)
+    run_with_event_loop(EventLoop::new()?, address, None, None)
 }
 
 /// Starts Katz Browser using the Android activity supplied by Winit.
@@ -5307,7 +5395,7 @@ pub fn run_android(
     let mut builder = EventLoop::builder();
     builder.with_android_app(android_app);
 
-    run_with_event_loop(builder.build()?, address, None)
+    run_with_event_loop(builder.build()?, address, None, None)
 }
 
 #[cfg(test)]
@@ -5342,6 +5430,36 @@ mod video_overlay_tests {
         }
 
         panic!("background decoder did not deliver a frame within three seconds");
+    }
+
+    #[test]
+    fn network_worker_delivers_decoded_video_frames() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../katz-media/tests/fixtures/tiny-vp9.webm");
+
+        let bytes = fs::read(&fixture).expect("VP9 fixture should be readable");
+        let mut playback =
+            LocalVideoPlayback::spawn_bytes(bytes).expect("network decoder worker should start");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while Instant::now() < deadline {
+            let changed = playback
+                .advance(Instant::now())
+                .expect("network video decoding should succeed");
+
+            if changed {
+                let frame = playback.frame().expect("decoded network video frame");
+                assert_eq!(frame.width, 64);
+                assert_eq!(frame.height, 48);
+                assert_eq!(frame.pixels.len(), 64 * 48);
+                return;
+            }
+
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        panic!("network decoder did not deliver a frame within three seconds");
     }
 
     fn timestamped_test_frame(timestamp: f64) -> GuiVideoFrame {
