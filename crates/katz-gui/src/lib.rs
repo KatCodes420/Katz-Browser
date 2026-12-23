@@ -59,6 +59,8 @@ struct PendingKeyboardActivation {
     keydown_allowed: bool,
 }
 
+mod renderer_input;
+pub use renderer_input::RendererInputDispatcher;
 fn has_attribute(document: &Document, id: NodeId, name: &str) -> bool {
     document.get_attribute(id, name).ok().flatten().is_some()
 }
