@@ -24,7 +24,7 @@ use encoding_rs::Encoding;
 use katz_core::{
     JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
-    ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode,
+    ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode, ScriptResourceResponse,
 };
 use katz_css::{
     ComputedStyles, FontDisplay, MediaContext,
@@ -37,7 +37,7 @@ use katz_layout::{
     font_face_unicode_range_matches_any, layout_document_with_fonts_and_image_sizes,
     parse_font_family_list,
 };
-use katz_net::{BinaryResourceFetchResponse, KatzNetworkLoader};
+use katz_net::{BinaryResourceFetchResponse, BrowserResourceLoader, KatzNetworkLoader};
 use url::Url;
 
 mod ipc_resource_loader;
@@ -612,9 +612,49 @@ struct LastLayoutRequest {
     fallback_font: Option<FontFace>,
 }
 
+#[derive(Debug)]
+struct BrowserScriptResourceLoader {
+    resource_loader: Rc<dyn BrowserResourceLoader>,
+}
+
+impl ScriptResourceLoader for BrowserScriptResourceLoader {
+    fn load(
+        &self,
+        request: &ScriptResourceRequest,
+    ) -> Result<katz_core::ScriptResourceResponse, ScriptResourceError> {
+        self.resource_loader.load(request)
+    }
+
+    fn load_with_options(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+    ) -> Result<katz_core::ScriptResourceFetchResponse, ScriptResourceError> {
+        self.resource_loader.load_with_options(request, options)
+    }
+
+    fn start_load(
+        &self,
+        request: &ScriptResourceRequest,
+        completion: katz_core::ScriptResourceCompletion,
+    ) -> Result<(), ScriptResourceError> {
+        self.resource_loader.start_load(request, completion)
+    }
+
+    fn start_load_with_options(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+        completion: katz_core::ScriptResourceFetchCompletion,
+    ) -> Result<(), ScriptResourceError> {
+        self.resource_loader
+            .start_load_with_options(request, options, completion)
+    }
+}
+
 pub struct KatzBrowserSession {
     engine: KatzEngine,
-    network: KatzNetworkLoader,
+    network: Rc<dyn BrowserResourceLoader>,
     runtime: Option<KatzDomRuntime>,
     current_url: Option<String>,
     font_cache: RefCell<FontCache>,
@@ -651,6 +691,15 @@ impl KatzBrowserSession {
     /// Sessions deliberately given clones of the same loader share its
     /// cookie jar and worker pool. Use `new` for isolated session storage.
     pub fn with_network_loader(network: KatzNetworkLoader) -> Self {
+        Self::with_resource_loader(Rc::new(network))
+    }
+
+    /// Create a session using an injected browser-owned resource service.
+    ///
+    /// The service may use an in-process network loader or a broker-backed
+    /// IPC transport. DOM and JavaScript execution remain on the session's
+    /// owner thread.
+    pub fn with_resource_loader(network: Rc<dyn BrowserResourceLoader>) -> Self {
         let (font_completion_tx, font_completion_rx) = mpsc::channel();
         let (image_completion_tx, image_completion_rx) = mpsc::channel();
         let (media_completion_tx, media_completion_rx) = mpsc::channel();
@@ -923,7 +972,37 @@ impl KatzBrowserSession {
         }
 
         let response = self.network.load_document(&requested_url)?;
+        self.navigate_with_response(&requested_url, response)
+    }
+
+    /// Install a document response fetched and authorized by the browser host.
+    ///
+    /// The renderer receives only the decoded document response. Its configured
+    /// resource loader remains responsible for broker-mediated subresources.
+    /// The previous document is preserved if validation, parsing, or initial
+    /// script execution fails.
+    pub fn navigate_with_response(
+        &mut self,
+        requested_url: &Url,
+        response: ScriptResourceResponse,
+    ) -> Result<NavigationReport, BrowserError> {
+        if !matches!(requested_url.scheme(), "http" | "https")
+            || requested_url.host_str().is_none()
+            || !requested_url.username().is_empty()
+            || requested_url.password().is_some()
+        {
+            return Err(BrowserError::InvalidUrl(
+                "requested document URL is not a valid HTTP(S) URL".to_owned(),
+            ));
+        }
+
         validate_html_response(&response.content_type)?;
+
+        if response.body.len() > katz_net::MAX_DOCUMENT_BYTES {
+            return Err(BrowserError::Network(ScriptResourceError::TooLarge {
+                limit: katz_net::MAX_DOCUMENT_BYTES,
+            }));
+        }
 
         let final_url = response
             .final_url
@@ -933,24 +1012,36 @@ impl KatzBrowserSession {
                 Url::parse(value).map_err(|error| BrowserError::InvalidUrl(error.to_string()))
             })?;
 
-        let loader: Rc<dyn ScriptResourceLoader> = Rc::new(self.network.clone());
+        if !matches!(final_url.scheme(), "http" | "https")
+            || final_url.host_str().is_none()
+            || !final_url.username().is_empty()
+            || final_url.password().is_some()
+        {
+            return Err(BrowserError::InvalidUrl(
+                "final document URL is not a valid HTTP(S) URL".to_owned(),
+            ));
+        }
+
+        let loader: Rc<dyn ScriptResourceLoader> = Rc::new(BrowserScriptResourceLoader {
+            resource_loader: Rc::clone(&self.network),
+        });
+
         let mut candidate = self.engine.parse_html_runtime_with_resource_loader(
             &response.body,
             Some(final_url.as_str().to_owned()),
             loader,
         )?;
 
-        // Consume the parser's report before installing the new page. This
-        // does not prevent later async completions from being pumped.
+        // Execute initial parser scripts before replacing the active document.
+        // Failed candidate navigation therefore leaves the previous page intact.
         let scripts = candidate.execute_inline_scripts()?;
 
         let final_url = final_url.to_string();
         self.runtime = Some(candidate);
         self.current_url = Some(final_url.clone());
 
-        // A successful navigation starts fresh per-page font budgets and
-        // failure state. In-flight requests from the old page may still finish
-        // and populate the session cache, but cannot charge this page's budget.
+        // A successful navigation starts fresh per-page budgets and failure
+        // state. Old asynchronous requests cannot charge the new page budget.
         self.page_generation = self.page_generation.saturating_add(1);
         *self.font_page_budget.borrow_mut() = FontPageBudget {
             generation: self.page_generation,
@@ -3135,6 +3226,73 @@ mod tests {
         );
 
         server.join().expect("HTTP test server panicked");
+    }
+
+    #[test]
+    fn installs_browser_fetched_document_response() {
+        let mut session = KatzBrowserSession::new().unwrap();
+        let requested_url = Url::parse("https://example.test/start").unwrap();
+
+        let response = ScriptResourceResponse {
+            body: r#"<p id="state">browser-fetched</p>"#.to_owned(),
+            content_type: "text/html; charset=utf-8".to_owned(),
+            final_url: Some("https://example.test/final/index.html".to_owned()),
+        };
+
+        let report = session
+            .navigate_with_response(&requested_url, response)
+            .unwrap();
+
+        assert_eq!(report.requested_url, requested_url.as_str());
+        assert_eq!(report.final_url, "https://example.test/final/index.html");
+        assert_eq!(
+            session.current_url(),
+            Some("https://example.test/final/index.html")
+        );
+        assert_eq!(
+            session
+                .evaluate(r#"document.getElementById("state").textContent"#)
+                .unwrap(),
+            JsValue::String("browser-fetched".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejected_browser_fetched_document_preserves_previous_document() {
+        let mut session = KatzBrowserSession::new().unwrap();
+        let original_url = Url::parse("https://example.test/first").unwrap();
+
+        session
+            .navigate_with_response(
+                &original_url,
+                ScriptResourceResponse {
+                    body: r#"<p id="state">previous-page</p>"#.to_owned(),
+                    content_type: "text/html; charset=utf-8".to_owned(),
+                    final_url: Some(original_url.to_string()),
+                },
+            )
+            .unwrap();
+
+        let replacement_url = Url::parse("https://example.test/replacement").unwrap();
+        let error = session
+            .navigate_with_response(
+                &replacement_url,
+                ScriptResourceResponse {
+                    body: "not HTML".to_owned(),
+                    content_type: "text/plain".to_owned(),
+                    final_url: Some(replacement_url.to_string()),
+                },
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, BrowserError::UnsupportedContentType(_)));
+        assert_eq!(session.current_url(), Some(original_url.as_str()));
+        assert_eq!(
+            session
+                .evaluate(r#"document.getElementById("state").textContent"#)
+                .unwrap(),
+            JsValue::String("previous-page".to_owned())
+        );
     }
 
     #[test]
