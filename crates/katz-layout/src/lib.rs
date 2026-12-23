@@ -1487,15 +1487,19 @@ impl<'a> LayoutBuilder<'a> {
             return 0.0;
         }
 
-        // Images are replaced elements: their dimensions come from CSS,
-        // HTML attributes, or decoded intrinsic dimensions, not child flow.
+        // Images, videos, and canvases are replaced elements: their
+        // dimensions come from CSS, HTML attributes, or intrinsic dimensions.
         let image_dimensions = self
             .document
             .get(id)
             .and_then(|node| node.element())
-            .filter(|element| element.tag_name.eq_ignore_ascii_case("img"))
+            .filter(|element| {
+                element.tag_name.eq_ignore_ascii_case("img")
+                    || element.tag_name.eq_ignore_ascii_case("video")
+                    || element.tag_name.eq_ignore_ascii_case("canvas")
+            })
             .map(|element| {
-                self.image_content_size(
+                self.replaced_content_size(
                     id,
                     element,
                     available_width,
@@ -1775,8 +1779,8 @@ impl<'a> LayoutBuilder<'a> {
                     .get(id)
                     .is_some_and(|node| node.children().is_empty());
 
-                if tag_name == "img" {
-                    return self.layout_atomic_image(id, &element, cursor);
+                if matches!(tag_name.as_str(), "img" | "video" | "canvas") {
+                    return self.layout_atomic_replaced(id, &element, cursor);
                 }
 
                 if tag_name == "input"
@@ -2064,7 +2068,7 @@ impl<'a> LayoutBuilder<'a> {
         border_fragments
     }
 
-    fn image_content_size(
+    fn replaced_content_size(
         &self,
         id: NodeId,
         element: &katz_dom::ElementData,
@@ -2138,7 +2142,7 @@ impl<'a> LayoutBuilder<'a> {
         (width, height)
     }
 
-    fn layout_atomic_image(
+    fn layout_atomic_replaced(
         &mut self,
         id: NodeId,
         element: &katz_dom::ElementData,
@@ -2146,7 +2150,7 @@ impl<'a> LayoutBuilder<'a> {
     ) -> Vec<InlineFragment> {
         let style = self.style(id);
         let (content_width, content_height) =
-            self.image_content_size(id, element, cursor.width, cursor.metrics.line_height);
+            self.replaced_content_size(id, element, cursor.width, cursor.metrics.line_height);
 
         let margin = edges_from_style(&style, "margin", "margin", cursor.width, true);
         let padding = edges_from_style(&style, "padding", "padding", cursor.width, false);
@@ -3180,6 +3184,82 @@ fn parse_edge_shorthand(value: &str, reference: f32, allow_negative: bool) -> Op
     })
 }
 
+fn parse_border_width_token(value: &str, reference: f32, allow_negative: bool) -> Option<f32> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "thin" => Some(1.0),
+        "medium" => Some(3.0),
+        "thick" => Some(5.0),
+        _ => parse_edge_value(value, reference, allow_negative),
+    }
+}
+
+fn parse_border_width_shorthand(
+    value: &str,
+    reference: f32,
+    allow_negative: bool,
+) -> Option<Edges> {
+    let tokens = value.split_ascii_whitespace().collect::<Vec<_>>();
+    if !(1..=4).contains(&tokens.len()) {
+        return None;
+    }
+
+    let values = tokens
+        .iter()
+        .map(|token| parse_border_width_token(token, reference, allow_negative))
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(match values.as_slice() {
+        [all] => Edges {
+            top: *all,
+            right: *all,
+            bottom: *all,
+            left: *all,
+        },
+        [vertical, horizontal] => Edges {
+            top: *vertical,
+            right: *horizontal,
+            bottom: *vertical,
+            left: *horizontal,
+        },
+        [top, horizontal, bottom] => Edges {
+            top: *top,
+            right: *horizontal,
+            bottom: *bottom,
+            left: *horizontal,
+        },
+        [top, right, bottom, left] => Edges {
+            top: *top,
+            right: *right,
+            bottom: *bottom,
+            left: *left,
+        },
+        _ => return None,
+    })
+}
+
+fn parse_border_shorthand_width(value: &str, reference: f32, allow_negative: bool) -> Option<f32> {
+    let tokens = value.split_ascii_whitespace().collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    if tokens
+        .iter()
+        .any(|token| matches!(token.to_ascii_lowercase().as_str(), "none" | "hidden"))
+    {
+        return Some(0.0);
+    }
+
+    for token in &tokens {
+        if let Some(width) = parse_border_width_token(token, reference, allow_negative) {
+            return Some(width);
+        }
+    }
+
+    // A border shorthand without a width uses medium.
+    Some(3.0)
+}
+
 fn edges_from_style(
     style: &ComputedStyle,
     shorthand: &str,
@@ -3187,10 +3267,30 @@ fn edges_from_style(
     reference: f32,
     allow_negative: bool,
 ) -> Edges {
-    let defaults = style
-        .get(shorthand)
-        .and_then(|value| parse_edge_shorthand(value, reference, allow_negative))
-        .unwrap_or_default();
+    let defaults = if prefix == "border" {
+        style
+            .get(shorthand)
+            .and_then(|value| parse_border_width_shorthand(value, reference, allow_negative))
+            .or_else(|| {
+                style
+                    .get("border")
+                    .and_then(|value| {
+                        parse_border_shorthand_width(value, reference, allow_negative)
+                    })
+                    .map(|width| Edges {
+                        top: width,
+                        right: width,
+                        bottom: width,
+                        left: width,
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        style
+            .get(shorthand)
+            .and_then(|value| parse_edge_shorthand(value, reference, allow_negative))
+            .unwrap_or_default()
+    };
 
     let side = |name: &str, fallback: f32| {
         let property = if prefix == "border" {
@@ -3199,10 +3299,24 @@ fn edges_from_style(
             format!("{prefix}-{name}")
         };
 
-        style
-            .get(&property)
-            .and_then(|value| parse_edge_value(value, reference, allow_negative))
-            .unwrap_or(fallback)
+        if let Some(value) = style.get(&property) {
+            let parsed = if prefix == "border" {
+                parse_border_width_token(value, reference, allow_negative)
+            } else {
+                parse_edge_value(value, reference, allow_negative)
+            };
+            return parsed.unwrap_or(fallback);
+        }
+
+        if prefix == "border" {
+            let side_shorthand = format!("border-{name}");
+            if let Some(value) = style.get(&side_shorthand) {
+                return parse_border_shorthand_width(value, reference, allow_negative)
+                    .unwrap_or(0.0);
+            }
+        }
+
+        fallback
     };
 
     Edges {
@@ -3485,6 +3599,76 @@ mod tests {
         let html = append(&mut document, root, "html", vec![]);
         let body = append(&mut document, html, "body", vec![]);
         (document, body)
+    }
+
+    #[test]
+    fn html_control_border_shorthands_produce_correct_layout_widths() {
+        let (mut document, body) = basic_document();
+
+        let default_input = append(&mut document, body, "input", vec![]);
+        let borderless_input = append(
+            &mut document,
+            body,
+            "input",
+            vec![Attribute::new("style", "border:none")],
+        );
+        let explicit_input = append(
+            &mut document,
+            body,
+            "input",
+            vec![Attribute::new("style", "border:2px solid #ff0000")],
+        );
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(600.0));
+
+        let default_border = tree.get(default_input).unwrap().border;
+        assert_eq!(default_border.top, 1.0);
+        assert_eq!(default_border.right, 1.0);
+        assert_eq!(default_border.bottom, 1.0);
+        assert_eq!(default_border.left, 1.0);
+
+        let borderless = tree.get(borderless_input).unwrap().border;
+        assert_eq!(borderless.top, 0.0);
+        assert_eq!(borderless.right, 0.0);
+        assert_eq!(borderless.bottom, 0.0);
+        assert_eq!(borderless.left, 0.0);
+
+        let explicit_border = tree.get(explicit_input).unwrap().border;
+        assert_eq!(explicit_border.top, 2.0);
+        assert_eq!(explicit_border.right, 2.0);
+        assert_eq!(explicit_border.bottom, 2.0);
+        assert_eq!(explicit_border.left, 2.0);
+    }
+
+    #[test]
+    fn default_paragraph_spacing_separates_following_form_controls() {
+        let (mut document, body) = basic_document();
+
+        let paragraph = append(&mut document, body, "p", vec![]);
+        append_text(
+            &mut document,
+            paragraph,
+            "PASS: JavaScript and button events work",
+        );
+
+        let input = append(&mut document, body, "input", vec![]);
+
+        let styles = compute_styles(&document);
+        let tree = layout_document(&document, &styles, LayoutOptions::new(600.0));
+
+        let paragraph_box = tree.get(paragraph).unwrap();
+        let input_box = tree.get(input).unwrap();
+
+        let paragraph_bottom = paragraph_box.border_box.y + paragraph_box.border_box.height;
+        let gap = input_box.border_box.y - paragraph_bottom;
+
+        assert_eq!(paragraph_box.margin.top, 0.0);
+        assert_eq!(paragraph_box.margin.bottom, 16.0);
+        assert!(
+            gap >= 12.0,
+            "expected paragraph spacing before input, got {gap}px"
+        );
     }
 
     #[test]
@@ -4588,7 +4772,7 @@ mod tests {
     fn vertical_align_top_and_bottom_account_for_inline_decorations() {
         let (mut document, body) = basic_document();
 
-        let top_paragraph = append(&mut document, body, "p", vec![]);
+        let top_paragraph = append(&mut document, body, "div", vec![]);
         let top_span = append(
             &mut document,
             top_paragraph,
@@ -4600,7 +4784,7 @@ mod tests {
         );
         let top_text = append_text(&mut document, top_span, "top");
 
-        let bottom_paragraph = append(&mut document, body, "p", vec![]);
+        let bottom_paragraph = append(&mut document, body, "div", vec![]);
         let bottom_span = append(
             &mut document,
             bottom_paragraph,
@@ -4726,7 +4910,7 @@ mod tests {
     #[test]
     fn vertical_align_expansion_moves_following_block_content() {
         let (mut document, body) = basic_document();
-        let paragraph = append(&mut document, body, "p", vec![]);
+        let paragraph = append(&mut document, body, "div", vec![]);
 
         let raised = append(
             &mut document,
@@ -5077,5 +5261,77 @@ mod image_layout_tests {
 
         assert_eq!(image.content_box.width, 300.0);
         assert_eq!(image.content_box.height, 150.0);
+    }
+
+    fn video_layout(
+        video_attributes: Vec<Attribute>,
+        intrinsic_size: Option<(u32, u32)>,
+    ) -> LayoutBox {
+        let mut document = Document::new();
+        let video_id = document.create_element("video", video_attributes);
+        let root = document.root();
+
+        document.insert_node_before(root, video_id, None).unwrap();
+
+        let styles = compute_styles(&document);
+        let mut sizes = HashMap::new();
+
+        if let Some(size) = intrinsic_size {
+            sizes.insert(video_id, size);
+        }
+
+        let layout =
+            layout_document_with_image_sizes(&document, &styles, LayoutOptions::new(800.0), &sizes);
+
+        layout
+            .get(video_id)
+            .cloned()
+            .expect("video should have a layout box")
+    }
+
+    #[test]
+    fn video_uses_default_object_size_before_metadata_loads() {
+        let video = video_layout(Vec::new(), None);
+
+        assert_eq!(video.content_box.width, 300.0);
+        assert_eq!(video.content_box.height, 150.0);
+    }
+
+    #[test]
+    fn video_uses_html_width_and_height_attributes() {
+        let video = video_layout(
+            vec![
+                Attribute::new("width", "640"),
+                Attribute::new("height", "360"),
+            ],
+            None,
+        );
+
+        assert_eq!(video.content_box.width, 640.0);
+        assert_eq!(video.content_box.height, 360.0);
+    }
+
+    #[test]
+    fn video_uses_intrinsic_dimensions_when_available() {
+        let video = video_layout(Vec::new(), Some((1280, 720)));
+
+        assert_eq!(video.content_box.width, 1280.0);
+        assert_eq!(video.content_box.height, 720.0);
+    }
+
+    #[test]
+    fn block_video_uses_html_dimensions() {
+        let video = video_layout(
+            vec![
+                Attribute::new("style", "display: block"),
+                Attribute::new("width", "320"),
+                Attribute::new("height", "180"),
+            ],
+            None,
+        );
+
+        assert_eq!(video.display, "block");
+        assert_eq!(video.content_box.width, 320.0);
+        assert_eq!(video.content_box.height, 180.0);
     }
 }

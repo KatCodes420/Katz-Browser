@@ -1715,6 +1715,13 @@ impl ComputedStyle {
             .map(String::as_str)
     }
 
+    /// Iterate over computed CSS property names and values.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
     pub fn display(&self) -> Option<&str> {
         self.get("display")
     }
@@ -2077,6 +2084,27 @@ fn apply_html_control_defaults(document: &Document, id: NodeId, style: &mut Comp
     }
 }
 
+fn apply_html_block_defaults(document: &Document, id: NodeId, style: &mut ComputedStyle) {
+    let Some(element) = document.get(id).and_then(|node| node.element()) else {
+        return;
+    };
+
+    if element.namespace != ElementNamespace::Html {
+        return;
+    }
+
+    // Default browser paragraph spacing, approximately 1em at the
+    // engine's current 16px default font size.
+    if element.tag_name.eq_ignore_ascii_case("p")
+        && !style.values.contains_key("margin")
+        && !style.values.contains_key("margin-bottom")
+    {
+        style
+            .values
+            .insert("margin-bottom".to_owned(), "16px".to_owned());
+    }
+}
+
 fn compute_node(
     document: &Document,
     id: NodeId,
@@ -2179,6 +2207,7 @@ fn compute_node(
         }
 
         apply_html_control_defaults(document, id, &mut style);
+        apply_html_block_defaults(document, id, &mut style);
     }
 
     output.entries.insert(id, style.clone());
