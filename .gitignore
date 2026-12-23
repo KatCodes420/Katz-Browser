@@ -38,3 +38,12 @@ userdata/
 
 # Windows metadata
 *:Zone.Identifier
+/fuzz/target/
+
+# Keep generated libFuzzer corpus local; version only curated regression seeds.
+/fuzz/corpus/webm_decode/*
+!/fuzz/corpus/webm_decode/valid-webm-seed.webm
+!/fuzz/corpus/webm_decode/valid-vp9-opus-seed.webm
+/fuzz/corpus/webm_open/*
+!/fuzz/corpus/webm_open/valid-vp9.webm
+!/fuzz/corpus/webm_open/valid-vp9-opus.webm

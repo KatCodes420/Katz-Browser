@@ -1,0 +1,28 @@
+[package]
+name = "katz-media-fuzz"
+version = "0.1.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+katz-media = { path = "../crates/katz-media" }
+
+[[bin]]
+name = "webm_decode"
+path = "fuzz_targets/webm_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webm_open"
+path = "fuzz_targets/webm_open.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

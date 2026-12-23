@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rusty_vp9::{BitReader, Error as Vp9Error, Vp9Decoder, parse_uncompressed_header};
 use symphonia_core::codecs::CodecParameters;
@@ -27,6 +28,429 @@ pub const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DIMENSION: u32 = 8192;
 pub const MAX_PIXELS: u64 = 16_777_216;
+
+/// Maximum bytes read while Symphonia constructs a WebM demuxer.
+const MAX_CONTAINER_INITIALIZATION_BYTES: u64 = 1024 * 1024;
+
+struct MediaSourceInitializationBudget {
+    active: AtomicBool,
+    bytes_read: AtomicU64,
+    exceeded: AtomicBool,
+}
+
+impl Default for MediaSourceInitializationBudget {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            bytes_read: AtomicU64::new(0),
+            exceeded: AtomicBool::new(false),
+        }
+    }
+}
+
+struct MediaSourceInitializationGuard {
+    source: Box<dyn MediaSource>,
+    budget: Arc<MediaSourceInitializationBudget>,
+}
+
+impl Read for MediaSourceInitializationGuard {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() || !self.budget.active.load(Ordering::Acquire) {
+            return self.source.read(buffer);
+        }
+
+        let consumed = self.budget.bytes_read.load(Ordering::Relaxed);
+        if consumed >= MAX_CONTAINER_INITIALIZATION_BYTES {
+            self.budget.exceeded.store(true, Ordering::Release);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebM initialization metadata read budget exceeded",
+            ));
+        }
+
+        let remaining =
+            usize::try_from(MAX_CONTAINER_INITIALIZATION_BYTES - consumed).unwrap_or(usize::MAX);
+        let allowed = buffer.len().min(remaining);
+
+        let count = self.source.read(&mut buffer[..allowed])?;
+        self.budget
+            .bytes_read
+            .fetch_add(count as u64, Ordering::Relaxed);
+
+        Ok(count)
+    }
+}
+
+impl Seek for MediaSourceInitializationGuard {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.source.seek(position)
+    }
+}
+
+impl MediaSource for MediaSourceInitializationGuard {
+    fn is_seekable(&self) -> bool {
+        // Avoid Symphonia's optional post-cluster seek-position/cue scan.
+        // Katz exposes sequential media playback, not demuxer-level seeking.
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.source.byte_len()
+    }
+}
+
+const MAX_CONTAINER_ELEMENT_COUNT: u64 = 1_000_000;
+
+const EBML_SEGMENT_ID: u32 = 0x1853_8067;
+const EBML_CLUSTER_ID: u32 = 0x1f43_b675;
+const EBML_SIMPLE_BLOCK_ID: u32 = 0xa3;
+const EBML_BLOCK_GROUP_ID: u32 = 0xa0;
+const EBML_BLOCK_ID: u32 = 0xa1;
+
+/// Header-only view of an EBML element. Payload bytes are never buffered.
+#[derive(Clone, Copy, Debug)]
+struct PreflightElementHeader {
+    id: u32,
+    start: u64,
+    data_start: u64,
+    data_size: Option<u64>,
+}
+
+type PreflightReader<'a> = std::io::BufReader<&'a mut dyn MediaSource>;
+
+fn preflight_invalid(message: &'static str) -> MediaError {
+    MediaError::InvalidContainer(message.to_owned())
+}
+
+fn read_preflight_header(
+    source: &mut PreflightReader<'_>,
+    element_count: &mut u64,
+) -> Result<Option<PreflightElementHeader>, MediaError> {
+    *element_count = (*element_count)
+        .checked_add(1)
+        .ok_or(MediaError::ResourceLimit("EBML element count overflow"))?;
+
+    if *element_count > MAX_CONTAINER_ELEMENT_COUNT {
+        return Err(MediaError::ResourceLimit(
+            "container contains too many EBML elements",
+        ));
+    }
+
+    let start = source.seek(SeekFrom::Current(0))?;
+
+    let mut first = [0_u8; 1];
+    if source.read(&mut first)? == 0 {
+        return Ok(None);
+    }
+
+    let id_width = first[0].leading_zeros() as usize + 1;
+    if id_width > 4 {
+        return Err(preflight_invalid("invalid EBML element ID width"));
+    }
+
+    let mut id = u32::from(first[0]);
+    for _ in 1..id_width {
+        let mut byte = [0_u8; 1];
+        source.read_exact(&mut byte)?;
+        id = (id << 8) | u32::from(byte[0]);
+    }
+
+    let mut size_first = [0_u8; 1];
+    source.read_exact(&mut size_first)?;
+
+    let size_width = size_first[0].leading_zeros() as usize + 1;
+    if size_width > 8 {
+        return Err(preflight_invalid("invalid EBML element size width"));
+    }
+
+    let marker = 1_u8 << (8 - size_width);
+    let mut size = u64::from(size_first[0] ^ marker);
+
+    for _ in 1..size_width {
+        let mut byte = [0_u8; 1];
+        source.read_exact(&mut byte)?;
+        size = (size << 8) | u64::from(byte[0]);
+    }
+
+    let unknown_size_mask = (1_u64 << (7 * size_width)) - 1;
+    let data_size = if size == unknown_size_mask {
+        None
+    } else {
+        Some(size)
+    };
+
+    let data_start = source.seek(SeekFrom::Current(0))?;
+
+    Ok(Some(PreflightElementHeader {
+        id,
+        start,
+        data_start,
+        data_size,
+    }))
+}
+
+fn preflight_element_end(
+    header: PreflightElementHeader,
+    parent_end: u64,
+) -> Result<u64, MediaError> {
+    let size = header
+        .data_size
+        .ok_or_else(|| preflight_invalid("unexpected unknown-sized EBML child element"))?;
+
+    let end = header
+        .data_start
+        .checked_add(size)
+        .ok_or_else(|| preflight_invalid("EBML element end position overflow"))?;
+
+    if end > parent_end {
+        return Err(preflight_invalid(
+            "EBML element extends beyond its parent element",
+        ));
+    }
+
+    Ok(end)
+}
+
+fn preflight_skip_element(
+    source: &mut PreflightReader<'_>,
+    header: PreflightElementHeader,
+    parent_end: u64,
+) -> Result<(), MediaError> {
+    let end = preflight_element_end(header, parent_end)?;
+    source.seek(SeekFrom::Start(end))?;
+    Ok(())
+}
+
+/// Segment-level IDs used by Symphonia's Matroska schema.
+///
+/// They delimit an unknown-sized Cluster in the same way as Symphonia's
+/// EBML iterator: the next Segment child terminates the current Cluster.
+fn is_segment_level_element(id: u32) -> bool {
+    matches!(
+        id,
+        0x1941_a469 // Attachments
+            | 0x1043_a770 // Chapters
+            | EBML_CLUSTER_ID
+            | 0x1c53_bb6b // Cues
+            | 0x1549_a966 // Info
+            | 0x114d_9b74 // SeekHead
+            | 0x1254_c367 // Tags
+            | 0x1654_ae6b // Tracks
+    )
+}
+
+fn preflight_block_group(
+    source: &mut PreflightReader<'_>,
+    group: PreflightElementHeader,
+    cluster_end: u64,
+    element_count: &mut u64,
+) -> Result<(), MediaError> {
+    let group_end = preflight_element_end(group, cluster_end)?;
+    let mut found_block = false;
+
+    while source.seek(SeekFrom::Current(0))? < group_end {
+        let child = read_preflight_header(source, element_count)?
+            .ok_or_else(|| preflight_invalid("truncated BlockGroup element"))?;
+
+        if child.id == EBML_BLOCK_ID {
+            if found_block {
+                return Err(preflight_invalid("BlockGroup contains more than one Block"));
+            }
+
+            let block_end = preflight_element_end(child, group_end)?;
+            let block_size = child
+                .data_size
+                .expect("preflight_element_end checked the Block size");
+
+            if block_size > MAX_PACKET_BYTES as u64 {
+                return Err(MediaError::ResourceLimit(
+                    "compressed Matroska block exceeds 16 MiB",
+                ));
+            }
+
+            found_block = true;
+            source.seek(SeekFrom::Start(block_end))?;
+        } else {
+            // BlockGroup's other fields are scalar or ignored by Symphonia's
+            // packet extraction path. Validate and skip them without buffering.
+            preflight_skip_element(source, child, group_end)?;
+        }
+    }
+
+    if source.seek(SeekFrom::Current(0))? != group_end {
+        return Err(preflight_invalid("BlockGroup element boundary mismatch"));
+    }
+
+    if !found_block {
+        return Err(preflight_invalid("BlockGroup does not contain a Block"));
+    }
+
+    Ok(())
+}
+
+fn preflight_cluster(
+    source: &mut PreflightReader<'_>,
+    cluster: PreflightElementHeader,
+    segment_end: u64,
+    element_count: &mut u64,
+) -> Result<(), MediaError> {
+    let unknown_size = cluster.data_size.is_none();
+    let cluster_end = match cluster.data_size {
+        Some(_) => preflight_element_end(cluster, segment_end)?,
+        None => segment_end,
+    };
+
+    loop {
+        let position = source.seek(SeekFrom::Current(0))?;
+        if position == cluster_end {
+            return Ok(());
+        }
+        if position > cluster_end {
+            return Err(preflight_invalid("Cluster extends beyond its parent"));
+        }
+
+        let child = read_preflight_header(source, element_count)?
+            .ok_or_else(|| preflight_invalid("truncated Cluster element"))?;
+
+        if is_segment_level_element(child.id) {
+            if unknown_size {
+                // Leave the Segment-level element for scan_segment.
+                source.seek(SeekFrom::Start(child.start))?;
+                return Ok(());
+            }
+
+            return Err(preflight_invalid(
+                "Segment-level element encountered inside a sized Cluster",
+            ));
+        }
+
+        match child.id {
+            EBML_SIMPLE_BLOCK_ID => {
+                let block_end = preflight_element_end(child, cluster_end)?;
+                let block_size = child
+                    .data_size
+                    .expect("preflight_element_end checked the SimpleBlock size");
+
+                if block_size > MAX_PACKET_BYTES as u64 {
+                    return Err(MediaError::ResourceLimit(
+                        "compressed Matroska block exceeds 16 MiB",
+                    ));
+                }
+
+                source.seek(SeekFrom::Start(block_end))?;
+            }
+            EBML_BLOCK_GROUP_ID => {
+                preflight_block_group(source, child, cluster_end, element_count)?;
+            }
+            _ => {
+                // Timestamp, CRC-32, Void, and all other Cluster children
+                // are skipped without allocating their payloads.
+                preflight_skip_element(source, child, cluster_end)?;
+            }
+        }
+    }
+}
+
+fn preflight_segment(
+    source: &mut PreflightReader<'_>,
+    segment: PreflightElementHeader,
+    source_len: u64,
+    element_count: &mut u64,
+) -> Result<(), MediaError> {
+    let segment_end = match segment.data_size {
+        Some(_) => preflight_element_end(segment, source_len)?,
+        None => source_len,
+    };
+
+    while source.seek(SeekFrom::Current(0))? < segment_end {
+        let child = read_preflight_header(source, element_count)?
+            .ok_or_else(|| preflight_invalid("truncated Segment element"))?;
+
+        if child.id == EBML_CLUSTER_ID {
+            preflight_cluster(source, child, segment_end, element_count)?;
+        } else {
+            // Segment metadata is bounded by the separate initialization
+            // read budget. Here we only validate its declared extent.
+            preflight_skip_element(source, child, segment_end)?;
+        }
+    }
+
+    if source.seek(SeekFrom::Current(0))? != segment_end {
+        return Err(preflight_invalid("Segment element boundary mismatch"));
+    }
+
+    Ok(())
+}
+
+fn preflight_webm_packet_sizes(source: &mut dyn MediaSource) -> Result<(), MediaError> {
+    if !source.is_seekable() {
+        return Err(preflight_invalid(
+            "WebM packet preflight requires a seekable media source",
+        ));
+    }
+
+    let source_len = match source.byte_len() {
+        Some(length) => length,
+        None => source.seek(SeekFrom::End(0))?,
+    };
+
+    if source_len > MAX_INPUT_BYTES {
+        return Err(MediaError::ResourceLimit("input data exceeds 64 MiB"));
+    }
+
+    source.seek(SeekFrom::Start(0))?;
+    let mut reader = std::io::BufReader::new(source);
+
+    let mut element_count = 0_u64;
+    let mut found_segment = false;
+
+    while reader.seek(SeekFrom::Current(0))? < source_len {
+        let header = read_preflight_header(&mut reader, &mut element_count)?
+            .ok_or_else(|| preflight_invalid("missing WebM Segment"))?;
+
+        if header.id == EBML_SEGMENT_ID {
+            preflight_segment(&mut reader, header, source_len, &mut element_count)?;
+            found_segment = true;
+            break;
+        }
+
+        // The EBML header and any preceding top-level elements must have
+        // known, bounded sizes.
+        preflight_skip_element(&mut reader, header, source_len)?;
+    }
+
+    if !found_segment {
+        return Err(preflight_invalid("WebM Segment element not found"));
+    }
+
+    // Symphonia must begin at the original EBML header.
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+fn open_mkv_demuxer(mut source: Box<dyn MediaSource>) -> Result<MkvReader<'static>, MediaError> {
+    preflight_webm_packet_sizes(source.as_mut())?;
+    let budget = Arc::new(MediaSourceInitializationBudget::default());
+    let guarded_source = MediaSourceInitializationGuard {
+        source,
+        budget: Arc::clone(&budget),
+    };
+
+    let stream = MediaSourceStream::new(Box::new(guarded_source), Default::default());
+    let result = MkvReader::try_new(stream, FormatOptions::default());
+
+    budget.active.store(false, Ordering::Release);
+
+    // Check independently of `result`: the Matroska reader can stop scanning
+    // on some read errors rather than propagate them.
+    if budget.exceeded.load(Ordering::Acquire) {
+        return Err(MediaError::ResourceLimit(
+            "container initialization metadata exceeds 1 MiB",
+        ));
+    }
+
+    result.map_err(|error| MediaError::InvalidContainer(error.to_string()))
+}
 
 #[derive(Debug)]
 pub enum MediaError {
@@ -152,10 +576,7 @@ impl WebmVp9Decoder {
     }
 
     fn from_source(source: Box<dyn MediaSource>) -> Result<Self, MediaError> {
-        let stream = MediaSourceStream::new(source, Default::default());
-
-        let demuxer = MkvReader::try_new(stream, FormatOptions::default())
-            .map_err(|error| MediaError::InvalidContainer(error.to_string()))?;
+        let demuxer = open_mkv_demuxer(source)?;
 
         let video_track = demuxer
             .tracks()
@@ -184,6 +605,19 @@ impl WebmVp9Decoder {
             time_base: video_track.1,
             demux_eof: false,
         })
+    }
+
+    /// Returns the container-reported video duration in seconds.
+    ///
+    /// Returns `None` when the container does not provide usable duration
+    /// metadata.
+    pub fn duration_seconds(&self) -> Option<f64> {
+        let media_info = self.demuxer.media_info();
+        let duration = media_info.duration?;
+        let time_base = media_info.time_base?;
+        let seconds = time_base.calc_duration(duration)?.as_secs_f64();
+
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
     }
 
     /// Returns the next decoded frame, or `None` after the video ends.
@@ -283,10 +717,7 @@ impl WebmOpusDecoder {
     }
 
     fn from_source(source: Box<dyn MediaSource>) -> Result<Self, MediaError> {
-        let stream = MediaSourceStream::new(source, Default::default());
-
-        let demuxer = MkvReader::try_new(stream, FormatOptions::default())
-            .map_err(|error| MediaError::InvalidContainer(error.to_string()))?;
+        let demuxer = open_mkv_demuxer(source)?;
 
         let (audio_track_id, time_base, codec_params): (u32, TimeBase, AudioCodecParameters) =
             demuxer
@@ -626,6 +1057,45 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9.webm");
 
     #[test]
+    fn demuxer_initialization_read_budget_is_enforced_and_then_released() {
+        let bytes = vec![0xA5; MAX_CONTAINER_INITIALIZATION_BYTES as usize + 32];
+        let budget = Arc::new(MediaSourceInitializationBudget::default());
+
+        let mut source = MediaSourceInitializationGuard {
+            source: Box::new(std::io::Cursor::new(bytes)),
+            budget: Arc::clone(&budget),
+        };
+
+        assert!(!source.is_seekable());
+
+        let mut buffer = [0_u8; 8192];
+        let mut total = 0_u64;
+
+        loop {
+            match source.read(&mut buffer) {
+                Ok(0) => panic!("test source unexpectedly reached EOF"),
+                Ok(count) => total += count as u64,
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(total, MAX_CONTAINER_INITIALIZATION_BYTES);
+        assert!(budget.exceeded.load(Ordering::Acquire));
+
+        budget.active.store(false, Ordering::Release);
+
+        let remaining = source
+            .read(&mut buffer)
+            .expect("normal media reads should resume after initialization");
+
+        assert_eq!(remaining, 32);
+        assert_eq!(&buffer[..remaining], &[0xA5; 32]);
+    }
+
+    #[test]
     fn decodes_vp9_webm_from_owned_bytes() {
         let mut decoder =
             WebmVp9Decoder::from_vec(FIXTURE.to_vec()).expect("owned WebM data should open");
@@ -641,6 +1111,19 @@ mod tests {
             frame.rgba.len(),
             frame.width as usize * frame.height as usize * 4
         );
+    }
+
+    #[test]
+    fn exposes_container_video_duration() {
+        let decoder = WebmVp9Decoder::from_bytes(FIXTURE).expect("test WebM should open");
+
+        let duration = decoder
+            .duration_seconds()
+            .expect("fixture should expose its container duration");
+
+        assert!(duration.is_finite());
+        assert!(duration > 0.0);
+        assert!(duration < 10.0);
     }
 
     #[test]
@@ -776,5 +1259,413 @@ mod tests {
             validate_dimensions(MAX_DIMENSION + 1, 16),
             Err(MediaError::ResourceLimit(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod ebml_preflight_tests {
+    use super::*;
+
+    fn encode_element_size(size: usize) -> Vec<u8> {
+        let size = size as u64;
+
+        for width in 1..=8 {
+            let data_bits = 7 * width;
+            let reserved_unknown = (1_u64 << data_bits) - 1;
+
+            if size < reserved_unknown {
+                let encoded = size | (1_u64 << data_bits);
+                return (0..width)
+                    .rev()
+                    .map(|shift| (encoded >> (shift * 8)) as u8)
+                    .collect();
+            }
+        }
+
+        panic!("test EBML element is too large");
+    }
+
+    fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut result = id.to_vec();
+        result.extend(encode_element_size(payload.len()));
+        result.extend_from_slice(payload);
+        result
+    }
+
+    fn unknown_master(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut result = id.to_vec();
+        result.push(0xff);
+        result.extend_from_slice(payload);
+        result
+    }
+
+    fn source_for(bytes: Vec<u8>) -> SharedMemorySource {
+        SharedMemorySource {
+            bytes: Arc::new(bytes),
+            position: 0,
+        }
+    }
+
+    fn encode_size_vint_with_width(value: u64, width: usize) -> Vec<u8> {
+        assert!((1..=8).contains(&width));
+
+        let data_bits = 7 * width;
+        let maximum = (1_u64 << data_bits) - 1;
+        assert!(value <= maximum);
+
+        let encoded = value | (1_u64 << data_bits);
+
+        (0..width)
+            .rev()
+            .map(|shift| (encoded >> (shift * 8)) as u8)
+            .collect()
+    }
+
+    fn header_for_size_vint(
+        width: usize,
+        value: u64,
+    ) -> Result<PreflightElementHeader, MediaError> {
+        let mut bytes = vec![0xec];
+        bytes.extend(encode_size_vint_with_width(value, width));
+
+        let mut source = source_for(bytes);
+        let mut reader = std::io::BufReader::new(&mut source as &mut dyn MediaSource);
+        let mut count = 0;
+
+        read_preflight_header(&mut reader, &mut count)?
+            .ok_or_else(|| preflight_invalid("test header unexpectedly missing"))
+    }
+
+    fn source_with_void_cluster_children(child_count: usize) -> SharedMemorySource {
+        let mut payload = Vec::with_capacity(child_count * 2);
+
+        for _ in 0..child_count {
+            payload.extend_from_slice(&[0xec, 0x80]);
+        }
+
+        let cluster = element(&[0x1f, 0x43, 0xb6, 0x75], &payload);
+        source_for(wrap_in_unknown_segment(&cluster))
+    }
+
+    fn wrap_in_unknown_segment(payload: &[u8]) -> Vec<u8> {
+        unknown_master(&[0x18, 0x53, 0x80, 0x67], payload)
+    }
+
+    #[test]
+    fn rejects_oversized_simple_block_before_demuxing() {
+        let payload = vec![0_u8; MAX_PACKET_BYTES + 1];
+        let block = element(&[0xa3], &payload);
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &block);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_block_inside_block_group_before_demuxing() {
+        let payload = vec![0_u8; MAX_PACKET_BYTES + 1];
+        let block = element(&[0xa1], &payload);
+        let group = element(&[0xa0], &block);
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &group);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_unknown_cluster_followed_by_segment_sibling_and_another_cluster() {
+        let small_block = element(&[0xa3], &[0x81, 0x00, 0x00, 0x00]);
+        let first_cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &small_block);
+        let tracks = element(&[0x16, 0x54, 0xae, 0x6b], &[]);
+        let second_cluster = element(&[0x1f, 0x43, 0xb6, 0x75], &small_block);
+
+        let mut segment_payload = first_cluster;
+        segment_payload.extend(tracks);
+        segment_payload.extend(second_cluster);
+
+        let mut source = source_for(wrap_in_unknown_segment(&segment_payload));
+
+        assert!(preflight_webm_packet_sizes(&mut source).is_ok());
+        assert_eq!(source.position, 0);
+    }
+
+    #[test]
+    fn rejects_unknown_sized_simple_block() {
+        let mut block = vec![0xa3, 0xff];
+        block.extend_from_slice(&[0x81, 0x00, 0x00, 0x00]);
+
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &block);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_block_extent_past_cluster_boundary() {
+        let mut block = vec![0xa3];
+        block.extend(encode_element_size(100));
+        block.push(0x81);
+
+        let cluster = element(&[0x1f, 0x43, 0xb6, 0x75], &block);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_element_id() {
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &[0x1f]);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(preflight_webm_packet_sizes(&mut source).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_element_size() {
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &[0xa3]);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(preflight_webm_packet_sizes(&mut source).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_prefixed_element_id_vint() {
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &[0x00]);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_zero_prefixed_element_size_vint() {
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &[0xa3, 0x00]);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_metadata_element_past_cluster_boundary() {
+        let mut void = vec![0xec];
+        void.extend(encode_element_size(64));
+
+        let cluster = element(&[0x1f, 0x43, 0xb6, 0x75], &void);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_block_group_without_block() {
+        let void = element(&[0xec], &[]);
+        let group = element(&[0xa0], &void);
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &group);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_block_group_with_duplicate_blocks() {
+        let block = element(&[0xa1], &[0x81, 0x00, 0x00, 0x00]);
+        let mut group_payload = block.clone();
+        group_payload.extend_from_slice(&block);
+
+        let group = element(&[0xa0], &group_payload);
+        let cluster = unknown_master(&[0x1f, 0x43, 0xb6, 0x75], &group);
+        let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_all_supported_element_id_widths() {
+        for width in 1..=4 {
+            let mut id_bytes = vec![0x80_u8 >> (width - 1)];
+            for index in 1..width {
+                id_bytes.push(index as u8);
+            }
+
+            let expected_id = id_bytes
+                .iter()
+                .fold(0_u32, |id, byte| (id << 8) | u32::from(*byte));
+
+            let mut bytes = id_bytes;
+            bytes.push(0x80); // Zero-sized element.
+
+            let mut source = source_for(bytes);
+            let mut reader = std::io::BufReader::new(&mut source as &mut dyn MediaSource);
+            let mut count = 0;
+
+            let header = read_preflight_header(&mut reader, &mut count)
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(header.id, expected_id, "ID width {width}");
+            assert_eq!(header.data_size, Some(0), "ID width {width}");
+        }
+    }
+
+    #[test]
+    fn recognizes_unknown_size_vint_at_every_supported_width() {
+        for width in 1..=8 {
+            let data_bits = 7 * width;
+            let unknown_size = (1_u64 << data_bits) - 1;
+
+            let header = header_for_size_vint(width, unknown_size)
+                .unwrap_or_else(|error| panic!("width {width}: {error}"));
+
+            assert_eq!(header.data_size, None, "size width {width}");
+        }
+    }
+
+    #[test]
+    fn recognizes_maximum_known_size_vint_at_every_supported_width() {
+        for width in 1..=8 {
+            let data_bits = 7 * width;
+            let unknown_size = (1_u64 << data_bits) - 1;
+            let maximum_known_size = unknown_size - 1;
+
+            let header = header_for_size_vint(width, maximum_known_size)
+                .unwrap_or_else(|error| panic!("width {width}: {error}"));
+
+            assert_eq!(
+                header.data_size,
+                Some(maximum_known_size),
+                "size width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_multibyte_size_vints() {
+        for width in 2..=8 {
+            let marker = 1_u8 << (8 - width);
+            let bytes = vec![0xec, marker];
+
+            let mut source = source_for(bytes);
+            let mut reader = std::io::BufReader::new(&mut source as &mut dyn MediaSource);
+            let mut count = 0;
+
+            assert!(
+                read_preflight_header(&mut reader, &mut count).is_err(),
+                "truncated size VINT width {width} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_element_end_integer_overflow() {
+        let header = PreflightElementHeader {
+            id: EBML_SIMPLE_BLOCK_ID,
+            start: u64::MAX - 2,
+            data_start: u64::MAX - 2,
+            data_size: Some(3),
+        };
+
+        assert!(matches!(
+            preflight_element_end(header, u64::MAX),
+            Err(MediaError::InvalidContainer(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_container_at_exact_element_count_limit() {
+        // One Segment header + one Cluster header + MAX-2 child headers.
+        let child_count = (MAX_CONTAINER_ELEMENT_COUNT - 2) as usize;
+        let mut source = source_with_void_cluster_children(child_count);
+
+        assert!(
+            preflight_webm_packet_sizes(&mut source).is_ok(),
+            "container at exact element-count limit was rejected"
+        );
+        assert_eq!(source.position, 0);
+    }
+
+    #[test]
+    fn rejects_container_with_too_many_elements() {
+        // One Segment header + one Cluster header + MAX-1 child headers.
+        let child_count = (MAX_CONTAINER_ELEMENT_COUNT - 1) as usize;
+        let mut source = source_with_void_cluster_children(child_count);
+
+        assert!(matches!(
+            preflight_webm_packet_sizes(&mut source),
+            Err(MediaError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn every_truncated_prefix_of_a_valid_file_is_panic_free() {
+        let block = element(&[0xa3], &[0x81, 0x00, 0x00, 0x00]);
+        let cluster = element(&[0x1f, 0x43, 0xb6, 0x75], &block);
+        let fixture = wrap_in_unknown_segment(&cluster);
+
+        for end in 0..fixture.len() {
+            let mut source = source_for(fixture[..end].to_vec());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = preflight_webm_packet_sizes(&mut source);
+            }));
+
+            assert!(
+                outcome.is_ok(),
+                "preflight panicked on truncated fixture prefix of {end} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_malformed_payloads_are_panic_free() {
+        let mut state = 0x6d2b_79f5_u32;
+
+        for case in 0..256 {
+            let length = (case * 37) % 192;
+            let mut payload = Vec::with_capacity(length);
+
+            for _ in 0..length {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                payload.push((state >> 24) as u8);
+            }
+
+            let cluster = element(&[0x1f, 0x43, 0xb6, 0x75], &payload);
+            let mut source = source_for(wrap_in_unknown_segment(&cluster));
+
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = preflight_webm_packet_sizes(&mut source);
+            }));
+
+            assert!(
+                outcome.is_ok(),
+                "preflight panicked on deterministic malformed case {case}"
+            );
+        }
     }
 }
