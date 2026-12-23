@@ -1325,6 +1325,21 @@ impl KatzBrowserSession {
     /// The response is delivered by process_async_media_completions() on the
     /// browser-session owner thread. Network workers never mutate the session.
     pub fn request_media_resource(&self, src: &str) -> Result<u64, String> {
+        self.request_media_resource_with_limit(src, MAX_MEDIA_RESOURCE_BYTES)
+    }
+
+    /// Request a media resource with an explicitly bounded response size.
+    pub fn request_media_resource_with_limit(
+        &self,
+        src: &str,
+        max_bytes: usize,
+    ) -> Result<u64, String> {
+        if max_bytes == 0 || max_bytes > MAX_MEDIA_RESOURCE_BYTES {
+            return Err(format!(
+                "Media resource limit must be between 1 and {MAX_MEDIA_RESOURCE_BYTES} bytes."
+            ));
+        }
+
         let src = src.trim();
         if src.is_empty() {
             return Err("The media URL is empty.".to_owned());
@@ -1370,7 +1385,7 @@ impl KatzBrowserSession {
             src: media_url.as_str().to_owned(),
             origin: document_url.origin().ascii_serialization(),
             base_url: None,
-            max_bytes: MAX_MEDIA_RESOURCE_BYTES,
+            max_bytes,
         };
 
         // Native media playback uses No-CORS semantics by default. Credentials
