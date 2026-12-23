@@ -31,6 +31,17 @@ use url::Url;
 const CONTROL_QUEUE_CAPACITY: usize = 256;
 const MAX_PENDING_RESOURCE_REQUESTS_PER_DOCUMENT: usize = 8;
 
+fn allocate_monotonic_id(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(current),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 struct ControlInboxState {
     messages: VecDeque<IpcMessage>,
     closed: bool,
@@ -627,13 +638,8 @@ impl IpcResourceLoader {
             .resource_context_id()
             .ok_or_else(|| ipc_failed("renderer has no frame document context"))?;
 
-        let frame_id = self
-            .shared
-            .next_frame_id
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| ipc_failed("renderer frame ID space exhausted"))?;
+        let frame_id = allocate_monotonic_id(&self.shared.next_frame_id)
+            .ok_or_else(|| ipc_failed("renderer frame ID space exhausted"))?;
 
         let write_result = self
             .shared
@@ -932,13 +938,8 @@ impl IpcResourceLoader {
             .resource_context_id()
             .ok_or_else(|| ipc_failed("renderer has no resource document context"))?;
 
-        let request_id = self
-            .shared
-            .next_request_id
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| ipc_failed("resource request ID space exhausted"))?;
+        let request_id = allocate_monotonic_id(&self.shared.next_request_id)
+            .ok_or_else(|| ipc_failed("resource request ID space exhausted"))?;
 
         let assembler = ResourceResponseAssembler::new(request_id, request.max_bytes)
             .map_err(|error| ipc_failed(&error.to_string()))?;
@@ -1645,6 +1646,58 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     const TEST_CONTEXT_ID: [u8; 16] = [7; 16];
+
+    #[test]
+    fn monotonic_id_allocator_returns_sequential_ids() {
+        let counter = std::sync::atomic::AtomicU64::new(1);
+
+        assert_eq!(allocate_monotonic_id(&counter), Some(1));
+        assert_eq!(allocate_monotonic_id(&counter), Some(2));
+        assert_eq!(allocate_monotonic_id(&counter), Some(3));
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn monotonic_id_allocator_does_not_wrap_at_u64_max() {
+        let counter = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+        assert_eq!(allocate_monotonic_id(&counter), None);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn monotonic_id_allocator_returns_unique_ids_concurrently() {
+        const WORKERS: usize = 8;
+        const IDS_PER_WORKER: usize = 256;
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+        let mut workers = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let counter = std::sync::Arc::clone(&counter);
+            workers.push(std::thread::spawn(move || {
+                (0..IDS_PER_WORKER)
+                    .map(|_| {
+                        allocate_monotonic_id(&counter).expect("ID allocation should not exhaust")
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+
+        let mut ids = Vec::with_capacity(WORKERS * IDS_PER_WORKER);
+        for worker in workers {
+            ids.extend(worker.join().expect("allocator worker panicked"));
+        }
+
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (1..=(WORKERS * IDS_PER_WORKER) as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::Acquire),
+            (WORKERS * IDS_PER_WORKER + 1) as u64
+        );
+    }
 
     fn connected_tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2663,7 +2716,7 @@ mod tests {
 
         assert_eq!(inbox.try_recv().unwrap(), Some(wheel(1.0)));
         assert!(inbox.try_recv().is_err());
-        assert!(inbox.push(wheel(2.0)) == false);
+        assert!(!inbox.push(wheel(2.0)));
     }
 
     #[test]
