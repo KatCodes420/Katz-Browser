@@ -40,6 +40,9 @@ use katz_layout::{
 use katz_net::{BinaryResourceFetchResponse, KatzNetworkLoader};
 use url::Url;
 
+mod ipc_resource_loader;
+pub use ipc_resource_loader::IpcResourceLoader;
+
 /// Maximum size of a downloaded WebM media resource (64 MiB).
 pub const MAX_MEDIA_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
 

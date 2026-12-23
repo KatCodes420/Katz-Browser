@@ -1346,6 +1346,7 @@ dependencies = [
  "katz-css",
  "katz-dom",
  "katz-image",
+ "katz-ipc",
  "katz-layout",
  "katz-net",
  "url",
@@ -1381,15 +1382,20 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "fontdue",
+ "katz-broker",
  "katz-browser",
  "katz-core",
  "katz-css",
  "katz-dom",
+ "katz-ipc",
  "katz-layout",
  "katz-media",
+ "katz-net",
  "katz-render",
+ "katz-sandbox",
  "rtrb",
  "softbuffer",
+ "url",
  "winit",
 ]
 

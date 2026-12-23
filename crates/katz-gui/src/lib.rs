@@ -1,3 +1,5 @@
+pub mod renderer_host;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

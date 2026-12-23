@@ -9,6 +9,10 @@ name = "katz_gui"
 path = "src/lib.rs"
 
 [dependencies]
+katz-broker = { path = "../katz-broker" }
+katz-net = { path = "../katz-net" }
+url = "2.5"
+katz-ipc = { path = "../katz-ipc" }
 katz-dom = { path = "../katz-dom" }
 katz-browser = { path = "../katz-browser" }
 katz-css = { path = "../katz-css" }
@@ -23,6 +27,15 @@ rtrb = "0.4.1"
 
 [dev-dependencies]
 katz-core = { path = "../katz-core" }
+
+[target.'cfg(windows)'.dependencies]
+katz-sandbox = { path = "../katz-sandbox" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+katz-sandbox = { path = "../katz-sandbox" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+katz-sandbox = { path = "../katz-sandbox" }
 
 [lints]
 workspace = true
