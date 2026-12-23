@@ -1,66 +1,93 @@
+mod address_bar;
+mod async_completions;
+mod audio_backend;
+mod host_input;
+mod host_scroll;
+mod html_video_controls;
+mod isolated_html_video_audio;
+mod isolated_renderer_state;
+mod keyboard_input;
+mod media_completions;
+mod navigation;
+mod page_input;
+mod pointer_input;
+mod renderer_compositor;
+mod renderer_control;
 pub mod renderer_host;
+mod renderer_presentation;
+mod scrolling;
+mod toolbar;
+mod video_playback;
+mod window_rendering;
+use audio_backend::LocalAudioPlayback;
+#[cfg(test)]
+use audio_backend::{
+    AudioPlaybackClock, AudioUnderrunStats, convert_audio_frame, decode_audio_file, fade_out_audio,
+    fill_audio_output, trim_audio_frame_to_start,
+};
+use host_input::*;
+use host_scroll::*;
+#[cfg(test)]
+use html_video_controls::{format_video_time, video_timeline_position_seconds};
+use isolated_html_video_audio::IsolatedHtmlVideoAudio;
+use isolated_renderer_state::IsolatedRendererState;
+use toolbar::*;
+use video_playback::*;
 
+#[cfg(test)]
+use katz_media::VideoFrame;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{Receiver, TryRecvError};
+#[cfg(test)]
 use std::thread;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rtrb::{Consumer, Producer, RingBuffer};
+#[cfg(test)]
+use rtrb::RingBuffer;
 
 use fontdue::{Font as UiFont, FontSettings};
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     error::Error,
     fs,
-    num::NonZeroU32,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use katz_browser::{KatzBrowserSession, KeyboardEventData, MouseEventData};
+use crate::renderer_host::{RendererHtmlVideoMediaBudget, RendererProcessHost};
+use katz_browser::{KatzBrowserSession, KeyboardEventData};
 use katz_css::{ComputedStyles, MediaContext, MediaType};
 use katz_dom::{Document, ElementNamespace, NodeId, NodeKind};
-use katz_layout::{LayoutBox, LayoutOptions, LayoutTree, Rect};
-use katz_media::{AudioFrame, MediaError, VideoFrame, WebmOpusDecoder, WebmVp9Decoder};
-use katz_render::{RenderOptions, Renderer, ScrollOffset};
+use katz_ipc::{BrowserInputModifiers, HtmlVideoPlaybackCommand, IpcMessageKind};
+use katz_layout::{LayoutOptions, LayoutTree, Rect};
+#[cfg(test)]
+use katz_media::{AudioFrame, WebmOpusDecoder};
+
+use katz_render::{Renderer, ScrollOffset};
 use softbuffer::{Context, Surface};
+use url::Url;
+#[cfg(test)]
+use winit::keyboard::NamedKey;
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+    event::{ElementState, Ime, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
-    keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
+    keyboard::{Key, ModifiersState},
     window::{Window, WindowId},
 };
+#[cfg(test)]
+use winit::{event::MouseButton, keyboard::PhysicalKey};
 
 type WindowRef = Rc<Window>;
 type WindowSurface = Surface<OwnedDisplayHandle, WindowRef>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TabStop {
-    node_id: NodeId,
-    tab_index: i32,
-    document_order: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum KeyboardActivationKey {
-    Enter,
-    Space,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PendingKeyboardActivation {
-    event_target: NodeId,
-    activation_target: Option<NodeId>,
-    keydown_allowed: bool,
-}
-
-mod renderer_input;
-pub use renderer_input::RendererInputDispatcher;
 fn has_attribute(document: &Document, id: NodeId, name: &str) -> bool {
     document.get_attribute(id, name).ok().flatten().is_some()
 }
@@ -73,1684 +100,45 @@ fn element_attribute(document: &Document, id: NodeId, name: &str) -> Option<Stri
         .map(str::to_owned)
 }
 
-fn is_naturally_tabbable(
-    document: &Document,
-    id: NodeId,
-    namespace: ElementNamespace,
-    tag_name: &str,
-) -> bool {
-    if namespace != ElementNamespace::Html {
-        return false;
-    }
+/// Collect connected HTML <video src> elements in document order.
+///
+/// The resource loader resolves relative URLs against the document base URL.
+fn document_video_sources(session: &KatzBrowserSession) -> VecDeque<(usize, String)> {
+    let mut sources = VecDeque::new();
 
-    match tag_name {
-        "a" | "area" => has_attribute(document, id, "href"),
-        "button" | "select" | "textarea" => true,
-        "input" => !element_attribute(document, id, "type")
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("hidden")),
-        "iframe" | "object" | "embed" => true,
-        "audio" | "video" => has_attribute(document, id, "controls"),
-        _ => element_attribute(document, id, "contenteditable").is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "" | "true" | "plaintext-only"
-            )
-        }),
-    }
-}
-
-fn is_disabled_control(document: &Document, id: NodeId, tag_name: &str) -> bool {
-    matches!(tag_name, "button" | "input" | "select" | "textarea")
-        && has_attribute(document, id, "disabled")
-}
-
-fn collect_tab_stops(
-    document: &Document,
-    styles: &ComputedStyles,
-    layout: &LayoutTree,
-) -> Vec<TabStop> {
-    fn visit(
-        document: &Document,
-        styles: &ComputedStyles,
-        layout: &LayoutTree,
-        id: NodeId,
-        next_order: &mut usize,
-        stops: &mut Vec<TabStop>,
-    ) {
-        let Some(node) = document.get(id) else {
-            return;
-        };
-
-        let order = *next_order;
-        *next_order += 1;
-
-        if let NodeKind::Element(element) = node.kind() {
-            // Inert subtrees and display:none/hidden subtrees do not
-            // participate in sequential keyboard focus navigation.
-            if has_attribute(document, id, "inert") || !styles.is_displayed(document, id) {
-                return;
-            }
-
-            let tag_name = element.tag_name.to_ascii_lowercase();
-            let explicit_tab_index = element_attribute(document, id, "tabindex")
-                .and_then(|value| value.trim().parse::<i32>().ok());
-
-            let eligible_by_tabindex = explicit_tab_index.is_some_and(|value| value >= 0);
-            let naturally_tabbable = explicit_tab_index.is_none()
-                && is_naturally_tabbable(document, id, element.namespace, &tag_name);
-
-            let tab_index = explicit_tab_index.unwrap_or(0);
-
-            if (eligible_by_tabindex || naturally_tabbable)
-                && !is_disabled_control(document, id, &tag_name)
-                && styles.is_visible(document, id)
-                && layout.get(id).is_some()
-            {
-                stops.push(TabStop {
-                    node_id: id,
-                    tab_index,
-                    document_order: order,
-                });
-            }
-        }
-
-        // Do not prune visibility:hidden elements: a descendant can
-        // explicitly restore visibility. Their own focusability is
-        // filtered by is_visible above.
-        let children = node.children().to_vec();
-        for child in children {
-            visit(document, styles, layout, child, next_order, stops);
-        }
-    }
-
-    let mut stops = Vec::new();
-    let mut next_order = 0;
-    visit(
-        document,
-        styles,
-        layout,
-        document.root(),
-        &mut next_order,
-        &mut stops,
-    );
-
-    // Positive tabindex values come first in ascending order. Ties,
-    // tabindex=0 and naturally tabbable elements retain DOM order.
-    stops.sort_by_key(|stop| (stop.tab_index == 0, stop.tab_index, stop.document_order));
-
-    stops
-}
-
-fn next_tab_stop(stops: &[TabStop], active: Option<NodeId>, backwards: bool) -> Option<NodeId> {
-    if stops.is_empty() {
-        return None;
-    }
-
-    let current_index =
-        active.and_then(|active_id| stops.iter().position(|stop| stop.node_id == active_id));
-
-    let next_index = match current_index {
-        Some(index) if backwards => (index + stops.len() - 1) % stops.len(),
-        Some(index) => (index + 1) % stops.len(),
-        None if backwards => stops.len() - 1,
-        None => 0,
+    let Some(runtime) = session.runtime() else {
+        return sources;
     };
 
-    Some(stops[next_index].node_id)
-}
-
-fn collect_mouse_focus_targets(
-    document: &Document,
-    styles: &ComputedStyles,
-    layout: &LayoutTree,
-) -> Vec<(NodeId, usize, usize)> {
-    fn visit(
-        document: &Document,
-        styles: &ComputedStyles,
-        layout: &LayoutTree,
-        id: NodeId,
-        order: &mut usize,
-        targets: &mut Vec<(NodeId, usize, usize)>,
-    ) {
-        let Some(node) = document.get(id) else {
-            return;
-        };
-
-        let document_order = *order;
-        *order += 1;
-
-        if let NodeKind::Element(element) = node.kind() {
-            if has_attribute(document, id, "inert") || !styles.is_displayed(document, id) {
-                return;
-            }
-
-            let tag_name = element.tag_name.to_ascii_lowercase();
-            let explicit_tabindex = element_attribute(document, id, "tabindex")
-                .and_then(|value| value.trim().parse::<i32>().ok())
-                .is_some();
-
-            let focusable = explicit_tabindex
-                || is_naturally_tabbable(document, id, element.namespace, &tag_name);
-
-            if focusable
-                && !is_disabled_control(document, id, &tag_name)
-                && styles.is_visible(document, id)
-                && layout.get(id).is_some()
-            {
-                targets.push((id, layout.ancestor_boxes(id).len(), document_order));
-            }
-        }
-
-        let children = node.children().to_vec();
-        for child in children {
-            visit(document, styles, layout, child, order, targets);
-        }
-    }
-
-    let mut targets = Vec::new();
-    let mut order = 0;
-
-    visit(
-        document,
-        styles,
-        layout,
-        document.root(),
-        &mut order,
-        &mut targets,
-    );
-
-    targets
-}
-
-fn point_inside_overflow_clips(
-    layout: &LayoutTree,
-    styles: &ComputedStyles,
-    target: NodeId,
-    page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, ScrollOffset>,
-    x: f32,
-    y: f32,
-) -> bool {
-    for ancestor in layout.ancestor_boxes(target) {
-        let Some(style) = styles.get(ancestor.node_id) else {
-            continue;
-        };
-
-        let (overflow_x, overflow_y) = style.overflow_axes();
-        let clips =
-            |value: &str| matches!(value, "hidden" | "clip" | "auto" | "scroll" | "overlay");
-
-        let clip_x = clips(&overflow_x);
-        let clip_y = clips(&overflow_y);
-
-        if !clip_x && !clip_y {
-            continue;
-        }
-
-        let parent_scroll = effective_gui_scroll(
-            layout.ancestor_boxes(ancestor.node_id),
-            page_scroll_y,
-            scroll_offsets,
-        );
-
-        let port = ancestor.padding_box;
-        let screen_left = port.x - parent_scroll.x;
-        let screen_right = port.right() - parent_scroll.x;
-        let screen_top = port.y - parent_scroll.y;
-        let screen_bottom = port.bottom() - parent_scroll.y;
-
-        if clip_x && (x < screen_left || x >= screen_right) {
-            return false;
-        }
-
-        if clip_y && (y < screen_top || y >= screen_bottom) {
-            return false;
-        }
-    }
-
-    true
-}
-
-fn mouse_event_data(
-    client_x: f64,
-    client_y: f64,
-    button: i16,
-    buttons: u16,
-    modifiers: ModifiersState,
-) -> MouseEventData {
-    MouseEventData {
-        client_x,
-        client_y,
-        button,
-        buttons,
-        shift_key: modifiers.shift_key(),
-        ctrl_key: modifiers.control_key(),
-        alt_key: modifiers.alt_key(),
-        meta_key: modifiers.super_key(),
-    }
-}
-
-fn mouse_button_mapping(button: MouseButton) -> Option<(i16, u16)> {
-    match button {
-        MouseButton::Left => Some((0, 1)),
-        MouseButton::Middle => Some((1, 4)),
-        MouseButton::Right => Some((2, 2)),
-        MouseButton::Back => Some((3, 8)),
-        MouseButton::Forward => Some((4, 16)),
-        MouseButton::Other(_) => None,
-    }
-}
-
-fn update_mouse_button_mask(buttons: &mut u16, mask: u16, pressed: bool) {
-    if pressed {
-        *buttons |= mask;
-    } else {
-        *buttons &= !mask;
-    }
-}
-
-fn default_mouse_event_data(event_type: &str) -> MouseEventData {
-    let (button, buttons) = match event_type {
-        "mousedown" => (0, 1),
-        "mouseup" | "click" => (0, 0),
-        "mousemove" => (-1, 0),
-        _ => (-1, 0),
-    };
-
-    MouseEventData {
-        client_x: 0.0,
-        client_y: 0.0,
-        button,
-        buttons,
-        shift_key: false,
-        ctrl_key: false,
-        alt_key: false,
-        meta_key: false,
-    }
-}
-
-fn dispatch_host_mouse_event_with_data(
-    session: &mut KatzBrowserSession,
-    target: NodeId,
-    event_type: &str,
-    mouse: MouseEventData,
-) -> Result<bool, String> {
-    let runtime = session
-        .runtime_mut()
-        .ok_or_else(|| "No active document runtime".to_owned())?;
-
-    runtime
-        .dispatch_mouse_event(target, event_type, mouse)
-        .map_err(|error| format!("{error:?}"))
-}
-
-// Retained for headless tests that do not need explicit pointer coordinates.
-fn dispatch_host_mouse_event(
-    session: &mut KatzBrowserSession,
-    target: NodeId,
-    event_type: &str,
-) -> Result<bool, String> {
-    dispatch_host_mouse_event_with_data(
-        session,
-        target,
-        event_type,
-        default_mouse_event_data(event_type),
-    )
-}
-
-fn focused_element(session: &KatzBrowserSession) -> Option<NodeId> {
-    session
-        .runtime()
-        .and_then(|runtime| runtime.document().active_element())
-}
-
-fn page_text_control_value(session: &KatzBrowserSession, target: NodeId) -> Option<(String, bool)> {
-    let runtime = session.runtime()?;
     let document = runtime.document();
-    let element = document.get(target)?.element()?;
+    let mut pending = vec![document.root()];
 
-    if element.namespace != ElementNamespace::Html {
-        return None;
-    }
-
-    if document
-        .get_attribute(target, "disabled")
-        .ok()
-        .flatten()
-        .is_some()
-        || document
-            .get_attribute(target, "readonly")
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return None;
-    }
-
-    if element.tag_name.eq_ignore_ascii_case("textarea") {
-        let mut value = String::new();
-        if let Some(node) = document.get(target) {
-            for child in node.children() {
-                if let Some(NodeKind::Text(text)) = document.get(*child).map(|node| node.kind()) {
-                    value.push_str(text);
-                }
-            }
-        }
-        return Some((value, true));
-    }
-
-    if !element.tag_name.eq_ignore_ascii_case("input") {
-        return None;
-    }
-
-    let input_type = document
-        .get_attribute(target, "type")
-        .ok()
-        .flatten()
-        .unwrap_or("text")
-        .trim()
-        .to_ascii_lowercase();
-
-    if !matches!(
-        input_type.as_str(),
-        "text" | "search" | "email" | "url" | "tel" | "password" | "number"
-    ) {
-        return None;
-    }
-
-    let value = document
-        .get_attribute(target, "value")
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-        .to_owned();
-
-    Some((value, false))
-}
-
-fn keyboard_event_data(
-    logical_key: &Key,
-    physical_key: &PhysicalKey,
-    repeat: bool,
-    modifiers: ModifiersState,
-) -> KeyboardEventData {
-    let key = match logical_key {
-        Key::Character(value) => value.to_string(),
-        Key::Named(NamedKey::Space) => " ".to_owned(),
-        Key::Named(named) => format!("{named:?}"),
-        Key::Dead(_) => "Dead".to_owned(),
-        Key::Unidentified(_) => "Unidentified".to_owned(),
-    };
-
-    let code = match physical_key {
-        PhysicalKey::Code(code) => format!("{code:?}"),
-        PhysicalKey::Unidentified(_) => "Unidentified".to_owned(),
-    };
-
-    KeyboardEventData {
-        key,
-        code,
-        repeat,
-        shift_key: modifiers.shift_key(),
-        ctrl_key: modifiers.control_key(),
-        alt_key: modifiers.alt_key(),
-        meta_key: modifiers.super_key(),
-    }
-}
-
-fn keyboard_event_target(session: &KatzBrowserSession) -> Option<NodeId> {
-    let runtime = session.runtime()?;
-    let document = runtime.document();
-
-    Some(document.active_element().unwrap_or_else(|| document.root()))
-}
-
-fn dispatch_host_keyboard_event(
-    session: &mut KatzBrowserSession,
-    target: NodeId,
-    event_type: &str,
-    keyboard: KeyboardEventData,
-) -> Result<bool, String> {
-    let runtime = session
-        .runtime_mut()
-        .ok_or_else(|| "No active document runtime".to_owned())?;
-
-    runtime
-        .dispatch_keyboard_event(target, event_type, keyboard)
-        .map_err(|error| format!("{error:?}"))
-}
-
-fn dispatch_keyboard_event_for_current_target(
-    session: &mut KatzBrowserSession,
-    event_type: &str,
-    keyboard: KeyboardEventData,
-) -> Result<bool, String> {
-    let Some(target) = keyboard_event_target(session) else {
-        return Ok(true);
-    };
-
-    dispatch_host_keyboard_event(session, target, event_type, keyboard)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum KeyboardDefaultAction {
-    FocusNext { backwards: bool },
-    ScrollBy { x: f32, y: f32 },
-    PageScroll { direction: f32 },
-    ScrollToVerticalEdge { to_end: bool },
-}
-
-fn keyboard_default_action(key: &Key, shift: bool) -> Option<KeyboardDefaultAction> {
-    match key {
-        Key::Named(NamedKey::Tab) => Some(KeyboardDefaultAction::FocusNext { backwards: shift }),
-        Key::Named(NamedKey::ArrowLeft) => {
-            Some(KeyboardDefaultAction::ScrollBy { x: -48.0, y: 0.0 })
-        }
-        Key::Named(NamedKey::ArrowRight) => {
-            Some(KeyboardDefaultAction::ScrollBy { x: 48.0, y: 0.0 })
-        }
-        Key::Named(NamedKey::ArrowDown) => {
-            Some(KeyboardDefaultAction::ScrollBy { x: 0.0, y: 48.0 })
-        }
-        Key::Named(NamedKey::ArrowUp) => Some(KeyboardDefaultAction::ScrollBy { x: 0.0, y: -48.0 }),
-        Key::Named(NamedKey::PageDown) => {
-            Some(KeyboardDefaultAction::PageScroll { direction: 1.0 })
-        }
-        Key::Named(NamedKey::PageUp) => Some(KeyboardDefaultAction::PageScroll { direction: -1.0 }),
-        Key::Named(NamedKey::Home) => {
-            Some(KeyboardDefaultAction::ScrollToVerticalEdge { to_end: false })
-        }
-        Key::Named(NamedKey::End) => {
-            Some(KeyboardDefaultAction::ScrollToVerticalEdge { to_end: true })
-        }
-        _ => None,
-    }
-}
-
-fn dispatch_keydown_with_default_action(
-    session: &mut KatzBrowserSession,
-    key: &Key,
-    shift: bool,
-    keyboard: KeyboardEventData,
-) -> Result<Option<KeyboardDefaultAction>, String> {
-    let allowed = dispatch_keyboard_event_for_current_target(session, "keydown", keyboard)?;
-
-    if !allowed {
-        return Ok(None);
-    }
-
-    Ok(keyboard_default_action(key, shift))
-}
-
-#[cfg(test)]
-fn default_keyboard_event_data(key: KeyboardActivationKey) -> KeyboardEventData {
-    let (key_value, code) = match key {
-        KeyboardActivationKey::Enter => ("Enter", "Enter"),
-        KeyboardActivationKey::Space => (" ", "Space"),
-    };
-
-    KeyboardEventData {
-        key: key_value.to_owned(),
-        code: code.to_owned(),
-        repeat: false,
-        shift_key: false,
-        ctrl_key: false,
-        alt_key: false,
-        meta_key: false,
-    }
-}
-
-fn keyboard_activation_target(
-    session: &KatzBrowserSession,
-    target: NodeId,
-    key: KeyboardActivationKey,
-) -> Option<NodeId> {
-    let runtime = session.runtime()?;
-    let document = runtime.document();
-    let node = document.get(target)?;
-    let NodeKind::Element(element) = node.kind() else {
-        return None;
-    };
-
-    if element.namespace != ElementNamespace::Html {
-        return None;
-    }
-
-    let tag_name = element.tag_name.to_ascii_lowercase();
-
-    if is_disabled_control(&document, target, &tag_name) {
-        return None;
-    }
-
-    let input_type = element_attribute(&document, target, "type")
-        .unwrap_or_else(|| "text".to_owned())
-        .trim()
-        .to_ascii_lowercase();
-
-    let activatable = match key {
-        KeyboardActivationKey::Enter => {
-            (matches!(tag_name.as_str(), "a" | "area") && has_attribute(&document, target, "href"))
-                || tag_name == "button"
-                || (tag_name == "input"
-                    && matches!(input_type.as_str(), "button" | "submit" | "reset" | "image"))
-        }
-        KeyboardActivationKey::Space => {
-            tag_name == "button"
-                || (tag_name == "input"
-                    && matches!(input_type.as_str(), "button" | "submit" | "reset"))
-        }
-    };
-
-    activatable.then_some(target)
-}
-
-fn dispatch_keyboard_activation_click(
-    session: &mut KatzBrowserSession,
-    target: NodeId,
-) -> Result<Option<String>, String> {
-    let not_cancelled = dispatch_host_mouse_event(session, target, "click")?;
-
-    if not_cancelled {
-        Ok(session.link_destination(target))
-    } else {
-        Ok(None)
-    }
-}
-
-#[cfg(test)]
-fn dispatch_keyboard_activation_key_down(
-    session: &mut KatzBrowserSession,
-    key: KeyboardActivationKey,
-    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
-) -> Result<Option<String>, String> {
-    dispatch_keyboard_activation_key_down_with_data(
-        session,
-        key,
-        pending,
-        default_keyboard_event_data(key),
-    )
-}
-
-fn dispatch_keyboard_activation_key_down_with_data(
-    session: &mut KatzBrowserSession,
-    key: KeyboardActivationKey,
-    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
-    keyboard: KeyboardEventData,
-) -> Result<Option<String>, String> {
-    let Some(event_target) = keyboard_event_target(session) else {
-        return Ok(None);
-    };
-
-    let focused_target = focused_element(session);
-    let keydown_allowed = dispatch_host_keyboard_event(session, event_target, "keydown", keyboard)?;
-
-    if let Some(state) = pending.get_mut(&key) {
-        // Repeated keydown events must not activate the control repeatedly.
-        // A canceled repeat also suppresses a pending Space activation.
-        state.keydown_allowed &= keydown_allowed;
-        return Ok(None);
-    }
-
-    let activation_target = if keydown_allowed {
-        focused_target.and_then(|target| keyboard_activation_target(session, target, key))
-    } else {
-        None
-    };
-
-    pending.insert(
-        key,
-        PendingKeyboardActivation {
-            event_target,
-            activation_target,
-            keydown_allowed,
-        },
-    );
-
-    if key == KeyboardActivationKey::Enter
-        && keydown_allowed
-        && focused_target == Some(event_target)
-        && focused_element(session) == Some(event_target)
-    {
-        if let Some(activation_target) = activation_target {
-            return dispatch_keyboard_activation_click(session, activation_target);
-        }
-    }
-
-    Ok(None)
-}
-
-#[cfg(test)]
-fn dispatch_keyboard_activation_key_up(
-    session: &mut KatzBrowserSession,
-    key: KeyboardActivationKey,
-    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
-) -> Result<Option<String>, String> {
-    dispatch_keyboard_activation_key_up_with_data(
-        session,
-        key,
-        pending,
-        default_keyboard_event_data(key),
-    )
-}
-
-fn dispatch_keyboard_activation_key_up_with_data(
-    session: &mut KatzBrowserSession,
-    key: KeyboardActivationKey,
-    pending: &mut HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
-    keyboard: KeyboardEventData,
-) -> Result<Option<String>, String> {
-    let keyup_target = keyboard_event_target(session);
-
-    let keyup_allowed = if let Some(target) = keyup_target {
-        dispatch_host_keyboard_event(session, target, "keyup", keyboard)?
-    } else {
-        false
-    };
-
-    let Some(state) = pending.remove(&key) else {
-        return Ok(None);
-    };
-
-    if key == KeyboardActivationKey::Space
-        && state.keydown_allowed
-        && keyup_allowed
-        && keyup_target == Some(state.event_target)
-        && focused_element(session) == Some(state.event_target)
-    {
-        if let Some(activation_target) = state.activation_target {
-            return dispatch_keyboard_activation_click(session, activation_target);
-        }
-    }
-
-    Ok(None)
-}
-
-/// Dispatch mouseup and click using the same retargeting and cancellation
-/// logic used by the GUI. Returns a navigation destination only when the
-/// click was not cancelled and its target is an eligible same-window link.
-#[cfg(test)]
-fn complete_mouse_click(
-    session: &mut KatzBrowserSession,
-    pressed_target: NodeId,
-    released_target: NodeId,
-) -> Result<Option<String>, String> {
-    complete_mouse_click_with_data(
-        session,
-        pressed_target,
-        released_target,
-        default_mouse_event_data("mouseup"),
-        default_mouse_event_data("click"),
-    )
-}
-
-fn complete_mouse_click_with_data(
-    session: &mut KatzBrowserSession,
-    pressed_target: NodeId,
-    released_target: NodeId,
-    mouseup: MouseEventData,
-    click: MouseEventData,
-) -> Result<Option<String>, String> {
-    dispatch_host_mouse_event_with_data(session, released_target, "mouseup", mouseup)?;
-
-    let click_target = {
-        let runtime = session
-            .runtime()
-            .ok_or_else(|| "No active document runtime".to_owned())?;
-        let document = runtime.document();
-
-        common_inclusive_ancestor(&document, pressed_target, released_target)
-    };
-
-    let Some(click_target) = click_target else {
-        return Ok(None);
-    };
-
-    let not_cancelled = dispatch_host_mouse_event_with_data(session, click_target, "click", click)?;
-
-    if not_cancelled {
-        Ok(session.link_destination(click_target))
-    } else {
-        Ok(None)
-    }
-}
-
-fn common_inclusive_ancestor(document: &Document, left: NodeId, right: NodeId) -> Option<NodeId> {
-    if !document.is_connected(left) || !document.is_connected(right) {
-        return None;
-    }
-
-    let mut left_ancestors = Vec::new();
-    let mut current = Some(left);
-
-    while let Some(id) = current {
-        left_ancestors.push(id);
-        current = document.get(id)?.parent();
-    }
-
-    let mut current = Some(right);
-
-    while let Some(id) = current {
-        if left_ancestors.contains(&id) {
-            return Some(id);
-        }
-        current = document.get(id)?.parent();
-    }
-
-    None
-}
-
-/// Hit-test the rendered layout for the topmost element under the pointer,
-/// accounting for page scrolling, nested scrolling, and overflow clipping.
-fn event_target_at_point(
-    document: &Document,
-    styles: &ComputedStyles,
-    layout: &LayoutTree,
-    scroll_offsets: &HashMap<usize, ScrollOffset>,
-    page_scroll_y: f32,
-    x: f64,
-    y: f64,
-) -> Option<NodeId> {
-    if !x.is_finite() || !y.is_finite() || !page_scroll_y.is_finite() {
-        return None;
-    }
-
-    let x = x as f32;
-    let y = y as f32;
-
-    if !x.is_finite() || !y.is_finite() {
-        return None;
-    }
-
-    let mut best: Option<(usize, NodeId)> = None;
-
-    // Layout boxes are painted in ascending node order by the renderer.
-    // Later matching boxes therefore represent the topmost hit candidate.
-    for layout_box in layout.boxes() {
-        let node_id = layout_box.node_id;
-
+    while let Some(node_id) = pending.pop() {
         let Some(node) = document.get(node_id) else {
             continue;
         };
 
-        if !matches!(node.kind(), NodeKind::Element(_))
-            || !layout_box.visible
-            || !styles.is_displayed(document, node_id)
-            || !styles.is_visible(document, node_id)
-        {
-            continue;
-        }
-
-        if !point_inside_overflow_clips(
-            layout,
-            styles,
-            node_id,
-            page_scroll_y,
-            scroll_offsets,
-            x,
-            y,
-        ) {
-            continue;
-        }
-
-        let scroll = effective_gui_scroll(
-            layout.ancestor_boxes(node_id),
-            page_scroll_y,
-            scroll_offsets,
-        );
-
-        let rects = if layout_box.display == "inline" && !layout_box.fragments.is_empty() {
-            layout_box.fragments.clone()
-        } else {
-            vec![layout_box.border_box]
-        };
-
-        let hit = rects.into_iter().any(|rect| {
-            let left = rect.x - scroll.x;
-            let right = rect.right() - scroll.x;
-            let top = rect.y - scroll.y;
-            let bottom = rect.bottom() - scroll.y;
-
-            [left, right, top, bottom]
-                .iter()
-                .all(|value| value.is_finite())
-                && right > left
-                && bottom > top
-                && x >= left
-                && x < right
-                && y >= top
-                && y < bottom
-        });
-
-        if hit && best.is_none_or(|(best_order, _)| node_id.index() >= best_order) {
-            best = Some((node_id.index(), node_id));
-        }
-    }
-
-    best.map(|(_, node_id)| node_id)
-}
-
-/// Find the focusable target at a pointer location, walking through
-/// ancestors when the directly hit element is not focusable.
-fn focus_target_at_point(
-    document: &Document,
-    styles: &ComputedStyles,
-    layout: &LayoutTree,
-    scroll_offsets: &HashMap<usize, ScrollOffset>,
-    page_scroll_y: f32,
-    x: f64,
-    y: f64,
-) -> Option<NodeId> {
-    if !x.is_finite() || !y.is_finite() || !page_scroll_y.is_finite() {
-        return None;
-    }
-
-    let x = x as f32;
-    let y = y as f32;
-    if !x.is_finite() || !y.is_finite() {
-        return None;
-    }
-
-    let targets = collect_mouse_focus_targets(document, styles, layout);
-    let mut best: Option<(usize, usize, NodeId)> = None;
-
-    for (node_id, depth, document_order) in targets {
-        let Some(layout_box) = layout.get(node_id) else {
-            continue;
-        };
-
-        if !point_inside_overflow_clips(
-            layout,
-            styles,
-            node_id,
-            page_scroll_y,
-            scroll_offsets,
-            x,
-            y,
-        ) {
-            continue;
-        }
-
-        let scroll = effective_gui_scroll(
-            layout.ancestor_boxes(node_id),
-            page_scroll_y,
-            scroll_offsets,
-        );
-
-        let mut fragments = layout_box.fragments.clone();
-        if fragments.is_empty() {
-            fragments.push(layout_box.border_box);
-        }
-
-        let hit = fragments.into_iter().any(|rect| {
-            let left = rect.x - scroll.x;
-            let right = rect.right() - scroll.x;
-            let top = rect.y - scroll.y;
-            let bottom = rect.bottom() - scroll.y;
-
-            [left, right, top, bottom]
-                .iter()
-                .all(|value| value.is_finite())
-                && x >= left
-                && x < right
-                && y >= top
-                && y < bottom
-        });
-
-        if hit {
-            let candidate = (depth, document_order, node_id);
-
-            if best.is_none_or(|current| (candidate.0, candidate.1) >= (current.0, current.1)) {
-                best = Some(candidate);
-            }
-        }
-    }
-
-    best.map(|(_, _, node_id)| node_id)
-}
-
-#[derive(Clone, Copy)]
-struct ScrollbarThumb {
-    y: f32,
-    height: f32,
-    travel: f32,
-}
-
-fn scrollbar_thumb_geometry(
-    track_y: f32,
-    track_height: f32,
-    content_height: f32,
-    current: f32,
-    max_scroll: f32,
-) -> Option<ScrollbarThumb> {
-    if ![track_y, track_height, content_height, current, max_scroll]
-        .iter()
-        .all(|v| v.is_finite())
-        || track_height <= 0.0
-        || content_height <= 0.0
-        || max_scroll <= 0.0
-    {
-        return None;
-    }
-    let height = (track_height * track_height / content_height)
-        .max(track_height.min(18.0))
-        .min(track_height);
-    let travel = (track_height - height).max(0.0);
-    let fraction = (current.clamp(0.0, max_scroll) / max_scroll).clamp(0.0, 1.0);
-    Some(ScrollbarThumb {
-        y: track_y + travel * fraction,
-        height,
-        travel,
-    })
-}
-
-fn scrollbar_track_click_offset(
-    pointer_y: f32,
-    track_y: f32,
-    thumb_height: f32,
-    thumb_travel: f32,
-    max_scroll: f32,
-) -> Option<f32> {
-    if ![pointer_y, track_y, thumb_height, thumb_travel, max_scroll]
-        .iter()
-        .all(|v| v.is_finite())
-        || thumb_travel <= 0.0
-        || max_scroll <= 0.0
-    {
-        return None;
-    }
-    let fraction = ((pointer_y - track_y - thumb_height / 2.0) / thumb_travel).clamp(0.0, 1.0);
-    Some(fraction * max_scroll)
-}
-
-fn scrollbar_drag_offset(
-    initial: f32,
-    pointer_delta: f32,
-    max_scroll: f32,
-    thumb_travel: f32,
-) -> Option<f32> {
-    if ![initial, pointer_delta, max_scroll, thumb_travel]
-        .iter()
-        .all(|v| v.is_finite())
-        || max_scroll < 0.0
-        || thumb_travel <= 0.0
-    {
-        return None;
-    }
-    Some((initial + pointer_delta * max_scroll / thumb_travel).clamp(0.0, max_scroll))
-}
-
-#[derive(Clone, Copy)]
-enum ScrollbarAxis {
-    Horizontal,
-    Vertical,
-}
-
-#[derive(Clone, Copy)]
-struct ScrollbarDrag {
-    node_index: usize,
-    axis: ScrollbarAxis,
-    pointer_start: f64,
-    initial_offset: f32,
-    max_scroll: f32,
-    thumb_travel: f32,
-}
-
-fn scrollbar_pointer(axis: ScrollbarAxis, x: f64, y: f64) -> f64 {
-    match axis {
-        ScrollbarAxis::Horizontal => x,
-        ScrollbarAxis::Vertical => y,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ScrollCandidate {
-    depth: usize,
-    node_index: usize,
-    max_x: f32,
-    max_y: f32,
-    scrollport_height: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ScrollRemainder {
-    x: f32,
-    y: f32,
-    changed: bool,
-}
-
-fn consume_nested_scroll_deltas(
-    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
-    mut candidates: Vec<ScrollCandidate>,
-    amount_x: f32,
-    amount_y: f32,
-) -> ScrollRemainder {
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.depth));
-
-    let mut remaining_x = if amount_x.is_finite() { amount_x } else { 0.0 };
-    let mut remaining_y = if amount_y.is_finite() { amount_y } else { 0.0 };
-    let mut changed = false;
-
-    for candidate in candidates {
-        let offset = scroll_offsets.entry(candidate.node_index).or_default();
-
-        if remaining_x.abs() > 0.001 && candidate.max_x.is_finite() && candidate.max_x > 0.0 {
-            let current = if offset.x.is_finite() {
-                offset.x.clamp(0.0, candidate.max_x)
-            } else {
-                0.0
-            };
-
-            let next = (current + remaining_x).clamp(0.0, candidate.max_x);
-            let consumed = next - current;
-
-            if consumed.abs() > 0.001 {
-                offset.x = next;
-                remaining_x -= consumed;
-                changed = true;
-            }
-        }
-
-        if remaining_y.abs() > 0.001 && candidate.max_y.is_finite() && candidate.max_y > 0.0 {
-            let current = if offset.y.is_finite() {
-                offset.y.clamp(0.0, candidate.max_y)
-            } else {
-                0.0
-            };
-
-            let next = (current + remaining_y).clamp(0.0, candidate.max_y);
-            let consumed = next - current;
-
-            if consumed.abs() > 0.001 {
-                offset.y = next;
-                remaining_y -= consumed;
-                changed = true;
-            }
-        }
-    }
-
-    ScrollRemainder {
-        x: remaining_x,
-        y: remaining_y,
-        changed,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ScrollbarDragHit {
-    depth: usize,
-    drag: ScrollbarDrag,
-    target: f32,
-}
-
-fn keyboard_page_step(candidates: &[ScrollCandidate], page_height: f32) -> f32 {
-    let target_height = candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.max_y.is_finite()
-                && candidate.max_y > 0.0
-                && candidate.scrollport_height.is_finite()
-                && candidate.scrollport_height > 0.0
-        })
-        .max_by_key(|candidate| candidate.depth)
-        .map(|candidate| candidate.scrollport_height)
-        .unwrap_or(page_height);
-
-    if target_height.is_finite() && target_height > 0.0 {
-        (target_height * 0.8).max(48.0)
-    } else {
-        48.0
-    }
-}
-
-/// Move the deepest vertical scroll container to its start or end.
-/// Returns None when no vertical container is under the pointer,
-/// Some(false) when a container was found but was already at the edge,
-/// and Some(true) when its offset changed.
-fn set_nested_scroll_edge(
-    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
-    candidates: Vec<ScrollCandidate>,
-    to_end: bool,
-) -> Option<bool> {
-    let candidate = candidates
-        .into_iter()
-        .filter(|candidate| candidate.max_y.is_finite() && candidate.max_y > 0.0)
-        .max_by_key(|candidate| candidate.depth)?;
-
-    let offset = scroll_offsets.entry(candidate.node_index).or_default();
-    let current = if offset.y.is_finite() {
-        offset.y.clamp(0.0, candidate.max_y)
-    } else {
-        0.0
-    };
-    let target = if to_end { candidate.max_y } else { 0.0 };
-    let changed = (current - target).abs() > 0.001;
-
-    offset.y = target;
-    Some(changed)
-}
-
-fn scrollbar_drag_hit_at(
-    layout: &LayoutTree,
-    styles: &ComputedStyles,
-    scroll_offsets: &HashMap<usize, ScrollOffset>,
-    page_scroll_y: f32,
-    x: f64,
-    y: f64,
-) -> Option<ScrollbarDragHit> {
-    if !x.is_finite() || !y.is_finite() || !page_scroll_y.is_finite() {
-        return None;
-    }
-
-    let mut candidates = Vec::new();
-
-    for container in layout.scroll_containers(styles) {
-        let vertical = container.max_scroll_y > 0.0;
-        let horizontal = container.max_scroll_x > 0.0;
-
-        if !vertical && !horizontal {
-            continue;
-        }
-
-        let Some(layout_box) = layout
-            .boxes()
-            .into_iter()
-            .find(|item| item.node_id.index() == container.node_index)
-        else {
-            continue;
-        };
-
-        let ancestors = layout.ancestor_boxes(layout_box.node_id);
-        let mut parent_scroll = ScrollOffset::default();
-
-        for ancestor in &ancestors {
-            if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
-                if offset.x.is_finite() {
-                    parent_scroll.x += offset.x.max(0.0);
-                }
-                if offset.y.is_finite() {
-                    parent_scroll.y += offset.y.max(0.0);
-                }
-            }
-        }
-
-        let current = scroll_offsets
-            .get(&container.node_index)
-            .copied()
-            .unwrap_or_default();
-
-        if vertical && container.scrollport.width >= 12.0 {
-            let track_x = container.scrollport.right() - 8.0 - parent_scroll.x;
-            let track_y = container.scrollport.y - page_scroll_y - parent_scroll.y;
-            let track_height =
-                (container.scrollport.height - if horizontal { 8.0 } else { 0.0 }).max(0.0);
-
-            let current_y = if current.y.is_finite() {
-                current.y.clamp(0.0, container.max_scroll_y)
-            } else {
-                0.0
-            };
-
-            if track_height > 0.0
-                && x >= track_x as f64
-                && x < (track_x + 6.0) as f64
-                && y >= track_y as f64
-                && y < (track_y + track_height) as f64
+        if let Some(element) = node.element() {
+            if element.namespace == ElementNamespace::Html
+                && element.tag_name.eq_ignore_ascii_case("video")
             {
-                if let Some(thumb) = scrollbar_thumb_geometry(
-                    track_y,
-                    track_height,
-                    container.content_height,
-                    current_y,
-                    container.max_scroll_y,
-                ) {
-                    let on_thumb = y >= thumb.y as f64 && y < (thumb.y + thumb.height) as f64;
-
-                    let target = if on_thumb {
-                        current_y
-                    } else {
-                        scrollbar_track_click_offset(
-                            y as f32,
-                            track_y,
-                            thumb.height,
-                            thumb.travel,
-                            container.max_scroll_y,
-                        )
-                        .unwrap_or(current_y)
-                    };
-
-                    candidates.push(ScrollbarDragHit {
-                        depth: ancestors.len(),
-                        drag: ScrollbarDrag {
-                            node_index: container.node_index,
-                            axis: ScrollbarAxis::Vertical,
-                            pointer_start: y,
-                            initial_offset: target,
-                            max_scroll: container.max_scroll_y,
-                            thumb_travel: thumb.travel,
-                        },
-                        target,
-                    });
+                if let Some(src) = element_attribute(&document, node_id, "src") {
+                    if !src.trim().is_empty() {
+                        sources.push_back((node_id.index(), src));
+                    }
                 }
             }
         }
 
-        if horizontal && container.scrollport.height >= 12.0 {
-            let track_x = container.scrollport.x - parent_scroll.x;
-            let track_y = container.scrollport.bottom() - page_scroll_y - parent_scroll.y - 8.0;
-            let track_width =
-                (container.scrollport.width - if vertical { 8.0 } else { 0.0 }).max(0.0);
-
-            let current_x = if current.x.is_finite() {
-                current.x.clamp(0.0, container.max_scroll_x)
-            } else {
-                0.0
-            };
-
-            if track_width > 0.0
-                && x >= track_x as f64
-                && x < (track_x + track_width) as f64
-                && y >= track_y as f64
-                && y < (track_y + 6.0) as f64
-            {
-                if let Some(thumb) = scrollbar_thumb_geometry(
-                    track_x,
-                    track_width,
-                    container.content_width,
-                    current_x,
-                    container.max_scroll_x,
-                ) {
-                    let on_thumb = x >= thumb.y as f64 && x < (thumb.y + thumb.height) as f64;
-
-                    let target = if on_thumb {
-                        current_x
-                    } else {
-                        scrollbar_track_click_offset(
-                            x as f32,
-                            track_x,
-                            thumb.height,
-                            thumb.travel,
-                            container.max_scroll_x,
-                        )
-                        .unwrap_or(current_x)
-                    };
-
-                    candidates.push(ScrollbarDragHit {
-                        depth: ancestors.len(),
-                        drag: ScrollbarDrag {
-                            node_index: container.node_index,
-                            axis: ScrollbarAxis::Horizontal,
-                            pointer_start: x,
-                            initial_offset: target,
-                            max_scroll: container.max_scroll_x,
-                            thumb_travel: thumb.travel,
-                        },
-                        target,
-                    });
-                }
-            }
-        }
+        // Reverse the children so traversal preserves document order.
+        pending.extend(node.children().iter().rev().copied());
     }
 
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.depth));
-    candidates.into_iter().next()
+    sources
 }
 
-fn effective_gui_scroll<'a>(
-    ancestors: impl IntoIterator<Item = &'a LayoutBox>,
-    page_scroll_y: f32,
-    scroll_offsets: &HashMap<usize, ScrollOffset>,
-) -> ScrollOffset {
-    let mut total = ScrollOffset {
-        x: 0.0,
-        y: if page_scroll_y.is_finite() {
-            page_scroll_y.max(0.0)
-        } else {
-            0.0
-        },
-    };
-
-    for ancestor in ancestors {
-        if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
-            if offset.x.is_finite() {
-                total.x += offset.x.max(0.0);
-            }
-            if offset.y.is_finite() {
-                total.y += offset.y.max(0.0);
-            }
-        }
-    }
-
-    total
-}
-
-fn reveal_axis_delta(target_start: f32, target_end: f32, port_start: f32, port_end: f32) -> f32 {
-    if ![target_start, target_end, port_start, port_end]
-        .iter()
-        .all(|value| value.is_finite())
-        || target_end <= target_start
-        || port_end <= port_start
-    {
-        return 0.0;
-    }
-
-    if target_start < port_start {
-        target_start - port_start
-    } else if target_end > port_end {
-        target_end - port_end
-    } else {
-        0.0
-    }
-}
-
-fn reveal_rect_delta(target: Rect, port: Rect) -> ScrollOffset {
-    ScrollOffset {
-        x: reveal_axis_delta(target.x, target.right(), port.x, port.right()),
-        y: reveal_axis_delta(target.y, target.bottom(), port.y, port.bottom()),
-    }
-}
-
-/// Reveal a focused layout box inside its nearest scroll containers first,
-/// then its outer scroll containers, and finally the page viewport.
-fn reveal_focused_element(
-    layout: &LayoutTree,
-    styles: &ComputedStyles,
-    target: NodeId,
-    page_scroll_y: &mut f32,
-    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
-    viewport_width: f32,
-    viewport_height: f32,
-) -> bool {
-    let Some(target_box) = layout.get(target) else {
-        return false;
-    };
-
-    let target_rect = target_box.border_box;
-
-    if ![
-        target_rect.x,
-        target_rect.y,
-        target_rect.width,
-        target_rect.height,
-        viewport_width,
-        viewport_height,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        || target_rect.width <= 0.0
-        || target_rect.height <= 0.0
-        || viewport_width <= 0.0
-        || viewport_height <= 0.0
-    {
-        return false;
-    }
-
-    let initial_scroll = effective_gui_scroll(
-        layout.ancestor_boxes(target),
-        *page_scroll_y,
-        scroll_offsets,
-    );
-
-    let mut target_screen = Rect {
-        x: target_rect.x - initial_scroll.x,
-        y: target_rect.y - initial_scroll.y,
-        ..target_rect
-    };
-
-    let containers = layout.scroll_containers(styles);
-    let mut changed = false;
-
-    // LayoutTree returns ancestors nearest-first, which is the order needed
-    // to reveal the target through nested scrollports.
-    for ancestor in layout.ancestor_boxes(target) {
-        let Some(container) = containers
-            .iter()
-            .find(|container| container.node_index == ancestor.node_id.index())
-        else {
-            continue;
-        };
-
-        if container.max_scroll_x <= 0.0 && container.max_scroll_y <= 0.0 {
-            continue;
-        }
-
-        // A scrollport moves with its parents, but not with its own offset.
-        let parent_scroll = effective_gui_scroll(
-            layout.ancestor_boxes(ancestor.node_id),
-            *page_scroll_y,
-            scroll_offsets,
-        );
-
-        let screen_port = Rect {
-            x: container.scrollport.x - parent_scroll.x,
-            y: container.scrollport.y - parent_scroll.y,
-            ..container.scrollport
-        };
-
-        let delta = reveal_rect_delta(target_screen, screen_port);
-        let offset = scroll_offsets.entry(container.node_index).or_default();
-
-        if container.max_scroll_x.is_finite() && container.max_scroll_x > 0.0 {
-            let current = if offset.x.is_finite() {
-                offset.x.clamp(0.0, container.max_scroll_x)
-            } else {
-                0.0
-            };
-            let next = (current + delta.x).clamp(0.0, container.max_scroll_x);
-            let applied = next - current;
-
-            if applied.abs() > 0.001 {
-                offset.x = next;
-                target_screen.x -= applied;
-                changed = true;
-            } else if !offset.x.is_finite() {
-                offset.x = current;
-            }
-        }
-
-        if container.max_scroll_y.is_finite() && container.max_scroll_y > 0.0 {
-            let current = if offset.y.is_finite() {
-                offset.y.clamp(0.0, container.max_scroll_y)
-            } else {
-                0.0
-            };
-            let next = (current + delta.y).clamp(0.0, container.max_scroll_y);
-            let applied = next - current;
-
-            if applied.abs() > 0.001 {
-                offset.y = next;
-                target_screen.y -= applied;
-                changed = true;
-            } else if !offset.y.is_finite() {
-                offset.y = current;
-            }
-        }
-    }
-
-    // CSS page scrolling is currently vertical-only in Katz Browser.
-    let viewport = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: viewport_width,
-        height: viewport_height,
-    };
-    let page_delta = reveal_rect_delta(target_screen, viewport).y;
-    let max_page_scroll = (layout.document_height - viewport_height).max(0.0);
-    let current_page_scroll = if page_scroll_y.is_finite() {
-        page_scroll_y.clamp(0.0, max_page_scroll)
-    } else {
-        0.0
-    };
-    let next_page_scroll = (current_page_scroll + page_delta).clamp(0.0, max_page_scroll);
-    let applied_page_scroll = next_page_scroll - current_page_scroll;
-
-    if applied_page_scroll.abs() > 0.001 {
-        *page_scroll_y = next_page_scroll;
-        changed = true;
-    } else if !page_scroll_y.is_finite() {
-        *page_scroll_y = current_page_scroll;
-    }
-
-    changed
-}
-
-fn focus_next_element(
-    session: &mut KatzBrowserSession,
-    styles: &ComputedStyles,
-    layout: &LayoutTree,
-    backwards: bool,
-    page_scroll_y: &mut f32,
-    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
-    viewport: Rect,
-) -> Result<Option<bool>, String> {
-    let target = {
-        let Some(runtime) = session.runtime() else {
-            return Ok(None);
-        };
-
-        let document = runtime.document();
-        let stops = collect_tab_stops(&document, styles, layout);
-        next_tab_stop(&stops, document.active_element(), backwards)
-    };
-
-    let Some(target) = target else {
-        return Ok(None);
-    };
-
-    session
-        .runtime_mut()
-        .ok_or_else(|| "browser runtime is unavailable".to_owned())?
-        .focus_element(target)
-        .map_err(|error| format!("{error:?}"))?;
-
-    Ok(Some(reveal_focused_element(
-        layout,
-        styles,
-        target,
-        page_scroll_y,
-        scroll_offsets,
-        viewport.width,
-        viewport.height,
-    )))
-}
-
-fn begin_scrollbar_drag_at(
-    layout: &LayoutTree,
-    styles: &ComputedStyles,
-    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
-    page_scroll_y: f32,
-    x: f64,
-    y: f64,
-) -> Option<ScrollbarDrag> {
-    let hit = scrollbar_drag_hit_at(layout, styles, scroll_offsets, page_scroll_y, x, y)?;
-
-    let offset = scroll_offsets.entry(hit.drag.node_index).or_default();
-
-    match hit.drag.axis {
-        ScrollbarAxis::Horizontal => offset.x = hit.target,
-        ScrollbarAxis::Vertical => offset.y = hit.target,
-    }
-
-    Some(hit.drag)
-}
-
-fn update_scrollbar_drag_at(
-    scroll_offsets: &mut HashMap<usize, ScrollOffset>,
-    drag: ScrollbarDrag,
-    x: f64,
-    y: f64,
-) -> bool {
-    let pointer = scrollbar_pointer(drag.axis, x, y);
-
-    if !pointer.is_finite() || drag.thumb_travel <= 0.0 {
-        return false;
-    }
-
-    let movement = (pointer - drag.pointer_start) as f32;
-
-    let Some(value) = scrollbar_drag_offset(
-        drag.initial_offset,
-        movement,
-        drag.max_scroll,
-        drag.thumb_travel,
-    ) else {
-        return false;
-    };
-
-    let offset = scroll_offsets.entry(drag.node_index).or_default();
-
-    match drag.axis {
-        ScrollbarAxis::Horizontal => offset.x = value,
-        ScrollbarAxis::Vertical => offset.y = value,
-    }
-
-    true
-}
-
-fn scroll_candidates_at_cursor(
-    layout: &LayoutTree,
-    styles: &ComputedStyles,
-    scroll_offsets: &HashMap<usize, ScrollOffset>,
-    page_scroll_y: f32,
-    cursor_x: f64,
-    cursor_y: f64,
-) -> Vec<ScrollCandidate> {
-    if !cursor_x.is_finite() || !cursor_y.is_finite() || !page_scroll_y.is_finite() {
-        return Vec::new();
-    }
-
-    let mut candidates = Vec::new();
-
-    for container in layout.scroll_containers(styles) {
-        if container.max_scroll_x <= 0.0 && container.max_scroll_y <= 0.0 {
-            continue;
-        }
-
-        let Some(layout_box) = layout
-            .boxes()
-            .into_iter()
-            .find(|item| item.node_id.index() == container.node_index)
-        else {
-            continue;
-        };
-
-        let ancestors = layout.ancestor_boxes(layout_box.node_id);
-        let mut parent_scroll = ScrollOffset::default();
-
-        for ancestor in &ancestors {
-            if let Some(offset) = scroll_offsets.get(&ancestor.node_id.index()) {
-                if offset.x.is_finite() {
-                    parent_scroll.x += offset.x.max(0.0);
-                }
-                if offset.y.is_finite() {
-                    parent_scroll.y += offset.y.max(0.0);
-                }
-            }
-        }
-
-        let left = container.scrollport.x - parent_scroll.x;
-        let right = container.scrollport.right() - parent_scroll.x;
-        let top = container.scrollport.y - page_scroll_y - parent_scroll.y;
-        let bottom = top + container.scrollport.height;
-
-        if cursor_x < left as f64
-            || cursor_x >= right as f64
-            || cursor_y < top as f64
-            || cursor_y >= bottom as f64
-        {
-            continue;
-        }
-
-        candidates.push(ScrollCandidate {
-            depth: ancestors.len(),
-            node_index: container.node_index,
-            max_x: container.max_scroll_x,
-            max_y: container.max_scroll_y,
-            scrollport_height: container.scrollport.height,
-        });
-    }
-
-    candidates
-}
+mod renderer_input;
+pub use renderer_input::RendererInputDispatcher;
 
 fn normalized_scale_factor(scale_factor: f64) -> f64 {
     if scale_factor.is_finite() && scale_factor > 0.0 {
@@ -1885,324 +273,6 @@ fn scale_pixels_bilinear(
     }
 
     true
-}
-
-const TOUCH_DRAG_THRESHOLD_PX: f64 = 8.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TouchGesture {
-    finger_id: u64,
-    start_x: f64,
-    start_y: f64,
-    last_x: f64,
-    last_y: f64,
-    dragging: bool,
-}
-
-impl TouchGesture {
-    fn new(finger_id: u64, x: f64, y: f64) -> Self {
-        Self {
-            finger_id,
-            start_x: x,
-            start_y: y,
-            last_x: x,
-            last_y: y,
-            dragging: false,
-        }
-    }
-
-    /// Returns content-scroll deltas after the drag threshold is crossed.
-    /// The first delta includes the full movement from the initial touch.
-    fn move_to(&mut self, x: f64, y: f64) -> Option<(f64, f64)> {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-
-        let delta = if self.dragging {
-            Some((self.last_x - x, self.last_y - y))
-        } else {
-            let dx = self.start_x - x;
-            let dy = self.start_y - y;
-
-            if dx * dx + dy * dy >= TOUCH_DRAG_THRESHOLD_PX.powi(2) {
-                self.dragging = true;
-                Some((dx, dy))
-            } else {
-                None
-            }
-        };
-
-        self.last_x = x;
-        self.last_y = y;
-        delta
-    }
-}
-
-const TOOLBAR_HEIGHT: f32 = 84.0;
-const TOOLBAR_HEIGHT_PX: u32 = 84;
-
-const TOOLBAR_BACKGROUND: u32 = 0x0018202b;
-const TOOLBAR_BUTTON: u32 = 0x00303d4d;
-const TOOLBAR_BUTTON_DISABLED: u32 = 0x00232c37;
-const TOOLBAR_INPUT: u32 = 0x000e151e;
-const TOOLBAR_TEXT: u32 = 0x00e7edf5;
-const TOOLBAR_MUTED: u32 = 0x009eacbd;
-const TOOLBAR_BORDER: u32 = 0x00465365;
-const TOOLBAR_ACCENT: u32 = 0x004b9cff;
-
-#[derive(Clone, Copy, Debug)]
-struct UiRect {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-}
-
-impl UiRect {
-    fn contains(self, x: f64, y: f64) -> bool {
-        x >= self.x as f64
-            && y >= self.y as f64
-            && x < self.x.saturating_add(self.width) as f64
-            && y < self.y.saturating_add(self.height) as f64
-    }
-}
-
-struct ToolbarGeometry {
-    back: UiRect,
-    forward: UiRect,
-    reload: UiRect,
-    address: UiRect,
-    go: UiRect,
-}
-
-fn toolbar_geometry(width: u32) -> ToolbarGeometry {
-    let button_y = 8;
-    let button_width = 34;
-    let button_height = 36;
-    let gap = 6;
-    let margin = 8;
-
-    let back = UiRect {
-        x: margin,
-        y: button_y,
-        width: button_width,
-        height: button_height,
-    };
-
-    let forward = UiRect {
-        x: margin + button_width + gap,
-        ..back
-    };
-
-    let reload = UiRect {
-        x: margin + (button_width + gap) * 2,
-        ..back
-    };
-
-    let go_width = 42;
-    let go_x = width.saturating_sub(margin + go_width);
-    let address_x = margin + (button_width + gap) * 3;
-
-    let address = UiRect {
-        x: address_x,
-        y: button_y,
-        width: go_x.saturating_sub(address_x + gap),
-        height: button_height,
-    };
-
-    let go = UiRect {
-        x: go_x,
-        y: button_y,
-        width: go_width,
-        height: button_height,
-    };
-
-    ToolbarGeometry {
-        back,
-        forward,
-        reload,
-        address,
-        go,
-    }
-}
-
-struct BrowserToolbar {
-    address: String,
-    page_title: String,
-    address_focused: bool,
-    select_all: bool,
-    cursor: usize,
-}
-
-impl BrowserToolbar {
-    fn new(address: String, page_title: String) -> Self {
-        let cursor = address.len();
-
-        Self {
-            address,
-            page_title,
-            address_focused: false,
-            select_all: false,
-            cursor,
-        }
-    }
-}
-
-fn fill_ui_rect(pixels: &mut [u32], width: u32, height: u32, rect: UiRect, color: u32) {
-    if width == 0 || height == 0 || rect.width == 0 || rect.height == 0 {
-        return;
-    }
-
-    let left = rect.x.min(width);
-    let right = rect.x.saturating_add(rect.width).min(width);
-    let top = rect.y.min(height);
-    let bottom = rect.y.saturating_add(rect.height).min(height);
-
-    for y in top..bottom {
-        let start = y as usize * width as usize + left as usize;
-        let end = y as usize * width as usize + right as usize;
-
-        if start <= end && end <= pixels.len() {
-            pixels[start..end].fill(color);
-        }
-    }
-}
-
-fn blend_ui_rect(pixels: &mut [u32], width: u32, height: u32, rect: UiRect, color: u32, alpha: u8) {
-    if width == 0 || height == 0 || rect.width == 0 || rect.height == 0 {
-        return;
-    }
-
-    let left = rect.x.min(width);
-    let right = rect.x.saturating_add(rect.width).min(width);
-    let top = rect.y.min(height);
-    let bottom = rect.y.saturating_add(rect.height).min(height);
-
-    for y in top..bottom {
-        for x in left..right {
-            let index = y as usize * width as usize + x as usize;
-            if let Some(pixel) = pixels.get_mut(index) {
-                blend_ui_pixel(pixel, color, alpha);
-            }
-        }
-    }
-}
-
-fn stroke_ui_rect(pixels: &mut [u32], width: u32, height: u32, rect: UiRect, color: u32) {
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-
-    fill_ui_rect(pixels, width, height, UiRect { height: 1, ..rect }, color);
-    fill_ui_rect(
-        pixels,
-        width,
-        height,
-        UiRect {
-            y: rect.y.saturating_add(rect.height).saturating_sub(1),
-            height: 1,
-            ..rect
-        },
-        color,
-    );
-    fill_ui_rect(pixels, width, height, UiRect { width: 1, ..rect }, color);
-    fill_ui_rect(
-        pixels,
-        width,
-        height,
-        UiRect {
-            x: rect.x.saturating_add(rect.width).saturating_sub(1),
-            width: 1,
-            ..rect
-        },
-        color,
-    );
-}
-
-fn blend_ui_pixel(destination: &mut u32, color: u32, alpha: u8) {
-    let alpha = u32::from(alpha);
-    let inverse = 255 - alpha;
-    let old = *destination;
-
-    let red = ((((color >> 16) & 0xff) * alpha + ((old >> 16) & 0xff) * inverse) / 255) & 0xff;
-
-    let green = ((((color >> 8) & 0xff) * alpha + ((old >> 8) & 0xff) * inverse) / 255) & 0xff;
-
-    let blue = (((color & 0xff) * alpha + (old & 0xff) * inverse) / 255) & 0xff;
-
-    *destination = (red << 16) | (green << 8) | blue;
-}
-
-// This raster helper keeps its font, pixel buffer, dimensions and text style explicit.
-#[allow(clippy::too_many_arguments)]
-fn draw_ui_text(
-    font: &UiFont,
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    text: &str,
-    x: f32,
-    baseline: f32,
-    font_size: f32,
-    max_width: f32,
-    color: u32,
-) -> f32 {
-    let start_x = x;
-    let limit_x = x + max_width;
-    let mut cursor_x = x;
-
-    for character in text.chars() {
-        let (metrics, bitmap) = font.rasterize(character, font_size);
-
-        if cursor_x >= limit_x {
-            break;
-        }
-
-        let origin_x = cursor_x.round() as i32 + metrics.xmin;
-        let origin_y = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
-
-        for glyph_y in 0..metrics.height {
-            let target_y = origin_y + glyph_y as i32;
-
-            if target_y < 0 || target_y >= height as i32 {
-                continue;
-            }
-
-            for glyph_x in 0..metrics.width {
-                let target_x = origin_x + glyph_x as i32;
-
-                if target_x < start_x.floor() as i32
-                    || target_x >= limit_x.ceil() as i32
-                    || target_x < 0
-                    || target_x >= width as i32
-                {
-                    continue;
-                }
-
-                let alpha = bitmap[glyph_y * metrics.width + glyph_x];
-
-                if alpha == 0 {
-                    continue;
-                }
-
-                let index = target_y as usize * width as usize + target_x as usize;
-
-                if let Some(pixel) = pixels.get_mut(index) {
-                    blend_ui_pixel(pixel, color, alpha);
-                }
-            }
-        }
-
-        cursor_x += metrics.advance_width;
-    }
-
-    cursor_x
-}
-
-fn measure_ui_text(font: &UiFont, text: &str, font_size: f32) -> f32 {
-    text.chars()
-        .map(|character| font.rasterize(character, font_size).0.advance_width)
-        .sum()
 }
 
 // This drawing helper needs several independent renderer inputs.
@@ -2351,161 +421,6 @@ fn draw_page_input_feedback(
     );
 }
 
-fn draw_toolbar(
-    font: &UiFont,
-    toolbar: &BrowserToolbar,
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    can_go_back: bool,
-    can_go_forward: bool,
-) {
-    fill_ui_rect(
-        pixels,
-        width,
-        height,
-        UiRect {
-            x: 0,
-            y: 0,
-            width,
-            height: TOOLBAR_HEIGHT_PX,
-        },
-        TOOLBAR_BACKGROUND,
-    );
-
-    let geometry = toolbar_geometry(width);
-
-    for (rect, enabled, label) in [
-        (geometry.back, can_go_back, "<"),
-        (geometry.forward, can_go_forward, ">"),
-        (geometry.reload, true, "R"),
-    ] {
-        let background = if enabled {
-            TOOLBAR_BUTTON
-        } else {
-            TOOLBAR_BUTTON_DISABLED
-        };
-
-        fill_ui_rect(pixels, width, height, rect, background);
-        stroke_ui_rect(pixels, width, height, rect, TOOLBAR_BORDER);
-
-        let text_width = measure_ui_text(font, label, 17.0);
-        let text_x = rect.x as f32 + (rect.width as f32 - text_width) / 2.0;
-
-        draw_ui_text(
-            font,
-            pixels,
-            width,
-            height,
-            label,
-            text_x,
-            32.0,
-            17.0,
-            rect.width as f32,
-            TOOLBAR_TEXT,
-        );
-    }
-
-    fill_ui_rect(pixels, width, height, geometry.address, TOOLBAR_INPUT);
-
-    stroke_ui_rect(
-        pixels,
-        width,
-        height,
-        geometry.address,
-        if toolbar.address_focused {
-            TOOLBAR_ACCENT
-        } else {
-            TOOLBAR_BORDER
-        },
-    );
-
-    let text_x = geometry.address.x as f32 + 9.0;
-    let text_limit = geometry.address.width.saturating_sub(18) as f32;
-
-    draw_ui_text(
-        font,
-        pixels,
-        width,
-        height,
-        &toolbar.address,
-        text_x,
-        31.0,
-        14.0,
-        text_limit,
-        TOOLBAR_TEXT,
-    );
-
-    if toolbar.address_focused && !toolbar.select_all {
-        let cursor = toolbar.cursor.min(toolbar.address.len());
-        let prefix = toolbar.address.get(..cursor).unwrap_or("");
-        let cursor_x = (text_x + measure_ui_text(font, prefix, 14.0))
-            .round()
-            .max(geometry.address.x as f32 + 3.0) as u32;
-
-        fill_ui_rect(
-            pixels,
-            width,
-            height,
-            UiRect {
-                x: cursor_x,
-                y: geometry.address.y + 9,
-                width: 1,
-                height: 18,
-            },
-            TOOLBAR_TEXT,
-        );
-    }
-
-    fill_ui_rect(pixels, width, height, geometry.go, TOOLBAR_BUTTON);
-    stroke_ui_rect(pixels, width, height, geometry.go, TOOLBAR_BORDER);
-
-    draw_ui_text(
-        font,
-        pixels,
-        width,
-        height,
-        "Go",
-        geometry.go.x as f32 + 10.0,
-        31.0,
-        13.0,
-        geometry.go.width as f32,
-        TOOLBAR_TEXT,
-    );
-
-    fill_ui_rect(
-        pixels,
-        width,
-        height,
-        UiRect {
-            x: 0,
-            y: TOOLBAR_HEIGHT_PX - 1,
-            width,
-            height: 1,
-        },
-        TOOLBAR_BORDER,
-    );
-
-    let page_label = if toolbar.page_title.is_empty() {
-        "New page"
-    } else {
-        &toolbar.page_title
-    };
-
-    draw_ui_text(
-        font,
-        pixels,
-        width,
-        height,
-        page_label,
-        12.0,
-        72.0,
-        12.0,
-        width.saturating_sub(24) as f32,
-        TOOLBAR_MUTED,
-    );
-}
-
 fn document_page_title(session: &KatzBrowserSession) -> Option<String> {
     fn find_title(document: &Document, id: NodeId) -> Option<NodeId> {
         let node = document.get(id)?;
@@ -2601,799 +516,6 @@ struct PageInputEdit {
     node_id: NodeId,
     cursor: usize,
     selection: Option<(usize, usize)>,
-}
-
-// Prebuffer 2.5 seconds to cover WSLg's large PulseAudio callbacks.
-const AUDIO_STARTUP_BUFFER_MS: u64 = 2_500;
-const AUDIO_RING_BUFFER_SECONDS: usize = 4;
-
-/// Counts audio output starvation without blocking the real-time callback.
-#[derive(Default)]
-struct AudioUnderrunStats {
-    silent_frames: AtomicU64,
-    callbacks: AtomicU64,
-    output_callbacks: AtomicU64,
-    output_frames: Arc<AtomicU64>,
-    max_callback_frames: AtomicU64,
-}
-
-impl AudioUnderrunStats {
-    fn record_output_callback(&self, output_samples: usize, channels: usize) {
-        if channels == 0 {
-            return;
-        }
-
-        let frames = output_samples.div_ceil(channels) as u64;
-        self.output_callbacks.fetch_add(1, Ordering::Relaxed);
-        self.output_frames.fetch_add(frames, Ordering::Relaxed);
-        self.max_callback_frames
-            .fetch_max(frames, Ordering::Relaxed);
-    }
-
-    fn callback_snapshot(&self) -> (u64, u64, u64) {
-        (
-            self.output_callbacks.load(Ordering::Relaxed),
-            self.output_frames.load(Ordering::Relaxed),
-            self.max_callback_frames.load(Ordering::Relaxed),
-        )
-    }
-
-    fn record_underrun(&self, missing_samples: usize, channels: usize) {
-        if missing_samples == 0 || channels == 0 {
-            return;
-        }
-
-        let missing_frames = missing_samples.div_ceil(channels);
-        self.silent_frames
-            .fetch_add(missing_frames as u64, Ordering::Relaxed);
-        self.callbacks.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn snapshot(&self) -> (u64, u64) {
-        (
-            self.silent_frames.load(Ordering::Relaxed),
-            self.callbacks.load(Ordering::Relaxed),
-        )
-    }
-}
-
-/// Media clock driven by frames submitted to the audio output device.
-#[derive(Clone)]
-struct AudioPlaybackClock {
-    output_frames: Arc<AtomicU64>,
-    sample_rate: u32,
-}
-
-impl AudioPlaybackClock {
-    fn new(output_frames: Arc<AtomicU64>, sample_rate: u32) -> Self {
-        Self {
-            output_frames,
-            sample_rate,
-        }
-    }
-
-    fn media_time_seconds(&self) -> f64 {
-        if self.sample_rate == 0 {
-            return 0.0;
-        }
-
-        self.output_frames.load(Ordering::Relaxed) as f64 / f64::from(self.sample_rate)
-    }
-}
-
-/// Keeps the audio output stream alive for the lifetime of video playback.
-struct LocalAudioPlayback {
-    _stream: cpal::Stream,
-    _worker_thread: thread::JoinHandle<()>,
-    underrun_stats: Arc<AudioUnderrunStats>,
-    output_rate: u32,
-    clock: AudioPlaybackClock,
-}
-
-impl LocalAudioPlayback {
-    fn spawn(path: &Path) -> Result<Option<Self>, Box<dyn Error>> {
-        // Video-only WebM files remain valid playback inputs.
-        let decoder = match WebmOpusDecoder::open(path) {
-            Ok(decoder) => decoder,
-            Err(MediaError::Unsupported(message)) => {
-                eprintln!("Audio playback unavailable: {message}");
-                return Ok(None);
-            }
-            Err(error) => return Err(Box::new(error)),
-        };
-
-        Self::spawn_decoder(decoder)
-    }
-
-    fn spawn_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Option<Self>, Box<dyn Error>> {
-        let decoder = match WebmOpusDecoder::from_shared_bytes(bytes) {
-            Ok(decoder) => decoder,
-            Err(MediaError::Unsupported(message)) => {
-                eprintln!("Remote audio unavailable: {message}");
-                return Ok(None);
-            }
-            Err(error) => return Err(Box::new(error)),
-        };
-
-        Self::spawn_decoder(decoder)
-    }
-
-    fn spawn_decoder(decoder: WebmOpusDecoder) -> Result<Option<Self>, Box<dyn Error>> {
-        // Use the platform's default native audio backend.
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| io::Error::other("No default audio output device found."))?;
-
-        let supported_config = device.default_output_config()?;
-        let sample_format = supported_config.sample_format();
-        let config: cpal::StreamConfig = supported_config.into();
-
-        let output_rate = config.sample_rate;
-        let output_channels = usize::from(config.channels);
-
-        if output_rate == 0 || output_channels == 0 || output_channels > 8 {
-            return Err(io::Error::other("Unsupported audio output dimensions.").into());
-        }
-
-        // Allocate four seconds of interleaved samples before playback.
-        let ring_capacity = usize::try_from(output_rate)
-            .ok()
-            .and_then(|rate| rate.checked_mul(output_channels))
-            .and_then(|samples_per_second| {
-                samples_per_second.checked_mul(AUDIO_RING_BUFFER_SECONDS)
-            })
-            .ok_or_else(|| io::Error::other("Audio ring buffer capacity overflow."))?;
-
-        let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
-        let (ready_sender, ready_receiver) = sync_channel(1);
-
-        let worker_thread = thread::Builder::new()
-            .name("katz-opus-audio".to_owned())
-            .spawn(move || {
-                decode_audio_file(
-                    decoder,
-                    producer,
-                    ready_sender,
-                    output_rate,
-                    output_channels,
-                );
-            })?;
-
-        // Start the device only after the decoder has queued initial audio.
-        ready_receiver
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "Opus audio decoder did not prebuffer playback: {error}"
-                ))
-            })?;
-
-        let underrun_stats = Arc::new(AudioUnderrunStats::default());
-        let clock = AudioPlaybackClock::new(Arc::clone(&underrun_stats.output_frames), output_rate);
-
-        let stream_result = match sample_format {
-            cpal::SampleFormat::F32 => build_audio_stream::<f32>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::I16 => build_audio_stream::<i16>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::U16 => build_audio_stream::<u16>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::I32 => build_audio_stream::<i32>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::U32 => build_audio_stream::<u32>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::I8 => build_audio_stream::<i8>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::U8 => build_audio_stream::<u8>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            cpal::SampleFormat::F64 => build_audio_stream::<f64>(
-                &device,
-                config,
-                consumer,
-                Arc::clone(&underrun_stats),
-                output_channels,
-            ),
-            format => {
-                return Err(io::Error::other(format!(
-                    "Unsupported audio output sample format: {format}"
-                ))
-                .into());
-            }
-        };
-
-        let stream = stream_result?;
-
-        stream.play()?;
-
-        eprintln!(
-            "Audio output started: {output_rate} Hz, {output_channels} channels, {sample_format}"
-        );
-
-        Ok(Some(Self {
-            _stream: stream,
-            _worker_thread: worker_thread,
-            underrun_stats,
-            output_rate,
-            clock,
-        }))
-    }
-}
-
-impl Drop for LocalAudioPlayback {
-    fn drop(&mut self) {
-        let _ = self._stream.pause();
-
-        let (silent_frames, underrun_callbacks) = self.underrun_stats.snapshot();
-        let (output_callbacks, output_frames, max_callback_frames) =
-            self.underrun_stats.callback_snapshot();
-
-        let silent_ms = silent_frames as f64 * 1_000.0 / f64::from(self.output_rate);
-        let max_callback_ms = max_callback_frames as f64 * 1_000.0 / f64::from(self.output_rate);
-
-        let average_callback_frames = output_frames
-            .checked_div(output_callbacks)
-            .unwrap_or_default();
-        let average_callback_ms =
-            average_callback_frames as f64 * 1_000.0 / f64::from(self.output_rate);
-
-        eprintln!(
-            "Audio playback diagnostics: {underrun_callbacks} underrun callbacks, {silent_frames} silent frames ({silent_ms:.2} ms); {output_callbacks} total callbacks, average {average_callback_frames} frames ({average_callback_ms:.2} ms), maximum {max_callback_frames} frames ({max_callback_ms:.2} ms) per callback."
-        );
-    }
-}
-
-/// Creates a CPAL stream whose callback consumes samples from an SPSC ring.
-fn build_audio_stream<T>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    consumer: Consumer<f32>,
-    underrun_stats: Arc<AudioUnderrunStats>,
-    output_channels: usize,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    T: cpal::SizedSample + cpal::FromSample<f32>,
-{
-    let mut consumer = consumer;
-
-    device.build_output_stream::<T, _, _>(
-        config,
-        move |output: &mut [T], _| {
-            fill_audio_output(output, &mut consumer, &underrun_stats, output_channels);
-        },
-        |error| {
-            eprintln!("Audio output stream error: {error}");
-        },
-        None,
-    )
-}
-
-/// Reads from the ring without allocating or waiting for the producer.
-fn fill_audio_output<T>(
-    output: &mut [T],
-    consumer: &mut Consumer<f32>,
-    underrun_stats: &AudioUnderrunStats,
-    output_channels: usize,
-) where
-    T: cpal::SizedSample + cpal::FromSample<f32>,
-{
-    underrun_stats.record_output_callback(output.len(), output_channels);
-
-    let mut written = 0_usize;
-
-    while written < output.len() {
-        match consumer.pop() {
-            Ok(value) => {
-                output[written] = T::from_sample(value.clamp(-1.0, 1.0));
-                written += 1;
-            }
-            Err(_) => {
-                if !consumer.is_abandoned() {
-                    underrun_stats.record_underrun(output.len() - written, output_channels);
-                }
-
-                for sample in &mut output[written..] {
-                    *sample = T::from_sample(0.0_f32);
-                }
-                return;
-            }
-        }
-    }
-}
-
-/// Writes samples into the ring on the decoder worker thread.
-fn push_audio_samples(producer: &mut Producer<f32>, mut samples: &[f32]) -> Result<(), String> {
-    while !samples.is_empty() {
-        if producer.is_abandoned() {
-            return Err("Audio output consumer was closed.".to_owned());
-        }
-
-        let (written, remaining) = producer.push_partial_slice(samples);
-
-        if written.is_empty() {
-            // Only the background worker waits when the ring is full.
-            thread::sleep(Duration::from_millis(1));
-        } else {
-            samples = remaining;
-        }
-    }
-
-    Ok(())
-}
-
-/// Decodes Opus packets and writes interleaved samples to the SPSC ring.
-fn decode_audio_file(
-    mut decoder: WebmOpusDecoder,
-    mut producer: Producer<f32>,
-    ready_sender: SyncSender<()>,
-    output_rate: u32,
-    output_channels: usize,
-) {
-    let mut ready_sender = Some(ready_sender);
-    let mut queued_frames = 0_u64;
-    let startup_frames = u64::from(output_rate) * AUDIO_STARTUP_BUFFER_MS / 1_000;
-    let mut pending_samples = Vec::new();
-
-    let fade_samples = audio_fade_frames(output_rate).saturating_mul(output_channels);
-
-    let result = (|| -> Result<(), String> {
-        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
-            let samples = convert_audio_frame(frame, output_rate, output_channels)?;
-
-            if samples.is_empty() {
-                continue;
-            }
-
-            // Retain the final 80 ms for a smooth fade across packet boundaries.
-            pending_samples.extend(samples);
-
-            if pending_samples.len() > fade_samples {
-                let send_sample_count = pending_samples.len() - fade_samples;
-                let outgoing_samples: Vec<f32> =
-                    pending_samples.drain(..send_sample_count).collect();
-                let outgoing_frames = (outgoing_samples.len() / output_channels) as u64;
-
-                push_audio_samples(&mut producer, &outgoing_samples)?;
-
-                queued_frames = queued_frames.saturating_add(outgoing_frames);
-
-                if queued_frames >= startup_frames {
-                    if let Some(ready) = ready_sender.take() {
-                        let _ = ready.send(());
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    })();
-
-    if !pending_samples.is_empty() {
-        let final_frames = (pending_samples.len() / output_channels) as u64;
-        fade_out_audio(&mut pending_samples, output_rate, output_channels);
-
-        if let Err(error) = push_audio_samples(&mut producer, &pending_samples) {
-            eprintln!("Opus audio worker stopped: {error}");
-            return;
-        }
-
-        queued_frames = queued_frames.saturating_add(final_frames);
-
-        if queued_frames >= startup_frames {
-            if let Some(ready) = ready_sender.take() {
-                let _ = ready.send(());
-            }
-        }
-    }
-
-    // Dropping the producer marks end-of-stream for the audio callback.
-    drop(producer);
-
-    if let Some(ready) = ready_sender.take() {
-        let _ = ready.send(());
-    }
-
-    if let Err(error) = result {
-        eprintln!("Opus audio worker stopped: {error}");
-    }
-}
-
-/// Returns the number of frames in an 80 ms audio fade.
-fn audio_fade_frames(sample_rate: u32) -> usize {
-    (sample_rate as usize * 80 / 1_000).max(1)
-}
-
-/// Smoothly fades the end of interleaved audio over 80 ms.
-fn fade_out_audio(samples: &mut [f32], sample_rate: u32, channels: usize) {
-    if channels == 0 {
-        return;
-    }
-
-    let total_frames = samples.len() / channels;
-    let fade_frames = audio_fade_frames(sample_rate).min(total_frames);
-
-    if fade_frames == 0 {
-        return;
-    }
-
-    let fade_start = total_frames - fade_frames;
-
-    for frame in 0..fade_frames {
-        let progress = (frame + 1) as f32 / fade_frames as f32;
-        let gain = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
-
-        for channel in 0..channels {
-            samples[(fade_start + frame) * channels + channel] *= gain;
-        }
-    }
-}
-
-/// Resamples an interleaved Opus packet and maps it to the output channel layout.
-fn convert_audio_frame(
-    frame: AudioFrame,
-    output_rate: u32,
-    output_channels: usize,
-) -> Result<Vec<f32>, String> {
-    if frame.sample_rate == 0
-        || frame.channels == 0
-        || frame.channels > 8
-        || output_rate == 0
-        || output_channels == 0
-        || output_channels > 8
-        || frame.samples.len() % frame.channels != 0
-    {
-        return Err("Invalid decoded audio dimensions.".to_owned());
-    }
-
-    let source_frames = frame.samples.len() / frame.channels;
-
-    if source_frames == 0 {
-        return Ok(Vec::new());
-    }
-
-    let output_frames = ((source_frames as u64 * u64::from(output_rate)
-        + u64::from(frame.sample_rate) / 2)
-        / u64::from(frame.sample_rate)) as usize;
-
-    let output_len = output_frames
-        .checked_mul(output_channels)
-        .ok_or_else(|| "Resampled audio buffer size overflow.".to_owned())?;
-
-    let mut output = Vec::with_capacity(output_len);
-
-    for output_frame in 0..output_frames {
-        let source_position =
-            output_frame as f64 * f64::from(frame.sample_rate) / f64::from(output_rate);
-
-        let first = (source_position.floor() as usize).min(source_frames - 1);
-        let second = (first + 1).min(source_frames - 1);
-        let fraction = (source_position - first as f64) as f32;
-
-        let mut interpolated = [0.0_f32; 8];
-
-        for (channel, sample) in interpolated.iter_mut().enumerate().take(frame.channels) {
-            let a = frame.samples[first * frame.channels + channel];
-            let b = frame.samples[second * frame.channels + channel];
-            let value = a + (b - a) * fraction;
-
-            if !value.is_finite() {
-                return Err("Decoded audio contains a non-finite sample.".to_owned());
-            }
-
-            *sample = value.clamp(-1.0, 1.0);
-        }
-
-        if output_channels == 1 {
-            let mono = interpolated[..frame.channels].iter().sum::<f32>() / frame.channels as f32;
-
-            output.push(mono);
-        } else {
-            for channel in 0..output_channels {
-                let source_channel = if frame.channels == 1 {
-                    0
-                } else {
-                    channel.min(frame.channels - 1)
-                };
-
-                output.push(interpolated[source_channel]);
-            }
-        }
-    }
-
-    Ok(output)
-}
-
-enum VideoWorkerMessage {
-    Frame(GuiVideoFrame),
-    Finished,
-    Failed(String),
-}
-
-/// Decodes WebM frames away from the GUI event loop.
-/// The bounded channel limits queued decoded-frame memory.
-struct LocalVideoPlayback {
-    receiver: Receiver<VideoWorkerMessage>,
-    current_frame: Option<GuiVideoFrame>,
-    next_frame: Option<GuiVideoFrame>,
-    started_at: Option<Instant>,
-    media_start_seconds: Option<f64>,
-    audio_clock: Option<AudioPlaybackClock>,
-    finished: bool,
-}
-
-impl LocalVideoPlayback {
-    fn spawn(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let path = path.to_path_buf();
-        let (sender, receiver) = sync_channel(2);
-
-        let _worker_thread = thread::Builder::new()
-            .name("katz-vp9-decoder".to_owned())
-            .spawn(move || decode_video_file(path, sender))?;
-
-        Ok(Self {
-            receiver,
-            current_frame: None,
-            next_frame: None,
-            started_at: None,
-            media_start_seconds: None,
-            audio_clock: None,
-            finished: false,
-        })
-    }
-
-    fn spawn_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Self, Box<dyn Error>> {
-        let (sender, receiver) = sync_channel(2);
-
-        let _worker_thread = thread::Builder::new()
-            .name("katz-vp9-network-decoder".to_owned())
-            .spawn(move || decode_video_shared_bytes(bytes, sender))?;
-
-        Ok(Self {
-            receiver,
-            current_frame: None,
-            next_frame: None,
-            started_at: None,
-            media_start_seconds: None,
-            audio_clock: None,
-            finished: false,
-        })
-    }
-
-    fn frame(&self) -> Option<&GuiVideoFrame> {
-        self.current_frame.as_ref()
-    }
-
-    fn receive_next_frame(&mut self) -> Result<(), String> {
-        if self.next_frame.is_some() || self.finished {
-            return Ok(());
-        }
-
-        match self.receiver.try_recv() {
-            Ok(VideoWorkerMessage::Frame(frame)) => {
-                self.next_frame = Some(frame);
-            }
-            Ok(VideoWorkerMessage::Finished) => {
-                self.finished = true;
-            }
-            Ok(VideoWorkerMessage::Failed(error)) => {
-                self.finished = true;
-                return Err(error);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.finished = true;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn frame_media_offset(&self, frame: &GuiVideoFrame) -> f64 {
-        let timestamp = frame
-            .timestamp_seconds
-            .filter(|seconds| seconds.is_finite())
-            .or(self.media_start_seconds)
-            .unwrap_or(0.0);
-
-        let media_start = self.media_start_seconds.unwrap_or(timestamp);
-        (timestamp - media_start).clamp(0.0, 86_400.0)
-    }
-
-    fn frame_deadline(&self, frame: &GuiVideoFrame) -> Instant {
-        let delay = Duration::from_secs_f64(self.frame_media_offset(frame));
-
-        self.started_at
-            .and_then(|start| start.checked_add(delay))
-            .unwrap_or_else(Instant::now)
-    }
-
-    fn frame_is_due(&self, frame: &GuiVideoFrame, now: Instant) -> bool {
-        if let Some(clock) = &self.audio_clock {
-            self.frame_media_offset(frame) <= clock.media_time_seconds()
-        } else {
-            self.frame_deadline(frame) <= now
-        }
-    }
-
-    fn next_frame_deadline(&self, now: Instant) -> Option<Instant> {
-        let frame = self.next_frame.as_ref()?;
-
-        if let Some(clock) = &self.audio_clock {
-            let remaining = (self.frame_media_offset(frame) - clock.media_time_seconds()).max(0.0);
-
-            Some(
-                now.checked_add(Duration::from_secs_f64(remaining))
-                    .unwrap_or(now),
-            )
-        } else {
-            Some(self.frame_deadline(frame))
-        }
-    }
-
-    /// Presents the newest frame whose timestamp is due.
-    /// Frames that are already late are skipped instead of shown in a burst.
-    fn advance(&mut self, now: Instant) -> Result<bool, String> {
-        let mut changed = false;
-
-        if self.current_frame.is_none() {
-            self.receive_next_frame()?;
-
-            let Some(frame) = self.next_frame.take() else {
-                return Ok(false);
-            };
-
-            self.media_start_seconds = Some(
-                frame
-                    .timestamp_seconds
-                    .filter(|seconds| seconds.is_finite())
-                    .unwrap_or(0.0),
-            );
-            self.started_at = Some(now);
-            self.current_frame = Some(frame);
-            changed = true;
-        }
-
-        while {
-            self.receive_next_frame()?;
-            self.next_frame
-                .as_ref()
-                .is_some_and(|frame| self.frame_is_due(frame, now))
-        } {
-            self.current_frame = self.next_frame.take();
-            changed = true;
-        }
-
-        Ok(changed)
-    }
-}
-
-/// Demuxes and decodes the video on the worker thread.
-/// GUI-ready video frame using the renderer's packed 0x00RRGGBB format.
-struct GuiVideoFrame {
-    width: u32,
-    height: u32,
-    timestamp_seconds: Option<f64>,
-    pixels: Vec<u32>,
-}
-
-/// Convert decoder RGBA bytes to packed RGB pixels.
-/// This work happens on the decoder worker, not during window drawing.
-fn prepare_video_frame(frame: VideoFrame) -> Result<GuiVideoFrame, String> {
-    if frame.width == 0 || frame.height == 0 {
-        return Err("Decoded video frame has zero dimensions.".to_owned());
-    }
-
-    let pixel_count = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .ok_or_else(|| "Decoded frame pixel count overflow.".to_owned())?;
-
-    let expected_bytes = pixel_count
-        .checked_mul(4)
-        .ok_or_else(|| "Decoded RGBA buffer size overflow.".to_owned())?;
-
-    if frame.rgba.len() != expected_bytes {
-        return Err(format!(
-            "Decoded RGBA buffer has {} bytes; expected {expected_bytes}.",
-            frame.rgba.len()
-        ));
-    }
-
-    let mut pixels = Vec::with_capacity(pixel_count);
-
-    for rgba in frame.rgba.chunks_exact(4) {
-        pixels.push((u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]));
-    }
-
-    Ok(GuiVideoFrame {
-        width: frame.width,
-        height: frame.height,
-        timestamp_seconds: frame.timestamp_seconds(),
-        pixels,
-    })
-}
-
-/// Demuxes, decodes and prepares video frames on the worker thread.
-fn decode_video_file(path: PathBuf, sender: SyncSender<VideoWorkerMessage>) {
-    let result = (|| -> Result<(), String> {
-        let mut decoder = WebmVp9Decoder::open(&path).map_err(|error| error.to_string())?;
-
-        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
-            let frame = prepare_video_frame(frame)?;
-
-            sender
-                .send(VideoWorkerMessage::Frame(frame))
-                .map_err(|_| "Video playback receiver was closed.".to_owned())?;
-        }
-
-        Ok(())
-    })();
-
-    let message = match result {
-        Ok(()) => VideoWorkerMessage::Finished,
-        Err(error) => VideoWorkerMessage::Failed(error),
-    };
-
-    let _ = sender.send(message);
-}
-
-/// Decodes a shared network response away from the GUI event loop.
-fn decode_video_shared_bytes(bytes: Arc<Vec<u8>>, sender: SyncSender<VideoWorkerMessage>) {
-    let result = (|| -> Result<(), String> {
-        let mut decoder =
-            WebmVp9Decoder::from_shared_bytes(bytes).map_err(|error| error.to_string())?;
-
-        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
-            let frame = prepare_video_frame(frame)?;
-
-            sender
-                .send(VideoWorkerMessage::Frame(frame))
-                .map_err(|_| "Video playback receiver was closed.".to_owned())?;
-        }
-
-        Ok(())
-    })();
-
-    let message = match result {
-        Ok(()) => VideoWorkerMessage::Finished,
-        Err(error) => VideoWorkerMessage::Failed(error),
-    };
-
-    let _ = sender.send(message);
 }
 
 /// Draw a video frame over the page area, preserving its aspect ratio.
@@ -3517,32 +639,71 @@ fn draw_video_frame(
     true
 }
 
+const MAX_ISOLATED_HTML_VIDEO_SOURCES: usize = 4;
+const MAX_ISOLATED_HTML_VIDEO_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Check the retained compressed-media budget, treating a source for the
+/// same DOM node as a replacement rather than an additional source.
+fn isolated_html_video_source_budget_allows(
+    existing_sources: impl IntoIterator<Item = (usize, usize)>,
+    node_index: usize,
+    new_source_bytes: usize,
+) -> bool {
+    if new_source_bytes == 0 || new_source_bytes > katz_ipc::MAX_IPC_RESOURCE_BODY_BYTES {
+        return false;
+    }
+
+    let mut source_count = 1usize;
+    let mut total_bytes = new_source_bytes;
+
+    for (existing_node, existing_bytes) in existing_sources {
+        if existing_node == node_index {
+            continue;
+        }
+
+        let Some(next_count) = source_count.checked_add(1) else {
+            return false;
+        };
+        let Some(next_bytes) = total_bytes.checked_add(existing_bytes) else {
+            return false;
+        };
+
+        source_count = next_count;
+        total_bytes = next_bytes;
+    }
+
+    source_count <= MAX_ISOLATED_HTML_VIDEO_SOURCES
+        && total_bytes <= MAX_ISOLATED_HTML_VIDEO_SOURCE_BYTES
+}
+
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
     surface: Option<WindowSurface>,
     session: KatzBrowserSession,
     renderer: Renderer,
+    renderer_state: IsolatedRendererState,
+    isolated_video_audio: IsolatedHtmlVideoAudio,
     video: Option<LocalVideoPlayback>,
     _audio: Option<LocalAudioPlayback>,
     pending_remote_audio: Option<Receiver<Result<Option<LocalAudioPlayback>, String>>>,
+    html_video_players: HashMap<usize, LocalVideoPlayback>,
+    pending_html_video_requests: HashMap<u64, usize>,
+    queued_html_video_sources: VecDeque<(usize, String)>,
     ui_font: UiFont,
     toolbar: BrowserToolbar,
-    page_input: Option<PageInputEdit>,
+    input_dispatcher: RendererInputDispatcher,
     history: Vec<String>,
     history_index: usize,
     layout: Option<LayoutTree>,
     styles: Option<ComputedStyles>,
-    scroll_y: f32,
-    scroll_offsets: HashMap<usize, ScrollOffset>,
     dragging_scrollbar: Option<ScrollbarDrag>,
+    dragging_video_timeline: Option<(usize, bool)>,
+    touch_video_play_button: Option<(usize, bool)>,
     cursor_position: Option<(f64, f64)>,
     mouse_buttons: u16,
-    active_touches: HashSet<u64>,
-    touch_gesture: Option<TouchGesture>,
-    touch_suppressed: bool,
-    mouse_down_target: Option<NodeId>,
-    keyboard_activations: HashMap<KeyboardActivationKey, PendingKeyboardActivation>,
+    touch_input: TouchInputState,
+    renderer_touch_drag_active: bool,
     modifiers: ModifiersState,
     title: String,
 }
@@ -3553,10 +714,31 @@ impl KatzGui {
         address: &str,
         video_path: Option<&Path>,
         media_url: Option<&str>,
+        isolated_renderer: bool,
     ) -> Result<Self, Box<dyn Error>> {
+        if isolated_renderer && media_url.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Remote media and HTML video playback are not yet available in isolated-renderer mode.",
+            )
+            .into());
+        }
         let mut session = KatzBrowserSession::new()?;
-        let navigation = session.navigate(address)?;
-        let final_url = navigation.final_url.clone();
+        let isolated_html_video_media_budget = RendererHtmlVideoMediaBudget::default();
+        let (final_url, renderer_process) = if isolated_renderer {
+            let normalized = normalize_address(address)
+                .map_err(|detail| io::Error::new(io::ErrorKind::InvalidInput, detail))?;
+            let requested_url = Url::parse(&normalized)?;
+            let host = RendererProcessHost::launch_with_html_video_media_budget(
+                &requested_url,
+                isolated_html_video_media_budget.clone(),
+            )?;
+            let final_url = host.final_url().as_str().to_owned();
+            (final_url, Some(host))
+        } else {
+            let navigation = session.navigate(address)?;
+            (navigation.final_url.clone(), None)
+        };
 
         eprintln!("Loaded {final_url}");
 
@@ -3568,11 +750,21 @@ impl KatzGui {
             eprintln!("Scheduled remote media request {request_id}: {media_url}");
         }
 
+        let queued_html_video_sources = if renderer_process.is_some() {
+            VecDeque::new()
+        } else {
+            document_video_sources(&session)
+        };
+
         let font_bytes = load_system_font()?;
         let ui_font = UiFont::from_bytes(font_bytes.clone(), FontSettings::default())
             .map_err(|error| io::Error::other(format!("Could not load toolbar font: {error:?}")))?;
         let renderer = Renderer::from_font_bytes(font_bytes)?;
-        let page_title = document_page_title(&session).unwrap_or_else(|| final_url.clone());
+        let page_title = if renderer_process.is_some() {
+            final_url.clone()
+        } else {
+            document_page_title(&session).unwrap_or_else(|| final_url.clone())
+        };
         let mut video = video_path.map(LocalVideoPlayback::spawn).transpose()?;
         let audio = video_path
             .map(LocalAudioPlayback::spawn)
@@ -3583,38 +775,48 @@ impl KatzGui {
             video.audio_clock = Some(audio.clock.clone());
         }
 
-        Ok(Self {
+        let mut gui = Self {
             context,
             window: None,
             surface: None,
             session,
             renderer,
+            renderer_state: IsolatedRendererState::new(isolated_renderer, renderer_process),
             video,
             _audio: audio,
             pending_remote_audio: None,
+            isolated_video_audio: IsolatedHtmlVideoAudio::new(isolated_html_video_media_budget),
+            html_video_players: HashMap::new(),
+            pending_html_video_requests: HashMap::new(),
+            queued_html_video_sources,
             ui_font,
             toolbar: BrowserToolbar::new(final_url.clone(), page_title.clone()),
-            page_input: None,
+            input_dispatcher: RendererInputDispatcher::default(),
             history: vec![final_url.clone()],
             history_index: 0,
             layout: None,
             styles: None,
-            scroll_y: 0.0,
-            scroll_offsets: HashMap::new(),
             dragging_scrollbar: None,
+            dragging_video_timeline: None,
+            touch_video_play_button: None,
             cursor_position: None,
             mouse_buttons: 0,
-            active_touches: HashSet::new(),
-            touch_gesture: None,
-            touch_suppressed: false,
-            mouse_down_target: None,
-            keyboard_activations: HashMap::new(),
+            touch_input: TouchInputState::default(),
+            renderer_touch_drag_active: false,
             modifiers: ModifiersState::empty(),
             title: format!("Katz Browser — {page_title}"),
-        })
+        };
+
+        gui.start_next_html_video_request();
+        Ok(gui)
     }
 
     fn relayout(&mut self) {
+        if self.renderer_state.is_enabled() {
+            self.layout = None;
+            self.styles = None;
+            return;
+        }
         let Some((size, scale_factor)) = self
             .window
             .as_ref()
@@ -3653,1365 +855,9 @@ impl KatzGui {
         }
     }
 
-    fn draw(&mut self) {
-        let Some((size, scale_factor)) = self
-            .window
-            .as_ref()
-            .map(|window| (window.inner_size(), window.scale_factor()))
-        else {
-            return;
-        };
-
-        let (Some(width), Some(height)) =
-            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
-            return;
-        };
-
-        let (render_width, render_height) =
-            logical_frame_dimensions(size.width, size.height, scale_factor);
-
-        if render_width == 0 || render_height == 0 {
-            return;
-        }
-
-        let Some(layout) = self.layout.as_ref() else {
-            return;
-        };
-        let Some(styles) = self.styles.as_ref() else {
-            return;
-        };
-
-        let focused_node_index = self.session.runtime().and_then(|runtime| {
-            let document = runtime.document();
-            document.active_element().map(|node| node.index())
-        });
-
-        let content_height = render_height.saturating_sub(TOOLBAR_HEIGHT_PX).max(1);
-
-        let options = RenderOptions::new(render_width, content_height).with_scroll(self.scroll_y);
-
-        let images = self.session.images_for_render();
-        let frame = match self
-            .renderer
-            .render_with_images_and_styles_and_two_axis_scroll_offsets_and_focus(
-                layout,
-                styles,
-                options,
-                &self.scroll_offsets,
-                focused_node_index,
-                &images,
-            ) {
-            Ok(frame) => frame,
-            Err(error) => {
-                eprintln!("Could not render the page: {error}");
-                return;
-            }
-        };
-
-        let Some(pixel_count) = (render_width as usize).checked_mul(render_height as usize) else {
-            eprintln!("Browser frame dimensions overflow");
-            return;
-        };
-
-        let mut composed = vec![TOOLBAR_BACKGROUND; pixel_count];
-        let row_width = render_width as usize;
-        let toolbar_offset = TOOLBAR_HEIGHT_PX.min(render_height) as usize;
-
-        for (row, source) in frame.pixels().chunks_exact(row_width).enumerate() {
-            let destination_y = toolbar_offset + row;
-            if destination_y >= render_height as usize {
-                break;
-            }
-
-            let start = destination_y * row_width;
-            let end = start + source.len();
-
-            if end <= composed.len() {
-                composed[start..end].copy_from_slice(source);
-            }
-        }
-
-        if let Some(frame) = self.video.as_ref().and_then(LocalVideoPlayback::frame) {
-            if !draw_video_frame(
-                frame,
-                &mut composed,
-                render_width,
-                render_height,
-                TOOLBAR_HEIGHT_PX,
-            ) {
-                eprintln!("Could not composite the local video frame.");
-            }
-        }
-
-        if let (Some(edit), Some(layout)) = (self.page_input, self.layout.as_ref()) {
-            draw_page_input_feedback(
-                &self.ui_font,
-                layout,
-                &self.session,
-                edit,
-                &self.scroll_offsets,
-                self.scroll_y,
-                &mut composed,
-                render_width,
-                render_height,
-                TOOLBAR_HEIGHT_PX,
-            );
-        }
-
-        draw_toolbar(
-            &self.ui_font,
-            &self.toolbar,
-            &mut composed,
-            render_width,
-            render_height,
-            self.history_index > 0,
-            self.history_index + 1 < self.history.len(),
-        );
-
-        let Some(surface) = self.surface.as_mut() else {
-            return;
-        };
-
-        if let Err(error) = surface.resize(width, height) {
-            eprintln!("Could not resize the window surface: {error}");
-            return;
-        }
-
-        let mut buffer = match surface.buffer_mut() {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                eprintln!("Could not acquire the window buffer: {error}");
-                return;
-            }
-        };
-
-        if !scale_pixels_bilinear(
-            &composed,
-            render_width,
-            render_height,
-            &mut buffer,
-            size.width,
-            size.height,
-        ) {
-            eprintln!(
-                "Could not scale {}x{} browser frame to {}x{} window surface",
-                render_width, render_height, size.width, size.height
-            );
-            return;
-        }
-
-        if let Err(error) = buffer.present() {
-            eprintln!("Could not present the rendered frame: {error}");
-        }
-    }
-
     fn request_redraw(&self) {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
-        }
-    }
-
-    fn viewport_width(&self) -> f32 {
-        self.window
-            .as_ref()
-            .map(|window| {
-                let size = window.inner_size();
-                logical_viewport_size(size.width, size.height, window.scale_factor()).0
-            })
-            .unwrap_or(0.0)
-    }
-
-    fn viewport_height(&self) -> f32 {
-        self.window
-            .as_ref()
-            .map(|window| {
-                let size = window.inner_size();
-                (logical_viewport_size(size.width, size.height, window.scale_factor()).1
-                    - TOOLBAR_HEIGHT)
-                    .max(1.0)
-            })
-            .unwrap_or(0.0)
-    }
-
-    fn max_scroll(&self) -> f32 {
-        self.layout
-            .as_ref()
-            .map(|layout| (layout.document_height - self.viewport_height()).max(0.0))
-            .unwrap_or(0.0)
-    }
-
-    fn clamp_scroll(&mut self) {
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
-    }
-
-    fn clamp_nested_scroll(&mut self) {
-        let limits = match (self.layout.as_ref(), self.styles.as_ref()) {
-            (Some(layout), Some(styles)) => layout
-                .scroll_containers(styles)
-                .into_iter()
-                .map(|container| {
-                    (
-                        container.node_index,
-                        (container.max_scroll_x, container.max_scroll_y),
-                    )
-                })
-                .collect::<HashMap<_, _>>(),
-            _ => {
-                self.scroll_offsets.clear();
-                return;
-            }
-        };
-
-        self.scroll_offsets.retain(|node_index, offset| {
-            let Some((max_x, max_y)) = limits.get(node_index) else {
-                return false;
-            };
-
-            if !offset.x.is_finite() {
-                offset.x = 0.0;
-            } else {
-                offset.x = offset.x.clamp(0.0, *max_x);
-            }
-
-            if !offset.y.is_finite() {
-                offset.y = 0.0;
-            } else {
-                offset.y = offset.y.clamp(0.0, *max_y);
-            }
-
-            true
-        });
-    }
-
-    fn event_target_at_pointer(&self, x: f64, y: f64) -> Option<NodeId> {
-        if y < TOOLBAR_HEIGHT as f64 {
-            return None;
-        }
-
-        let (Some(layout), Some(styles), Some(runtime)) = (
-            self.layout.as_ref(),
-            self.styles.as_ref(),
-            self.session.runtime(),
-        ) else {
-            return None;
-        };
-
-        let document = runtime.document();
-
-        event_target_at_point(
-            &document,
-            styles,
-            layout,
-            &self.scroll_offsets,
-            self.scroll_y,
-            x,
-            y - TOOLBAR_HEIGHT as f64,
-        )
-    }
-
-    fn dispatch_pointer_event(
-        &mut self,
-        target: NodeId,
-        event_type: &str,
-        mouse: MouseEventData,
-    ) -> bool {
-        match dispatch_host_mouse_event_with_data(&mut self.session, target, event_type, mouse) {
-            Ok(not_canceled) => not_canceled,
-            Err(error) => {
-                eprintln!("Could not dispatch {event_type} event: {error}");
-                false
-            }
-        }
-    }
-
-    fn handle_mouse_press(&mut self, x: f64, y: f64, mouse: MouseEventData) {
-        self.mouse_down_target = None;
-
-        if self.handle_toolbar_press(x, y) {
-            return;
-        }
-
-        self.blur_address();
-
-        if self.begin_scrollbar_drag(x, y) {
-            return;
-        }
-
-        let Some(target) = self.event_target_at_pointer(x, y) else {
-            return;
-        };
-
-        self.mouse_down_target = Some(target);
-
-        if self.dispatch_pointer_event(target, "mousedown", mouse) {
-            self.focus_at_pointer(x, y);
-        }
-    }
-
-    fn handle_mouse_release(&mut self, x: f64, y: f64, mouse: MouseEventData) {
-        // A scrollbar press/release is not a document click.
-        if self.dragging_scrollbar.take().is_some() {
-            self.mouse_down_target = None;
-            return;
-        }
-
-        let Some(pressed_target) = self.mouse_down_target.take() else {
-            return;
-        };
-
-        let Some(released_target) = self.event_target_at_pointer(x, y) else {
-            return;
-        };
-
-        match complete_mouse_click_with_data(
-            &mut self.session,
-            pressed_target,
-            released_target,
-            mouse,
-            mouse,
-        ) {
-            Ok(Some(destination)) => self.navigate_to(&destination),
-            Ok(None) => {}
-            Err(error) => eprintln!("Could not complete mouse click: {error}"),
-        }
-    }
-
-    fn handle_touch_event(&mut self, finger_id: u64, phase: TouchPhase, x: f64, y: f64) {
-        match phase {
-            TouchPhase::Started => {
-                if !self.active_touches.insert(finger_id) {
-                    return;
-                }
-
-                // Multi-touch is deliberately not interpreted as multiple taps.
-                // Cancel the active compatibility mouse press and suppress all
-                // touch activation until every finger has lifted.
-                if self.active_touches.len() > 1 {
-                    self.touch_suppressed = true;
-                    self.touch_gesture = None;
-                    self.cursor_position = Some((x, y));
-                    self.mouse_buttons &= !1;
-                    self.dragging_scrollbar = None;
-
-                    if let Some(target) = self.mouse_down_target.take() {
-                        let mouse = mouse_event_data(
-                            x,
-                            y - TOOLBAR_HEIGHT as f64,
-                            0,
-                            self.mouse_buttons,
-                            self.modifiers,
-                        );
-                        self.dispatch_pointer_event(target, "mouseup", mouse);
-                    }
-
-                    return;
-                }
-
-                if self.touch_suppressed {
-                    return;
-                }
-
-                self.touch_gesture = Some(TouchGesture::new(finger_id, x, y));
-                self.cursor_position = Some((x, y));
-                self.mouse_buttons |= 1;
-
-                let mouse = mouse_event_data(
-                    x,
-                    y - TOOLBAR_HEIGHT as f64,
-                    0,
-                    self.mouse_buttons,
-                    self.modifiers,
-                );
-
-                // Reuse the normal press path for hit-testing, scrollbar
-                // priority, mousedown dispatch, and focus behavior.
-                self.handle_mouse_press(x, y, mouse);
-            }
-
-            TouchPhase::Moved => {
-                if self.touch_suppressed {
-                    return;
-                }
-
-                let delta = {
-                    let Some(gesture) = self.touch_gesture.as_mut() else {
-                        return;
-                    };
-
-                    if gesture.finger_id != finger_id {
-                        return;
-                    }
-
-                    gesture.move_to(x, y)
-                };
-
-                self.cursor_position = Some((x, y));
-
-                if self
-                    .touch_gesture
-                    .is_some_and(|gesture| gesture.start_y < TOOLBAR_HEIGHT as f64)
-                {
-                    return;
-                }
-
-                if let Some((delta_x, delta_y)) = delta {
-                    if self.dragging_scrollbar.is_some() {
-                        self.update_scrollbar_drag(x, y - TOOLBAR_HEIGHT as f64);
-                    } else {
-                        // A content drag must never activate the pressed link
-                        // when the finger is eventually released.
-                        self.mouse_down_target = None;
-                        self.scroll_at_cursor(delta_x as f32, delta_y as f32);
-                    }
-                }
-            }
-
-            TouchPhase::Ended => {
-                self.active_touches.remove(&finger_id);
-
-                if self.touch_suppressed {
-                    if self.active_touches.is_empty() {
-                        self.touch_suppressed = false;
-                    }
-                    return;
-                }
-
-                let Some(gesture) = self.touch_gesture.take() else {
-                    return;
-                };
-
-                if gesture.finger_id != finger_id {
-                    self.touch_gesture = Some(gesture);
-                    return;
-                }
-
-                self.cursor_position = Some((x, y));
-                self.mouse_buttons &= !1;
-
-                let mouse = mouse_event_data(
-                    x,
-                    y - TOOLBAR_HEIGHT as f64,
-                    0,
-                    self.mouse_buttons,
-                    self.modifiers,
-                );
-
-                if gesture.dragging && self.dragging_scrollbar.is_none() {
-                    // Dispatch mouseup for compatibility, but never click
-                    // after a content drag.
-                    self.mouse_down_target = None;
-
-                    if let Some(target) = self.event_target_at_pointer(x, y) {
-                        self.dispatch_pointer_event(target, "mouseup", mouse);
-                    }
-                } else {
-                    // A non-drag touch follows the existing tap/click path.
-                    // A scrollbar drag is also finalized by this path.
-                    self.handle_mouse_release(x, y, mouse);
-                }
-            }
-
-            TouchPhase::Cancelled => {
-                self.active_touches.remove(&finger_id);
-
-                if self
-                    .touch_gesture
-                    .is_some_and(|gesture| gesture.finger_id == finger_id)
-                {
-                    self.touch_gesture = None;
-                    self.mouse_down_target = None;
-                    self.dragging_scrollbar = None;
-                    self.mouse_buttons &= !1;
-                }
-
-                if self.active_touches.is_empty() {
-                    self.touch_suppressed = false;
-                }
-            }
-        }
-    }
-
-    fn navigate_to(&mut self, address: &str) {
-        let _ = self.navigate_url(address, true);
-    }
-
-    fn navigate_url(&mut self, address: &str, add_history: bool) -> bool {
-        match self.session.navigate(address) {
-            Ok(navigation) => {
-                let final_url = navigation.final_url.clone();
-
-                if add_history {
-                    self.history.truncate(self.history_index.saturating_add(1));
-
-                    if self.history.last().map(String::as_str) != Some(final_url.as_str()) {
-                        self.history.push(final_url.clone());
-                    }
-
-                    if self.history.is_empty() {
-                        self.history.push(final_url.clone());
-                    }
-
-                    if self.history.len() > 256 {
-                        self.history.remove(0);
-                    }
-
-                    self.history_index = self.history.len().saturating_sub(1);
-                }
-
-                let page_title =
-                    document_page_title(&self.session).unwrap_or_else(|| final_url.clone());
-
-                self.toolbar.address = final_url.clone();
-                self.toolbar.cursor = self.toolbar.address.len();
-                self.toolbar.address_focused = false;
-                self.toolbar.select_all = false;
-                self.toolbar.page_title = page_title.clone();
-
-                self.title = format!("Katz Browser — {page_title}");
-
-                self.scroll_y = 0.0;
-                self.scroll_offsets.clear();
-                self.dragging_scrollbar = None;
-                self.mouse_buttons = 0;
-                self.active_touches.clear();
-                self.touch_gesture = None;
-                self.touch_suppressed = false;
-                self.mouse_down_target = None;
-                self.keyboard_activations.clear();
-                self.page_input = None;
-                self.layout = None;
-                self.styles = None;
-
-                if let Some(window) = self.window.as_ref() {
-                    window.set_title(&self.title);
-                    window.set_ime_allowed(false);
-                }
-
-                self.relayout();
-                self.request_redraw();
-                eprintln!("Loaded {final_url}");
-                true
-            }
-            Err(error) => {
-                eprintln!("Navigation failed for {address}: {error:?}");
-                false
-            }
-        }
-    }
-
-    fn go_back(&mut self) {
-        let Some(index) = self.history_index.checked_sub(1) else {
-            return;
-        };
-
-        let Some(address) = self.history.get(index).cloned() else {
-            return;
-        };
-
-        if self.navigate_url(&address, false) {
-            self.history_index = index;
-            self.request_redraw();
-        }
-    }
-
-    fn go_forward(&mut self) {
-        let index = self.history_index + 1;
-        let Some(address) = self.history.get(index).cloned() else {
-            return;
-        };
-
-        if self.navigate_url(&address, false) {
-            self.history_index = index;
-            self.request_redraw();
-        }
-    }
-
-    fn reload_current(&mut self) {
-        let Some(address) = self.session.current_url().map(str::to_owned) else {
-            return;
-        };
-
-        let _ = self.navigate_url(&address, false);
-    }
-
-    fn submit_address(&mut self) {
-        let address = match normalize_address(&self.toolbar.address) {
-            Ok(address) => address,
-            Err(error) => {
-                eprintln!("Address bar: {error}");
-                return;
-            }
-        };
-
-        if self.navigate_url(&address, true) {
-            self.blur_address();
-        }
-    }
-
-    fn focus_address(&mut self) {
-        self.page_input = None;
-        self.toolbar.address_focused = true;
-        self.toolbar.select_all = true;
-        self.toolbar.cursor = self.toolbar.address.len();
-
-        if let Some(window) = self.window.as_ref() {
-            window.set_ime_allowed(true);
-        }
-
-        self.request_redraw();
-    }
-
-    fn blur_address(&mut self) {
-        self.toolbar.address_focused = false;
-        self.toolbar.select_all = false;
-
-        if let Some(window) = self.window.as_ref() {
-            window.set_ime_allowed(self.page_input.is_some());
-        }
-
-        self.request_redraw();
-    }
-
-    fn sync_page_input_focus(&mut self, target: Option<NodeId>) {
-        self.page_input = target.and_then(|node_id| {
-            page_text_control_value(&self.session, node_id).map(|(value, _)| PageInputEdit {
-                node_id,
-                cursor: value.len(),
-                selection: None,
-            })
-        });
-
-        if let Some(window) = self.window.as_ref() {
-            window.set_ime_allowed(self.toolbar.address_focused || self.page_input.is_some());
-        }
-    }
-
-    fn apply_page_input_value(&mut self, node_id: NodeId, is_textarea: bool, value: &str) {
-        let result = match self.session.runtime_mut() {
-            Some(runtime) => (|| -> Result<(), String> {
-                {
-                    let mut document = runtime.document_mut();
-
-                    if is_textarea {
-                        let children = document
-                            .get(node_id)
-                            .ok_or_else(|| "Textarea no longer exists".to_owned())?
-                            .children()
-                            .to_vec();
-
-                        for child in children {
-                            document
-                                .remove_child(node_id, child)
-                                .map_err(|error| format!("{error:?}"))?;
-                        }
-
-                        if !value.is_empty() {
-                            let text_node = document.create_text(value.to_owned());
-                            document
-                                .insert_node_before(node_id, text_node, None)
-                                .map_err(|error| format!("{error:?}"))?;
-                        }
-                    } else {
-                        document
-                            .set_attribute(node_id, "value", value.to_owned())
-                            .map_err(|error| format!("{error:?}"))?;
-                    }
-                }
-
-                runtime
-                    .dispatch_event(node_id, "input", true, false)
-                    .map_err(|error| format!("{error:?}"))?;
-
-                Ok(())
-            })(),
-            None => Err("No active document runtime".to_owned()),
-        };
-
-        match result {
-            Ok(()) => {
-                self.relayout();
-                self.request_redraw();
-            }
-            Err(error) => {
-                eprintln!("Could not update page text control: {error}");
-            }
-        }
-    }
-
-    fn insert_page_input_text(&mut self, text: &str) {
-        let Some(mut edit) = self.page_input else {
-            return;
-        };
-
-        let Some((mut value, is_textarea)) = page_text_control_value(&self.session, edit.node_id)
-        else {
-            self.sync_page_input_focus(focused_element(&self.session));
-            return;
-        };
-
-        let filtered = text
-            .chars()
-            .filter(|character| !character.is_control() || (is_textarea && *character == '\n'))
-            .collect::<String>();
-
-        if filtered.is_empty() {
-            return;
-        }
-
-        let (start, end) = edit.selection.unwrap_or((edit.cursor, edit.cursor));
-        let start = start.min(value.len());
-        let end = end.min(value.len()).max(start);
-
-        if !value.is_char_boundary(start) || !value.is_char_boundary(end) {
-            edit.cursor = value.len();
-            edit.selection = None;
-            self.page_input = Some(edit);
-            return;
-        }
-
-        value.replace_range(start..end, &filtered);
-        edit.cursor = start + filtered.len();
-        edit.selection = None;
-        self.page_input = Some(edit);
-
-        self.apply_page_input_value(edit.node_id, is_textarea, &value);
-    }
-
-    fn handle_page_input_key(&mut self, key: &Key) -> bool {
-        let Some(mut edit) = self.page_input else {
-            return false;
-        };
-
-        let Some((mut value, is_textarea)) = page_text_control_value(&self.session, edit.node_id)
-        else {
-            return false;
-        };
-
-        edit.cursor = edit.cursor.min(value.len());
-        while !value.is_char_boundary(edit.cursor) {
-            edit.cursor -= 1;
-        }
-
-        if self.modifiers.control_key() && key_matches_character(key, "a") {
-            edit.cursor = value.len();
-            edit.selection = Some((0, value.len()));
-            self.page_input = Some(edit);
-            self.request_redraw();
-            return true;
-        }
-
-        if matches!(key, Key::Named(NamedKey::Enter)) && is_textarea {
-            self.insert_page_input_text("\n");
-            return true;
-        }
-
-        match key {
-            Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
-                let (mut start, mut end) = edit.selection.unwrap_or((edit.cursor, edit.cursor));
-
-                if start == end {
-                    if matches!(key, Key::Named(NamedKey::Backspace)) {
-                        start = previous_char_boundary(&value, start);
-                    } else {
-                        end = next_char_boundary(&value, end);
-                    }
-                }
-
-                if start != end {
-                    value.replace_range(start..end, "");
-                    edit.cursor = start;
-                    edit.selection = None;
-                    self.page_input = Some(edit);
-                    self.apply_page_input_value(edit.node_id, is_textarea, &value);
-                }
-
-                true
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                edit.cursor = if let Some((start, end)) = edit.selection {
-                    start.min(end)
-                } else {
-                    previous_char_boundary(&value, edit.cursor)
-                };
-                edit.selection = None;
-                self.page_input = Some(edit);
-                self.request_redraw();
-                true
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                edit.cursor = if let Some((start, end)) = edit.selection {
-                    start.max(end)
-                } else {
-                    next_char_boundary(&value, edit.cursor)
-                };
-                edit.selection = None;
-                self.page_input = Some(edit);
-                self.request_redraw();
-                true
-            }
-            Key::Named(NamedKey::Home) => {
-                edit.cursor = 0;
-                edit.selection = None;
-                self.page_input = Some(edit);
-                self.request_redraw();
-                true
-            }
-            Key::Named(NamedKey::End) => {
-                edit.cursor = value.len();
-                edit.selection = None;
-                self.page_input = Some(edit);
-                self.request_redraw();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn insert_address_text(&mut self, text: &str) {
-        let filtered = text
-            .chars()
-            .filter(|character| !character.is_control())
-            .collect::<String>();
-
-        if filtered.is_empty() {
-            return;
-        }
-
-        if self.toolbar.select_all {
-            self.toolbar.address.clear();
-            self.toolbar.cursor = 0;
-            self.toolbar.select_all = false;
-        }
-
-        let cursor = self.toolbar.cursor.min(self.toolbar.address.len());
-        self.toolbar.address.insert_str(cursor, &filtered);
-        self.toolbar.cursor = cursor + filtered.len();
-        self.request_redraw();
-    }
-
-    fn delete_address_before_cursor(&mut self) {
-        if self.toolbar.select_all {
-            self.toolbar.address.clear();
-            self.toolbar.cursor = 0;
-            self.toolbar.select_all = false;
-        } else if self.toolbar.cursor > 0 {
-            let previous = previous_char_boundary(&self.toolbar.address, self.toolbar.cursor);
-
-            self.toolbar.address.drain(previous..self.toolbar.cursor);
-            self.toolbar.cursor = previous;
-        }
-
-        self.request_redraw();
-    }
-
-    fn delete_address_at_cursor(&mut self) {
-        if self.toolbar.select_all {
-            self.toolbar.address.clear();
-            self.toolbar.cursor = 0;
-            self.toolbar.select_all = false;
-        } else {
-            let next = next_char_boundary(&self.toolbar.address, self.toolbar.cursor);
-
-            if next > self.toolbar.cursor {
-                self.toolbar.address.drain(self.toolbar.cursor..next);
-            }
-        }
-
-        self.request_redraw();
-    }
-
-    fn handle_address_key(&mut self, key: &Key, text: Option<&str>, modifiers: ModifiersState) {
-        if modifiers.control_key()
-            && (key_matches_character(key, "a") || key_matches_character(key, "l"))
-        {
-            self.toolbar.select_all = true;
-            self.toolbar.cursor = self.toolbar.address.len();
-            self.request_redraw();
-            return;
-        }
-
-        match key {
-            Key::Named(NamedKey::Enter) => self.submit_address(),
-            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Tab) => {
-                self.blur_address();
-            }
-            Key::Named(NamedKey::Backspace) => {
-                self.delete_address_before_cursor();
-            }
-            Key::Named(NamedKey::Delete) => {
-                self.delete_address_at_cursor();
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if self.toolbar.select_all {
-                    self.toolbar.cursor = 0;
-                    self.toolbar.select_all = false;
-                } else {
-                    self.toolbar.cursor =
-                        previous_char_boundary(&self.toolbar.address, self.toolbar.cursor);
-                }
-                self.request_redraw();
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if self.toolbar.select_all {
-                    self.toolbar.cursor = self.toolbar.address.len();
-                    self.toolbar.select_all = false;
-                } else {
-                    self.toolbar.cursor =
-                        next_char_boundary(&self.toolbar.address, self.toolbar.cursor);
-                }
-                self.request_redraw();
-            }
-            Key::Named(NamedKey::Home) => {
-                self.toolbar.cursor = 0;
-                self.toolbar.select_all = false;
-                self.request_redraw();
-            }
-            Key::Named(NamedKey::End) => {
-                self.toolbar.cursor = self.toolbar.address.len();
-                self.toolbar.select_all = false;
-                self.request_redraw();
-            }
-            _ => {
-                if !modifiers.control_key() && !modifiers.super_key() {
-                    if let Some(text) = text {
-                        self.insert_address_text(text);
-                    }
-                }
-            }
-        }
-    }
-
-    fn handle_browser_shortcut(&mut self, key: &Key, modifiers: ModifiersState) -> bool {
-        if modifiers.control_key() && key_matches_character(key, "l") {
-            self.focus_address();
-            return true;
-        }
-
-        if modifiers.control_key() && key_matches_character(key, "r") {
-            self.reload_current();
-            return true;
-        }
-
-        if modifiers.alt_key() {
-            match key {
-                Key::Named(NamedKey::ArrowLeft) => {
-                    self.go_back();
-                    return true;
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    self.go_forward();
-                    return true;
-                }
-                _ => {}
-            }
-        }
-
-        false
-    }
-
-    fn handle_toolbar_press(&mut self, x: f64, y: f64) -> bool {
-        if y >= TOOLBAR_HEIGHT as f64 {
-            return false;
-        }
-
-        let geometry = toolbar_geometry(self.viewport_width().round().max(0.0) as u32);
-
-        if geometry.back.contains(x, y) {
-            self.blur_address();
-            self.go_back();
-        } else if geometry.forward.contains(x, y) {
-            self.blur_address();
-            self.go_forward();
-        } else if geometry.reload.contains(x, y) {
-            self.blur_address();
-            self.reload_current();
-        } else if geometry.address.contains(x, y) {
-            self.focus_address();
-        } else if geometry.go.contains(x, y) {
-            self.submit_address();
-        } else {
-            self.blur_address();
-        }
-
-        self.request_redraw();
-        true
-    }
-
-    fn focus_at_pointer(&mut self, x: f64, y: f64) {
-        if y < TOOLBAR_HEIGHT as f64 {
-            return;
-        }
-
-        let target = {
-            let (Some(styles), Some(layout), Some(runtime)) = (
-                self.styles.as_ref(),
-                self.layout.as_ref(),
-                self.session.runtime(),
-            ) else {
-                return;
-            };
-
-            let document = runtime.document();
-
-            focus_target_at_point(
-                &document,
-                styles,
-                layout,
-                &self.scroll_offsets,
-                self.scroll_y,
-                x,
-                y - TOOLBAR_HEIGHT as f64,
-            )
-        };
-
-        let Some(target) = target else {
-            self.sync_page_input_focus(None);
-            return;
-        };
-
-        let result = self
-            .session
-            .runtime_mut()
-            .map(|runtime| runtime.focus_element(target));
-
-        match result {
-            Some(Ok(())) => {
-                self.sync_page_input_focus(Some(target));
-                self.scroll_focused_element_into_view(target);
-                self.request_redraw();
-            }
-            Some(Err(error)) => {
-                eprintln!("Could not focus clicked element: {error:?}");
-            }
-            None => {}
-        }
-    }
-
-    fn begin_scrollbar_drag(&mut self, x: f64, y: f64) -> bool {
-        if y < TOOLBAR_HEIGHT as f64 {
-            return false;
-        }
-
-        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
-            return false;
-        };
-
-        let Some(drag) = begin_scrollbar_drag_at(
-            layout,
-            styles,
-            &mut self.scroll_offsets,
-            self.scroll_y,
-            x,
-            y - TOOLBAR_HEIGHT as f64,
-        ) else {
-            return false;
-        };
-
-        self.dragging_scrollbar = Some(drag);
-        self.request_redraw();
-        true
-    }
-
-    fn update_scrollbar_drag(&mut self, x: f64, y: f64) {
-        let Some(drag) = self.dragging_scrollbar else {
-            return;
-        };
-
-        if update_scrollbar_drag_at(&mut self.scroll_offsets, drag, x, y) {
-            self.request_redraw();
-        }
-    }
-
-    fn set_scroll(&mut self, offset: f32) {
-        if !offset.is_finite() {
-            return;
-        }
-
-        self.scroll_y = offset.clamp(0.0, self.max_scroll());
-        self.request_redraw();
-    }
-
-    fn scroll_by(&mut self, amount: f32) {
-        self.set_scroll(self.scroll_y + amount);
-    }
-
-    fn scroll_candidates_at_pointer(&self) -> Vec<ScrollCandidate> {
-        let Some((cursor_x, cursor_y)) = self.cursor_position else {
-            return Vec::new();
-        };
-
-        if cursor_y < TOOLBAR_HEIGHT as f64 {
-            return Vec::new();
-        }
-
-        match self.layout.as_ref().zip(self.styles.as_ref()) {
-            Some((layout, styles)) => scroll_candidates_at_cursor(
-                layout,
-                styles,
-                &self.scroll_offsets,
-                self.scroll_y,
-                cursor_x,
-                cursor_y - TOOLBAR_HEIGHT as f64,
-            ),
-            None => Vec::new(),
-        }
-    }
-
-    fn scroll_at_cursor(&mut self, amount_x: f32, amount_y: f32) {
-        if (!amount_x.is_finite() || amount_x == 0.0) && (!amount_y.is_finite() || amount_y == 0.0)
-        {
-            return;
-        }
-
-        let Some((cursor_x, cursor_y)) = self.cursor_position else {
-            if amount_y.is_finite() {
-                self.scroll_by(amount_y);
-            }
-            return;
-        };
-
-        if !cursor_x.is_finite() || !cursor_y.is_finite() {
-            if amount_y.is_finite() {
-                self.scroll_by(amount_y);
-            }
-            return;
-        }
-
-        if cursor_y < TOOLBAR_HEIGHT as f64 {
-            return;
-        }
-
-        let candidates = self.scroll_candidates_at_pointer();
-
-        let remaining =
-            consume_nested_scroll_deltas(&mut self.scroll_offsets, candidates, amount_x, amount_y);
-
-        if remaining.y.abs() > 0.001 {
-            self.scroll_by(remaining.y);
-        } else if remaining.changed {
-            self.request_redraw();
-        }
-    }
-
-    fn scroll_to_vertical_edge(&mut self, to_end: bool) {
-        let candidates = self.scroll_candidates_at_pointer();
-        match set_nested_scroll_edge(&mut self.scroll_offsets, candidates, to_end) {
-            Some(true) => self.request_redraw(),
-            Some(false) => {}
-            None => {
-                let target = if to_end { self.max_scroll() } else { 0.0 };
-                self.set_scroll(target);
-            }
-        }
-    }
-
-    fn scroll_focused_element_into_view(&mut self, target: NodeId) {
-        let (Some(layout), Some(styles)) = (self.layout.as_ref(), self.styles.as_ref()) else {
-            return;
-        };
-
-        let viewport_width = self.viewport_width();
-        let viewport_height = self.viewport_height();
-
-        let changed = reveal_focused_element(
-            layout,
-            styles,
-            target,
-            &mut self.scroll_y,
-            &mut self.scroll_offsets,
-            viewport_width,
-            viewport_height,
-        );
-
-        if changed {
-            self.clamp_scroll();
-            self.clamp_nested_scroll();
-        }
-    }
-
-    fn focus_next(&mut self, backwards: bool) {
-        let (Some(styles), Some(layout)) = (self.styles.as_ref(), self.layout.as_ref()) else {
-            return;
-        };
-
-        let viewport_width = self.viewport_width();
-        let viewport_height = self.viewport_height();
-        let viewport = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: viewport_width,
-            height: viewport_height,
-        };
-
-        match focus_next_element(
-            &mut self.session,
-            styles,
-            layout,
-            backwards,
-            &mut self.scroll_y,
-            &mut self.scroll_offsets,
-            viewport,
-        ) {
-            Ok(Some(changed)) => {
-                if changed {
-                    self.clamp_scroll();
-                    self.clamp_nested_scroll();
-                }
-                self.request_redraw();
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("Could not focus the next tab stop: {error}");
-            }
-        }
-
-        self.sync_page_input_focus(focused_element(&self.session));
-    }
-
-    fn handle_key(
-        &mut self,
-        key: &Key,
-        keyboard: KeyboardEventData,
-        shift: bool,
-        text: Option<&str>,
-    ) {
-        let page_text_focused = self
-            .page_input
-            .is_some_and(|edit| focused_element(&self.session) == Some(edit.node_id));
-
-        if page_text_focused {
-            if matches!(key, Key::Named(NamedKey::Tab)) {
-                match dispatch_keydown_with_default_action(&mut self.session, key, shift, keyboard)
-                {
-                    Ok(Some(KeyboardDefaultAction::FocusNext { backwards })) => {
-                        self.focus_next(backwards);
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("Could not dispatch input Tab key: {error}"),
-                }
-                return;
-            }
-
-            match dispatch_keyboard_event_for_current_target(&mut self.session, "keydown", keyboard)
-            {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(error) => {
-                    eprintln!("Could not dispatch input keydown: {error}");
-                    return;
-                }
-            }
-
-            if self.handle_page_input_key(key) {
-                return;
-            }
-
-            if !self.modifiers.control_key()
-                && !self.modifiers.alt_key()
-                && !self.modifiers.super_key()
-            {
-                if let Some(text) = text {
-                    self.insert_page_input_text(text);
-                }
-            }
-            return;
-        }
-
-        match key {
-            Key::Named(NamedKey::Enter) => {
-                match dispatch_keyboard_activation_key_down_with_data(
-                    &mut self.session,
-                    KeyboardActivationKey::Enter,
-                    &mut self.keyboard_activations,
-                    keyboard,
-                ) {
-                    Ok(Some(destination)) => self.navigate_to(&destination),
-                    Ok(None) => {}
-                    Err(error) => eprintln!("Could not activate focused element: {error}"),
-                }
-                return;
-            }
-            Key::Named(NamedKey::Space) => {
-                if let Err(error) = dispatch_keyboard_activation_key_down_with_data(
-                    &mut self.session,
-                    KeyboardActivationKey::Space,
-                    &mut self.keyboard_activations,
-                    keyboard,
-                ) {
-                    eprintln!("Could not dispatch Space keydown: {error}");
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        let default_action =
-            match dispatch_keydown_with_default_action(&mut self.session, key, shift, keyboard) {
-                Ok(action) => action,
-                Err(error) => {
-                    eprintln!("Could not dispatch keyboard event: {error}");
-                    return;
-                }
-            };
-
-        match default_action {
-            Some(KeyboardDefaultAction::FocusNext { backwards }) => {
-                self.focus_next(backwards);
-            }
-            Some(KeyboardDefaultAction::ScrollBy { x, y }) => {
-                self.scroll_at_cursor(x, y);
-            }
-            Some(KeyboardDefaultAction::PageScroll { direction }) => {
-                let candidates = self.scroll_candidates_at_pointer();
-                let step = keyboard_page_step(&candidates, self.viewport_height());
-                self.scroll_at_cursor(0.0, step * direction);
-            }
-            Some(KeyboardDefaultAction::ScrollToVerticalEdge { to_end }) => {
-                self.scroll_to_vertical_edge(to_end);
-            }
-            None => {}
-        }
-    }
-
-    fn handle_key_release(&mut self, key: &Key, keyboard: KeyboardEventData) {
-        let page_text_focused = self
-            .page_input
-            .is_some_and(|edit| focused_element(&self.session) == Some(edit.node_id));
-
-        if page_text_focused {
-            if let Err(error) =
-                dispatch_keyboard_event_for_current_target(&mut self.session, "keyup", keyboard)
-            {
-                eprintln!("Could not dispatch input keyup: {error}");
-            }
-            return;
-        }
-
-        let activation_key = match key {
-            Key::Named(NamedKey::Enter) => Some(KeyboardActivationKey::Enter),
-            Key::Named(NamedKey::Space) => Some(KeyboardActivationKey::Space),
-            _ => None,
-        };
-
-        let Some(activation_key) = activation_key else {
-            if let Err(error) =
-                dispatch_keyboard_event_for_current_target(&mut self.session, "keyup", keyboard)
-            {
-                eprintln!("Could not dispatch keyboard keyup: {error}");
-            }
-            return;
-        };
-
-        match dispatch_keyboard_activation_key_up_with_data(
-            &mut self.session,
-            activation_key,
-            &mut self.keyboard_activations,
-            keyboard,
-        ) {
-            Ok(Some(destination)) => self.navigate_to(&destination),
-            Ok(None) => {}
-            Err(error) => eprintln!("Could not complete keyboard activation: {error}"),
         }
     }
 }
@@ -5050,6 +896,12 @@ impl ApplicationHandler<()> for KatzGui {
         self.window = Some(window);
         self.surface = Some(surface);
         self.relayout();
+
+        // The process starts before the native window exists. Send its actual
+        // page viewport as soon as Winit provides the window dimensions.
+        self.queue_renderer_viewport_resize(Duration::ZERO);
+        self.flush_pending_renderer_viewport();
+
         self.request_redraw();
     }
 
@@ -5074,6 +926,7 @@ impl ApplicationHandler<()> for KatzGui {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.relayout();
+                self.queue_renderer_viewport_resize(Duration::from_millis(60));
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
@@ -5093,11 +946,35 @@ impl ApplicationHandler<()> for KatzGui {
                 };
 
                 self.cursor_position = Some((x, y));
+
+                if let Some((node_index, _)) = self.dragging_video_timeline {
+                    self.update_html_video_timeline_preview(node_index, x);
+                    self.request_redraw();
+                }
+
                 self.update_scrollbar_drag(x, y - TOOLBAR_HEIGHT as f64);
 
-                // Hit-testing and DOM coordinates use logical/CSS pixels.
-                if self.dragging_scrollbar.is_none() {
-                    if let Some(target) = self.event_target_at_pointer(x, y) {
+                // Page DOM pointer movement is renderer-dispatched.
+                if self.dragging_scrollbar.is_none() && self.dragging_video_timeline.is_none() {
+                    if self.renderer_state.is_enabled() {
+                        if y >= TOOLBAR_HEIGHT as f64 {
+                            let client_y = y - TOOLBAR_HEIGHT as f64;
+                            let buttons = self.mouse_buttons;
+                            let modifiers = self.renderer_input_modifiers();
+
+                            self.send_renderer_input(move |document_context_id| {
+                                IpcMessageKind::BrowserPointerMove {
+                                    document_context_id,
+                                    client_x: x,
+                                    client_y,
+                                    buttons,
+                                    modifiers,
+                                }
+                            });
+                        }
+                    } else if let Some((layout, styles)) =
+                        self.layout.as_ref().zip(self.styles.as_ref())
+                    {
                         let mouse = mouse_event_data(
                             x,
                             y - TOOLBAR_HEIGHT as f64,
@@ -5105,7 +982,15 @@ impl ApplicationHandler<()> for KatzGui {
                             self.mouse_buttons,
                             self.modifiers,
                         );
-                        self.dispatch_pointer_event(target, "mousemove", mouse);
+
+                        if let Err(error) = self.input_dispatcher.pointer_move(
+                            &mut self.session,
+                            styles,
+                            layout,
+                            mouse,
+                        ) {
+                            eprintln!("Could not dispatch page pointer movement: {error}");
+                        }
                     }
                 }
             }
@@ -5146,20 +1031,48 @@ impl ApplicationHandler<()> for KatzGui {
                             (ElementState::Released, 0) => {
                                 self.handle_mouse_release(x, y, mouse);
                             }
-                            (ElementState::Pressed, _) => {
-                                if let Some(target) = self.event_target_at_pointer(x, y) {
-                                    self.dispatch_pointer_event(target, "mousedown", mouse);
-                                }
-                            }
-                            (ElementState::Released, _) => {
-                                if let Some(target) = self.event_target_at_pointer(x, y) {
-                                    self.dispatch_pointer_event(target, "mouseup", mouse);
+                            (ElementState::Pressed, _) | (ElementState::Released, _) => {
+                                if y >= TOOLBAR_HEIGHT as f64 {
+                                    if self.renderer_state.is_enabled() {
+                                        self.send_renderer_input(|document_context_id| {
+                                            IpcMessageKind::BrowserMouseButton {
+                                                document_context_id,
+                                                client_x: mouse.client_x,
+                                                client_y: mouse.client_y,
+                                                button: mouse.button,
+                                                buttons: mouse.buttons,
+                                                pressed,
+                                                modifiers: BrowserInputModifiers {
+                                                    shift_key: mouse.shift_key,
+                                                    ctrl_key: mouse.ctrl_key,
+                                                    alt_key: mouse.alt_key,
+                                                    meta_key: mouse.meta_key,
+                                                },
+                                            }
+                                        });
+                                    } else if let Some((layout, styles)) =
+                                        self.layout.as_ref().zip(self.styles.as_ref())
+                                    {
+                                        let pressed = state == ElementState::Pressed;
+                                        if let Err(error) = self.input_dispatcher.mouse_button(
+                                            &mut self.session,
+                                            styles,
+                                            layout,
+                                            pressed,
+                                            mouse,
+                                        ) {
+                                            eprintln!(
+                                                "Could not dispatch non-primary page mouse event: {error}"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else if !pressed && dom_button == 0 {
                         self.dragging_scrollbar = None;
-                        self.mouse_down_target = None;
+                        self.dragging_video_timeline = None;
+                        self.input_dispatcher.mouse_down_target = None;
                     }
                 }
             }
@@ -5229,144 +1142,17 @@ impl ApplicationHandler<()> for KatzGui {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let script_report = self.session.process_async_script_completions();
-        let dynamic_report = self.session.take_dynamic_script_report();
+        let renderer_frame_changed = self.poll_isolated_renderer();
 
-        let _font_report = self.session.process_async_font_completions();
-        let image_report = self.session.process_async_image_completions();
+        self.flush_pending_renderer_viewport();
 
-        let media_report = self.session.process_async_media_completions();
+        let completion_effects = self.process_async_completions();
 
-        for error in media_report.errors {
-            eprintln!("Remote media request failed: {error}");
-        }
+        let (video_changed, now) = self.poll_video_playback();
 
-        for resource in media_report.resources {
-            let final_url = resource.final_url;
-            let shared_bytes = Arc::new(resource.body);
+        self.apply_page_updates(completion_effects, video_changed, renderer_frame_changed);
 
-            match LocalVideoPlayback::spawn_shared_bytes(Arc::clone(&shared_bytes)) {
-                Ok(playback) => {
-                    self.video = Some(playback);
-                    self._audio = None;
-                    self.pending_remote_audio = None;
-
-                    let (audio_sender, audio_receiver) = std::sync::mpsc::channel();
-                    let audio_bytes = Arc::clone(&shared_bytes);
-
-                    match thread::Builder::new()
-                        .name("katz-remote-audio-startup".to_owned())
-                        .spawn(move || {
-                            let result = LocalAudioPlayback::spawn_shared_bytes(audio_bytes)
-                                .map_err(|error| error.to_string());
-
-                            let _ = audio_sender.send(result);
-                        }) {
-                        Ok(_startup_thread) => {
-                            self.pending_remote_audio = Some(audio_receiver);
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "Could not start remote audio initialization: {error}.                                  Continuing with video only."
-                            );
-                        }
-                    }
-
-                    eprintln!("Started remote WebM video decoder: {final_url}");
-                }
-                Err(error) => {
-                    eprintln!("Could not start remote WebM decoder: {error}");
-                }
-            }
-        }
-
-        // Wait for audio prebuffering to finish before starting video timing.
-        let audio_start_result = self
-            .pending_remote_audio
-            .as_ref()
-            .map(|receiver| receiver.try_recv());
-
-        match audio_start_result {
-            Some(Ok(Ok(Some(audio)))) => {
-                if let Some(video) = self.video.as_mut() {
-                    video.audio_clock = Some(audio.clock.clone());
-                }
-
-                self._audio = Some(audio);
-                self.pending_remote_audio = None;
-                eprintln!("Remote Opus audio output started.");
-            }
-            Some(Ok(Ok(None))) => {
-                self.pending_remote_audio = None;
-                eprintln!("Remote WebM has no Opus audio track; continuing video only.");
-            }
-            Some(Ok(Err(error))) => {
-                self.pending_remote_audio = None;
-                eprintln!("Remote audio unavailable: {error}. Continuing video only.");
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.pending_remote_audio = None;
-                eprintln!("Remote audio startup worker disconnected; continuing video only.");
-            }
-            Some(Err(TryRecvError::Empty)) | None => {}
-        }
-
-        let audio_initializing = self.pending_remote_audio.is_some();
-        let now = Instant::now();
-
-        let video_result = if audio_initializing {
-            None
-        } else {
-            self.video.as_mut().map(|video| video.advance(now))
-        };
-
-        let video_changed = match video_result {
-            Some(Ok(changed)) => changed,
-            Some(Err(error)) => {
-                eprintln!("Local video playback stopped: {error}");
-                self.video = None;
-                false
-            }
-            None => false,
-        };
-
-        let mut page_changed = image_report.reflowed || video_changed;
-
-        if let Some(reflowed) = self.session.take_reflowed_layout() {
-            self.layout = Some(reflowed.layout);
-            self.styles = Some(reflowed.styles);
-            self.clamp_scroll();
-            self.clamp_nested_scroll();
-            page_changed = true;
-        }
-
-        if script_report.executed > 0 || dynamic_report.executed > 0 {
-            self.relayout();
-            page_changed = true;
-        }
-
-        if page_changed {
-            self.request_redraw();
-        }
-
-        // Keep the normal asynchronous browser poll while also waking at
-        // the next video presentation timestamp when it is sooner.
-        let poll_interval = if self
-            .video
-            .as_ref()
-            .is_some_and(|video| video.audio_clock.is_some())
-        {
-            Duration::from_millis(10)
-        } else {
-            Duration::from_millis(50)
-        };
-
-        let fallback_wake = now + poll_interval;
-        let next_wake = self
-            .video
-            .as_ref()
-            .and_then(|video| video.next_frame_deadline(now))
-            .map_or(fallback_wake, |deadline| deadline.min(fallback_wake));
+        let next_wake = self.next_wake_deadline(now);
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
@@ -5439,6 +1225,7 @@ fn run_with_event_loop(
     address: &str,
     video_path: Option<&Path>,
     media_url: Option<&str>,
+    isolated_renderer: bool,
 ) -> Result<(), Box<dyn Error>> {
     if video_path.is_some() && media_url.is_some() {
         return Err(io::Error::new(
@@ -5449,7 +1236,7 @@ fn run_with_event_loop(
     }
 
     let context = Context::new(event_loop.owned_display_handle())?;
-    let mut app = KatzGui::new(context, address, video_path, media_url)?;
+    let mut app = KatzGui::new(context, address, video_path, media_url, isolated_renderer)?;
 
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -5457,25 +1244,38 @@ fn run_with_event_loop(
 
 /// Starts Katz Browser using the native desktop event loop.
 pub fn run_desktop(address: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, None, None)
+    run_with_event_loop(EventLoop::new()?, address, None, None, false)
+}
+
+/// Starts Katz Browser with its page runtime in an isolated renderer process.
+pub fn run_desktop_isolated(address: &str) -> Result<(), Box<dyn Error>> {
+    run_with_event_loop(EventLoop::new()?, address, None, None, true)
 }
 
 /// Starts the desktop browser with a local WebM video test overlay.
 pub fn run_desktop_with_video(address: &str, video_path: &Path) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, Some(video_path), None)
+    run_with_event_loop(EventLoop::new()?, address, Some(video_path), None, false)
+}
+
+/// Starts the desktop browser with a local WebM overlay and an isolated page renderer.
+pub fn run_desktop_isolated_with_video(
+    address: &str,
+    video_path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    run_with_event_loop(EventLoop::new()?, address, Some(video_path), None, true)
 }
 
 /// Starts desktop playback of a bounded WebM resource fetched over HTTP(S).
 ///
 /// This initial remote playback path supports VP9 video without audio.
 pub fn run_desktop_with_video_url(address: &str, media_url: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, None, Some(media_url))
+    run_with_event_loop(EventLoop::new()?, address, None, Some(media_url), false)
 }
 
 /// Starts Katz Browser from an iOS application entry point.
 #[cfg(target_os = "ios")]
 pub fn run_ios(address: &str) -> Result<(), Box<dyn Error>> {
-    run_with_event_loop(EventLoop::new()?, address, None, None)
+    run_with_event_loop(EventLoop::new()?, address, None, None, false)
 }
 
 /// Starts Katz Browser using the Android activity supplied by Winit.
@@ -5489,7 +1289,7 @@ pub fn run_android(
     let mut builder = EventLoop::builder();
     builder.with_android_app(android_app);
 
-    run_with_event_loop(builder.build()?, address, None, None)
+    run_with_event_loop(builder.build()?, address, None, None, false)
 }
 
 #[cfg(test)]
@@ -5593,6 +1393,41 @@ mod video_overlay_tests {
         );
     }
 
+    #[test]
+    fn audio_seek_trims_first_overlapping_opus_packet() {
+        let mut frame = AudioFrame {
+            sample_rate: 10,
+            channels: 1,
+            timestamp_seconds: Some(1.0),
+            samples: (0..10).map(|value| value as f32).collect(),
+        };
+
+        assert!(trim_audio_frame_to_start(&mut frame, 1.35));
+        assert_eq!(frame.samples, vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        assert!((frame.timestamp_seconds.unwrap() - 1.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn audio_seek_skips_packets_that_end_before_target() {
+        let mut frame = AudioFrame {
+            sample_rate: 10,
+            channels: 1,
+            timestamp_seconds: Some(1.0),
+            samples: (0..10).map(|value| value as f32).collect(),
+        };
+
+        assert!(!trim_audio_frame_to_start(&mut frame, 2.0));
+        assert_eq!(frame.samples.len(), 10);
+    }
+
+    #[test]
+    fn audio_clock_preserves_nonzero_media_start_timestamp() {
+        let output_frames = Arc::new(AtomicU64::new(24_000));
+        let clock = AudioPlaybackClock::with_media_start(Arc::clone(&output_frames), 48_000, 3.25);
+
+        assert!((clock.media_time_seconds() - 3.75).abs() < 1e-9);
+    }
+
     fn timestamped_test_frame(timestamp: f64) -> GuiVideoFrame {
         GuiVideoFrame {
             width: 1,
@@ -5624,7 +1459,13 @@ mod video_overlay_tests {
             current_frame: None,
             next_frame: None,
             started_at: None,
+            paused_at: None,
             media_start_seconds: None,
+            duration_seconds: None,
+            source_bytes: None,
+            pending_seek_seconds: None,
+            resume_after_seek: false,
+            scrub_preview_seconds: None,
             audio_clock: Some(clock),
             finished: false,
         };
@@ -5677,7 +1518,13 @@ mod video_overlay_tests {
             current_frame: None,
             next_frame: None,
             started_at: None,
+            paused_at: None,
             media_start_seconds: None,
+            duration_seconds: None,
+            source_bytes: None,
+            pending_seek_seconds: None,
+            resume_after_seek: false,
+            scrub_preview_seconds: None,
             audio_clock: Some(clock),
             finished: false,
         };
@@ -8331,5 +4178,339 @@ mod audio_quality_tests {
         assert!(samples[samples.len() - 2] >= 0.0);
         assert_eq!(samples[samples.len() - 2], 0.0);
         assert_eq!(samples[samples.len() - 1], 0.0);
+    }
+}
+
+#[cfg(test)]
+mod html_video_playback_control_tests {
+    use super::*;
+
+    #[test]
+    fn pausing_freezes_frames_and_resuming_shifts_the_clock() {
+        let (sender, receiver) = sync_channel(1);
+        drop(sender);
+
+        let start = Instant::now();
+        let mut playback = LocalVideoPlayback {
+            receiver,
+            current_frame: None,
+            next_frame: Some(GuiVideoFrame {
+                width: 1,
+                height: 1,
+                timestamp_seconds: Some(3.0),
+                pixels: vec![0],
+            }),
+            started_at: Some(start),
+            paused_at: None,
+            media_start_seconds: Some(0.0),
+            duration_seconds: None,
+            source_bytes: None,
+            pending_seek_seconds: None,
+            resume_after_seek: false,
+            scrub_preview_seconds: None,
+            audio_clock: None,
+            finished: false,
+        };
+
+        let original_deadline = playback.frame_deadline(playback.next_frame.as_ref().unwrap());
+
+        let paused_at = start + Duration::from_secs(1);
+        playback.toggle_play_pause(paused_at);
+
+        assert!(playback.is_paused());
+        assert!(!playback.frame_is_due(
+            playback.next_frame.as_ref().unwrap(),
+            paused_at + Duration::from_secs(10)
+        ));
+        assert!(
+            playback
+                .next_frame_deadline(paused_at + Duration::from_secs(10))
+                .is_none()
+        );
+
+        let resumed_at = paused_at + Duration::from_secs(2);
+        playback.toggle_play_pause(resumed_at);
+
+        assert!(!playback.is_paused());
+        assert_eq!(
+            playback.frame_deadline(playback.next_frame.as_ref().unwrap()),
+            original_deadline + Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn elapsed_time_uses_the_presented_frame_timestamp() {
+        let (sender, receiver) = sync_channel(1);
+        drop(sender);
+
+        let playback = LocalVideoPlayback {
+            receiver,
+            current_frame: Some(GuiVideoFrame {
+                width: 1,
+                height: 1,
+                timestamp_seconds: Some(12.5),
+                pixels: vec![0],
+            }),
+            next_frame: None,
+            started_at: Some(Instant::now()),
+            paused_at: None,
+            media_start_seconds: Some(10.0),
+            duration_seconds: None,
+            source_bytes: None,
+            pending_seek_seconds: None,
+            resume_after_seek: false,
+            scrub_preview_seconds: None,
+            audio_clock: None,
+            finished: false,
+        };
+
+        assert_eq!(playback.position_seconds(), 2.5);
+        assert_eq!(format_video_time(playback.position_seconds()), "0:02");
+    }
+}
+
+#[cfg(test)]
+mod html_video_duration_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn player_receives_duration_metadata_before_video_frames() {
+        let (sender, receiver) = sync_channel(2);
+
+        sender
+            .send(VideoWorkerMessage::Duration(Some(5.0)))
+            .expect("duration message should be queued");
+        drop(sender);
+
+        let mut playback = LocalVideoPlayback {
+            receiver,
+            current_frame: None,
+            next_frame: None,
+            started_at: None,
+            paused_at: None,
+            media_start_seconds: None,
+            duration_seconds: None,
+            source_bytes: None,
+            pending_seek_seconds: None,
+            resume_after_seek: false,
+            scrub_preview_seconds: None,
+            audio_clock: None,
+            finished: false,
+        };
+
+        playback
+            .receive_next_frame()
+            .expect("duration metadata should be accepted");
+
+        assert_eq!(playback.duration_seconds, Some(5.0));
+        assert!(playback.next_frame.is_none());
+    }
+}
+
+#[cfg(test)]
+mod html_video_seek_tests {
+    use super::*;
+
+    #[test]
+    fn network_player_can_seek_while_paused() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../katz-media/tests/fixtures/tiny-vp9.webm");
+        let bytes = fs::read(fixture).expect("VP9 fixture should be readable");
+
+        let mut playback = LocalVideoPlayback::spawn_shared_bytes(Arc::new(bytes))
+            .expect("network video worker should start");
+
+        let initial_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < initial_deadline {
+            playback
+                .advance(Instant::now())
+                .expect("initial decode should succeed");
+
+            if playback.frame().is_some() && playback.duration_seconds.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(playback.frame().is_some(), "initial frame should arrive");
+        let duration = playback
+            .duration_seconds
+            .expect("container duration should be delivered");
+        assert!(duration > 0.0);
+
+        let target = duration * 0.5;
+        let now = Instant::now();
+        playback.paused_at = Some(now - Duration::from_secs(20));
+
+        playback
+            .seek_to_seconds(target, now, false)
+            .expect("a new background seek worker should start");
+
+        assert!(playback.is_paused());
+        assert_eq!(
+            playback.paused_at,
+            Some(now),
+            "seeking must reset the pause timestamp"
+        );
+        assert_eq!(playback.position_seconds(), target);
+
+        let seek_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < seek_deadline && playback.pending_seek_seconds.is_some() {
+            playback
+                .advance(Instant::now())
+                .expect("seek decode should succeed");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            playback.pending_seek_seconds.is_none(),
+            "seek should finish and present a frame"
+        );
+        assert!(
+            playback.frame().is_some(),
+            "the sought frame should be visible"
+        );
+        assert!(playback.is_paused(), "seeking should preserve paused state");
+
+        // Resuming after a long pre-seek pause must anchor the new playback
+        // clock at the selected media position, not at the old pause time.
+        let resumed_at = Instant::now();
+        playback.toggle_play_pause(resumed_at);
+
+        assert!(!playback.is_paused());
+
+        let clock_anchor = playback.started_at.unwrap() + Duration::from_secs_f64(target);
+
+        let clock_drift = if clock_anchor >= resumed_at {
+            clock_anchor.duration_since(resumed_at)
+        } else {
+            resumed_at.duration_since(clock_anchor)
+        };
+
+        assert!(
+            clock_drift <= Duration::from_millis(5),
+            "resumed playback clock drifted by {clock_drift:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod html_video_timeline_tests {
+    use super::*;
+
+    #[test]
+    fn timeline_pointer_maps_to_time_and_clamps_at_both_ends() {
+        let track = UiRect {
+            x: 100,
+            y: 20,
+            width: 200,
+            height: 8,
+        };
+
+        assert_eq!(
+            video_timeline_position_seconds(track, 100.0, 10.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            video_timeline_position_seconds(track, 150.0, 10.0),
+            Some(2.5)
+        );
+        assert_eq!(
+            video_timeline_position_seconds(track, 200.0, 10.0),
+            Some(5.0)
+        );
+        assert_eq!(
+            video_timeline_position_seconds(track, 300.0, 10.0),
+            Some(10.0)
+        );
+        assert_eq!(
+            video_timeline_position_seconds(track, 50.0, 10.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            video_timeline_position_seconds(track, 400.0, 10.0),
+            Some(10.0)
+        );
+    }
+
+    #[test]
+    fn timeline_rejects_invalid_duration_or_empty_track() {
+        let track = UiRect {
+            x: 100,
+            y: 20,
+            width: 0,
+            height: 8,
+        };
+
+        assert_eq!(video_timeline_position_seconds(track, 100.0, 10.0), None);
+
+        let track = UiRect {
+            width: 200,
+            ..track
+        };
+
+        assert_eq!(video_timeline_position_seconds(track, 100.0, 0.0), None);
+        assert_eq!(
+            video_timeline_position_seconds(track, 100.0, f64::NAN),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod isolated_html_video_source_budget_tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn accepts_sources_within_count_and_aggregate_byte_budgets() {
+        assert!(isolated_html_video_source_budget_allows(
+            [(1, MIB), (2, MIB), (3, MIB)],
+            4,
+            MIB,
+        ));
+    }
+
+    #[test]
+    fn rejects_a_fifth_retained_source() {
+        assert!(!isolated_html_video_source_budget_allows(
+            [(1, 1), (2, 1), (3, 1), (4, 1)],
+            5,
+            1,
+        ));
+    }
+
+    #[test]
+    fn rejects_aggregate_bytes_over_budget() {
+        assert!(!isolated_html_video_source_budget_allows(
+            [(1, 8 * MIB), (2, 8 * MIB)],
+            3,
+            1,
+        ));
+    }
+
+    #[test]
+    fn replacing_an_existing_source_does_not_consume_an_extra_slot() {
+        assert!(isolated_html_video_source_budget_allows(
+            [(1, 8 * MIB), (2, 8 * MIB)],
+            1,
+            8 * MIB,
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_individually_oversized_and_overflowing_sources() {
+        assert!(!isolated_html_video_source_budget_allows([], 1, 0));
+        assert!(!isolated_html_video_source_budget_allows(
+            [],
+            1,
+            katz_ipc::MAX_IPC_RESOURCE_BODY_BYTES + 1,
+        ));
+        assert!(!isolated_html_video_source_budget_allows(
+            [(1, usize::MAX)],
+            2,
+            1,
+        ));
     }
 }

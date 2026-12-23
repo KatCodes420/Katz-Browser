@@ -2,6 +2,7 @@ use super::*;
 
 use katz_core::JsValue;
 
+use crate::host_scroll::{TouchEndOutcome, TouchInputState, TouchStartOutcome};
 use crate::{focused_element, page_text_control_value};
 
 fn start_local_click_server(
@@ -333,6 +334,224 @@ fn renderer_input_dispatcher_moves_and_activates_nested_link() {
         session.evaluate("eventLog").unwrap(),
         JsValue::String("move,down,up,click,".into())
     );
+
+    server.join().expect("local test server");
+}
+
+#[test]
+fn renderer_input_dispatcher_cancelled_press_sends_mouseup_without_click() {
+    let index = r#"
+        <!doctype html>
+        <html><body>
+          <a id="link" href="/destination.html"><span id="hit">Open</span></a>
+        </body></html>
+    "#;
+
+    let (start_url, server) = start_local_click_server(vec![("/index.html", index)], 1);
+
+    let mut session = KatzBrowserSession::new().unwrap();
+    session.navigate(&start_url).unwrap();
+
+    session
+        .evaluate(
+            r#"
+        let eventLog = "";
+        const link = document.getElementById("link");
+        link.addEventListener("mousedown", function() {
+            eventLog = eventLog + "down,";
+        });
+        link.addEventListener("mouseup", function() {
+            eventLog = eventLog + "up,";
+        });
+        link.addEventListener("click", function() {
+            eventLog = eventLog + "click,";
+        });
+        "#,
+        )
+        .unwrap();
+
+    let (layout, styles) = input_test_layout(&mut session);
+    let hit = session_element_id(&session, "hit");
+    let (x, y) = input_node_center(&layout, hit);
+    let mut dispatcher = RendererInputDispatcher::default();
+
+    dispatcher
+        .mouse_button(
+            &mut session,
+            &styles,
+            &layout,
+            true,
+            input_mouse(x, y, 0, 1),
+        )
+        .unwrap();
+
+    dispatcher
+        .dispatch_cancelled_mouse_press(&mut session, input_mouse(x, y, 0, 0))
+        .unwrap();
+
+    assert_eq!(
+        session.evaluate("eventLog").unwrap(),
+        JsValue::String("down,up,".into())
+    );
+    assert_eq!(
+        dispatcher.mouse_down_target, None,
+        "cancellation must clear the pending press target"
+    );
+
+    server.join().expect("local test server");
+}
+
+#[test]
+fn multitouch_cancels_dom_press_without_click_and_suppresses_activation() {
+    let index = r#"
+        <!doctype html>
+        <html><body>
+          <a id="link" href="/destination.html"><span id="hit">Open</span></a>
+        </body></html>
+    "#;
+
+    let (start_url, server) = start_local_click_server(vec![("/index.html", index)], 1);
+    let mut session = KatzBrowserSession::new().unwrap();
+    session.navigate(&start_url).unwrap();
+
+    session
+        .evaluate(
+            r#"
+        let eventLog = "";
+        const link = document.getElementById("link");
+        link.addEventListener("mousedown", function() { eventLog += "down,"; });
+        link.addEventListener("mouseup", function() { eventLog += "up,"; });
+        link.addEventListener("click", function() { eventLog += "click,"; });
+        "#,
+        )
+        .unwrap();
+
+    let (layout, styles) = input_test_layout(&mut session);
+    let hit = session_element_id(&session, "hit");
+    let (x, y) = input_node_center(&layout, hit);
+
+    let mut dispatcher = RendererInputDispatcher::default();
+    let mut touch = TouchInputState::default();
+
+    assert_eq!(touch.start(1, x, y), TouchStartOutcome::Started);
+
+    dispatcher
+        .mouse_button(
+            &mut session,
+            &styles,
+            &layout,
+            true,
+            input_mouse(x, y, 0, 1),
+        )
+        .unwrap();
+
+    let (cancel_x, cancel_y) = match touch.start(2, x + 20.0, y + 20.0) {
+        TouchStartOutcome::CancelPress { cancel_x, cancel_y } => (cancel_x, cancel_y),
+        other => panic!("expected second finger to cancel press, got {other:?}"),
+    };
+
+    dispatcher
+        .dispatch_cancelled_mouse_press(&mut session, input_mouse(cancel_x, cancel_y, 0, 0))
+        .unwrap();
+
+    assert_eq!(
+        session.evaluate("eventLog").unwrap(),
+        JsValue::String("down,up,".into()),
+        "multi-touch cancellation must release the original press without click",
+    );
+    assert_eq!(dispatcher.mouse_down_target, None);
+
+    assert_eq!(touch.move_to(1, x + 40.0, y + 40.0), None);
+    assert_eq!(
+        touch.start(3, x + 60.0, y + 60.0),
+        TouchStartOutcome::Suppressed
+    );
+    assert_eq!(touch.end(1), TouchEndOutcome::Suppressed);
+    assert_eq!(touch.end(2), TouchEndOutcome::Suppressed);
+    assert_eq!(touch.end(3), TouchEndOutcome::Suppressed);
+
+    assert_eq!(
+        touch.start(4, x, y),
+        TouchStartOutcome::Started,
+        "a new tap is accepted after every finger has lifted",
+    );
+
+    assert_eq!(
+        session.evaluate("eventLog").unwrap(),
+        JsValue::String("down,up,".into()),
+    );
+
+    server.join().expect("local test server");
+}
+
+#[test]
+fn content_drag_cancels_dom_press_once_and_keeps_reporting_scroll_deltas() {
+    let index = r#"
+        <!doctype html>
+        <html><body>
+          <a id="link" href="/destination.html"><span id="hit">Open</span></a>
+        </body></html>
+    "#;
+
+    let (start_url, server) = start_local_click_server(vec![("/index.html", index)], 1);
+    let mut session = KatzBrowserSession::new().unwrap();
+    session.navigate(&start_url).unwrap();
+
+    session
+        .evaluate(
+            r#"
+        let eventLog = "";
+        const link = document.getElementById("link");
+        link.addEventListener("mousedown", function() { eventLog += "down,"; });
+        link.addEventListener("mouseup", function() { eventLog += "up,"; });
+        link.addEventListener("click", function() { eventLog += "click,"; });
+        "#,
+        )
+        .unwrap();
+
+    let (layout, styles) = input_test_layout(&mut session);
+    let hit = session_element_id(&session, "hit");
+    let (x, y) = input_node_center(&layout, hit);
+
+    let mut dispatcher = RendererInputDispatcher::default();
+    let mut touch = TouchInputState::default();
+
+    assert_eq!(touch.start(7, x, y), TouchStartOutcome::Started);
+
+    dispatcher
+        .mouse_button(
+            &mut session,
+            &styles,
+            &layout,
+            true,
+            input_mouse(x, y, 0, 1),
+        )
+        .unwrap();
+
+    let below_threshold = touch.move_to(7, x + 4.0, y + 3.0).unwrap();
+    assert_eq!(below_threshold.delta, None);
+
+    let threshold = touch.move_to(7, x + 6.0, y + 8.0).unwrap();
+    assert_eq!(threshold.delta, Some((-6.0, -8.0)));
+
+    dispatcher
+        .dispatch_cancelled_mouse_press(&mut session, input_mouse(x + 6.0, y + 8.0, 0, 0))
+        .unwrap();
+
+    let after_cancellation = touch.move_to(7, x + 10.0, y + 5.0).unwrap();
+    assert_eq!(after_cancellation.delta, Some((-4.0, 3.0)));
+
+    match touch.end(7) {
+        TouchEndOutcome::Completed(gesture) => assert!(gesture.dragging),
+        other => panic!("expected completed content drag, got {other:?}"),
+    }
+
+    assert_eq!(
+        session.evaluate("eventLog").unwrap(),
+        JsValue::String("down,up,".into()),
+        "a drag must not synthesize click or dispatch a second release",
+    );
+    assert_eq!(dispatcher.mouse_down_target, None);
 
     server.join().expect("local test server");
 }

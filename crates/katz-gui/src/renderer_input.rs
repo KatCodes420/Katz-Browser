@@ -1,4 +1,5 @@
 use super::*;
+use katz_browser::MouseEventData;
 
 /// Dispatches page pointer input inside the renderer-owned document.
 ///
@@ -174,6 +175,8 @@ impl RendererInputDispatcher {
 
     /// Dispatch page keyboard input and apply browser defaults using renderer
     /// layout and viewport state. Pointer coordinates exclude the toolbar.
+    // Keep the established public input API stable for renderer callers.
+    #[allow(clippy::too_many_arguments)]
     pub fn keyboard_event_with_layout(
         &mut self,
         session: &mut KatzBrowserSession,
@@ -309,6 +312,8 @@ impl RendererInputDispatcher {
         Ok(None)
     }
 
+    // The default action consumes independent layout and pointer context.
+    #[allow(clippy::too_many_arguments)]
     fn apply_keyboard_default_action(
         &mut self,
         session: &mut KatzBrowserSession,
@@ -576,6 +581,8 @@ impl RendererInputDispatcher {
 
     /// Apply wheel deltas to nested scroll containers, then to the document.
     /// Coordinates are CSS pixels relative to the document viewport.
+    // Keep the established public wheel-input API stable for callers.
+    #[allow(clippy::too_many_arguments)]
     pub fn scroll_wheel(
         &mut self,
         layout: &LayoutTree,
@@ -635,6 +642,28 @@ impl RendererInputDispatcher {
 
     pub fn scroll_offsets(&self) -> &HashMap<usize, ScrollOffset> {
         &self.scroll_offsets
+    }
+
+    /// Dispatch a cancelled primary-button release without synthesizing a click.
+    pub fn dispatch_cancelled_mouse_press(
+        &mut self,
+        session: &mut KatzBrowserSession,
+        mouse: MouseEventData,
+    ) -> Result<(), String> {
+        let pressed_target = self.mouse_down_target.take();
+        self.last_mouse_down_allowed = false;
+
+        if let Some(target) = pressed_target {
+            let target_is_connected = session
+                .runtime()
+                .is_some_and(|runtime| runtime.document().is_connected(target));
+
+            if target_is_connected {
+                dispatch_host_mouse_event_with_data(session, target, "mouseup", mouse)?;
+            }
+        }
+
+        Ok(())
     }
 
     pub fn cancel_mouse_press(&mut self) {

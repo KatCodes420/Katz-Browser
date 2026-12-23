@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Current renderer IPC protocol version.
-pub const IPC_PROTOCOL_VERSION: u16 = 10;
+pub const IPC_PROTOCOL_VERSION: u16 = 12;
 
 /// Maximum serialized message size, excluding the four-byte length prefix.
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
@@ -167,6 +167,33 @@ pub enum IpcMessageKind {
         buttons: u16,
         pressed: bool,
         modifiers: BrowserInputModifiers,
+    },
+
+    /// Cancel an in-progress primary mouse press without synthesizing a click.
+    BrowserMouseCancel {
+        document_context_id: [u8; 16],
+        client_x: f64,
+        client_y: f64,
+        buttons: u16,
+        modifiers: BrowserInputModifiers,
+    },
+
+    /// A touch gesture crossed the drag threshold in the browser host.
+    ///
+    /// The renderer preserves an HTML video timeline capture when present;
+    /// otherwise it cancels the compatibility mouse press without a click.
+    BrowserTouchDragStart {
+        document_context_id: [u8; 16],
+        client_x: f64,
+        client_y: f64,
+        modifiers: BrowserInputModifiers,
+    },
+
+    /// End a touch drag. An active video timeline capture commits its seek.
+    BrowserTouchDragEnd {
+        document_context_id: [u8; 16],
+        client_x: f64,
+        client_y: f64,
     },
 
     /// GUI wheel delta in logical CSS pixels, using Winit's sign convention.
@@ -429,6 +456,59 @@ fn validate_message(message: &IpcMessage) -> io::Result<()> {
             }
             if (*buttons & button_mask != 0) != *pressed {
                 return Err(invalid("mouse button state disagrees with buttons mask"));
+            }
+        }
+        IpcMessageKind::BrowserMouseCancel {
+            document_context_id,
+            client_x,
+            client_y,
+            buttons,
+            ..
+        } => {
+            if !valid_input_identity(document_context_id) {
+                return Err(invalid(
+                    "mouse cancellation must use control ID zero and a nonzero context",
+                ));
+            }
+            if !valid_input_position(*client_x, *client_y) {
+                return Err(invalid("mouse cancellation coordinates are outside policy"));
+            }
+            if !valid_input_buttons(*buttons) {
+                return Err(invalid("mouse cancellation buttons mask is outside policy"));
+            }
+            if *buttons & 1 != 0 {
+                return Err(invalid(
+                    "mouse cancellation must clear the primary button state",
+                ));
+            }
+        }
+        IpcMessageKind::BrowserTouchDragStart {
+            document_context_id,
+            client_x,
+            client_y,
+            ..
+        } => {
+            if !valid_input_identity(document_context_id) {
+                return Err(invalid(
+                    "touch drag start must use control ID zero and a nonzero context",
+                ));
+            }
+            if !valid_input_position(*client_x, *client_y) {
+                return Err(invalid("touch drag start coordinates are outside policy"));
+            }
+        }
+        IpcMessageKind::BrowserTouchDragEnd {
+            document_context_id,
+            client_x,
+            client_y,
+        } => {
+            if !valid_input_identity(document_context_id) {
+                return Err(invalid(
+                    "touch drag end must use control ID zero and a nonzero context",
+                ));
+            }
+            if !valid_input_position(*client_x, *client_y) {
+                return Err(invalid("touch drag end coordinates are outside policy"));
             }
         }
         IpcMessageKind::BrowserWheel {
@@ -2847,6 +2927,24 @@ mod browser_input_protocol_tests {
                 pressed: true,
                 modifiers: BrowserInputModifiers::default(),
             },
+            IpcMessageKind::BrowserMouseCancel {
+                document_context_id: context_id,
+                client_x: 120.5,
+                client_y: 240.25,
+                buttons: 0,
+                modifiers: BrowserInputModifiers::default(),
+            },
+            IpcMessageKind::BrowserTouchDragStart {
+                document_context_id: context_id,
+                client_x: 120.5,
+                client_y: 240.25,
+                modifiers: BrowserInputModifiers::default(),
+            },
+            IpcMessageKind::BrowserTouchDragEnd {
+                document_context_id: context_id,
+                client_x: 120.5,
+                client_y: 240.25,
+            },
             IpcMessageKind::BrowserWheel {
                 document_context_id: context_id,
                 client_x: 120.5,
@@ -2958,6 +3056,27 @@ mod browser_input_protocol_tests {
             );
             assert!(pointer.validate().is_err());
 
+            let touch_start = message(
+                0,
+                IpcMessageKind::BrowserTouchDragStart {
+                    document_context_id: CONTEXT,
+                    client_x: coordinate,
+                    client_y: 0.0,
+                    modifiers: BrowserInputModifiers::default(),
+                },
+            );
+            assert!(touch_start.validate().is_err());
+
+            let touch_end = message(
+                0,
+                IpcMessageKind::BrowserTouchDragEnd {
+                    document_context_id: CONTEXT,
+                    client_x: 0.0,
+                    client_y: coordinate,
+                },
+            );
+            assert!(touch_end.validate().is_err());
+
             let wheel = message(
                 0,
                 IpcMessageKind::BrowserWheel {
@@ -3007,6 +3126,20 @@ mod browser_input_protocol_tests {
                 button: 0,
                 buttons: 1,
                 pressed: false,
+                modifiers: BrowserInputModifiers::default(),
+            },
+            IpcMessageKind::BrowserMouseCancel {
+                document_context_id: CONTEXT,
+                client_x: 0.0,
+                client_y: 0.0,
+                buttons: 1,
+                modifiers: BrowserInputModifiers::default(),
+            },
+            IpcMessageKind::BrowserMouseCancel {
+                document_context_id: CONTEXT,
+                client_x: 0.0,
+                client_y: 0.0,
+                buttons: 0x20,
                 modifiers: BrowserInputModifiers::default(),
             },
         ];

@@ -15,6 +15,7 @@ url = "2.5"
 katz-ipc = { path = "../katz-ipc" }
 katz-dom = { path = "../katz-dom" }
 katz-browser = { path = "../katz-browser" }
+katz-core = { path = "../katz-core" }
 katz-css = { path = "../katz-css" }
 katz-layout = { path = "../katz-layout" }
 katz-render = { path = "../katz-render" }
@@ -25,8 +26,6 @@ winit = { version = "0.30.13", features = ["android-native-activity"] }
 cpal = "0.18.2"
 rtrb = "0.4.1"
 
-[dev-dependencies]
-katz-core = { path = "../katz-core" }
 
 [target.'cfg(windows)'.dependencies]
 katz-sandbox = { path = "../katz-sandbox" }

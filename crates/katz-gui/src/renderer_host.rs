@@ -1127,6 +1127,18 @@ impl RendererProcessHost {
                 document_context_id,
                 ..
             }
+            | IpcMessageKind::BrowserMouseCancel {
+                document_context_id,
+                ..
+            }
+            | IpcMessageKind::BrowserTouchDragStart {
+                document_context_id,
+                ..
+            }
+            | IpcMessageKind::BrowserTouchDragEnd {
+                document_context_id,
+                ..
+            }
             | IpcMessageKind::BrowserWheel {
                 document_context_id,
                 ..
