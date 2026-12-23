@@ -29,6 +29,28 @@ impl ImageBitmap {
         &self.rgba
     }
 
+    /// Construct an image from tightly packed RGBA8 pixel data.
+    ///
+    /// Dimensions and buffer size use the same bounds as decoded images.
+    pub fn from_rgba8(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, ImageDecodeError> {
+        let pixel_count = validate_dimensions(width, height)?;
+        let expected = usize::try_from(pixel_count * 4)
+            .map_err(|_| ImageDecodeError::ImageDimensionsTooLarge { width, height })?;
+
+        if rgba.len() != expected {
+            return Err(ImageDecodeError::DecodedBufferLengthMismatch {
+                expected,
+                actual: rgba.len(),
+            });
+        }
+
+        Ok(Self {
+            width,
+            height,
+            rgba: rgba.into_boxed_slice(),
+        })
+    }
+
     /// Read one pixel as red, green, blue, alpha.
     pub fn pixel_at(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
@@ -1183,5 +1205,36 @@ mod tests {
         ));
 
         assert_eq!(validate_dimensions(1024, 1024), Ok(1_048_576));
+    }
+}
+
+#[cfg(test)]
+mod rgba8_constructor_tests {
+    use super::*;
+
+    #[test]
+    fn constructs_a_bounded_rgba8_bitmap() {
+        let bitmap = ImageBitmap::from_rgba8(2, 1, vec![255, 0, 0, 255, 0, 128, 255, 64]).unwrap();
+
+        assert_eq!(bitmap.width(), 2);
+        assert_eq!(bitmap.height(), 1);
+        assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(bitmap.pixel_at(1, 0), Some([0, 128, 255, 64]));
+    }
+
+    #[test]
+    fn rejects_invalid_dimensions_and_buffer_lengths() {
+        assert_eq!(
+            ImageBitmap::from_rgba8(0, 1, Vec::new()),
+            Err(ImageDecodeError::InvalidDimensions)
+        );
+
+        assert_eq!(
+            ImageBitmap::from_rgba8(1, 1, vec![1, 2, 3]),
+            Err(ImageDecodeError::DecodedBufferLengthMismatch {
+                expected: 4,
+                actual: 3,
+            })
+        );
     }
 }
