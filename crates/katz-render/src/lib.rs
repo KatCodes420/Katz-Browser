@@ -31,6 +31,17 @@ pub struct ScrollOffset {
     pub y: f32,
 }
 
+/// Borrowed packed-RGB video frame supplied by the media playback layer.
+///
+/// Pixels use the renderer's native 0x00RRGGBB format, so painting does not
+/// require converting each decoded frame into an ImageBitmap.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoFrameView<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u32],
+}
+
 impl Rgb {
     pub const BLACK: Self = Self::new(0, 0, 0);
     pub const WHITE: Self = Self::new(255, 255, 255);
@@ -284,6 +295,31 @@ impl Renderer {
         )
     }
 
+    /// Render decoded images and packed video frames with styled content,
+    /// nested scrolling, and an optional keyboard focus indicator.
+    ///
+    /// Both resource maps are keyed by DOM node index.
+    pub fn render_with_images_and_video_frames_and_styles_and_two_axis_scroll_offsets_and_focus(
+        &self,
+        layout: &LayoutTree,
+        styles: &ComputedStyles,
+        options: RenderOptions,
+        scroll_offsets: &HashMap<usize, ScrollOffset>,
+        focused_node_index: Option<usize>,
+        images: &HashMap<usize, Arc<ImageBitmap>>,
+        video_frames: &HashMap<usize, VideoFrameView<'_>>,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal_with_video_frames(
+            layout,
+            Some(styles),
+            options,
+            scroll_offsets,
+            focused_node_index,
+            images,
+            video_frames,
+        )
+    }
+
     fn render_internal(
         &self,
         layout: &LayoutTree,
@@ -292,6 +328,27 @@ impl Renderer {
         scroll_offsets: &HashMap<usize, ScrollOffset>,
         focused_node_index: Option<usize>,
         image_bitmaps: &HashMap<usize, Arc<ImageBitmap>>,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_internal_with_video_frames(
+            layout,
+            styles,
+            options,
+            scroll_offsets,
+            focused_node_index,
+            image_bitmaps,
+            &HashMap::new(),
+        )
+    }
+
+    fn render_internal_with_video_frames(
+        &self,
+        layout: &LayoutTree,
+        styles: Option<&ComputedStyles>,
+        options: RenderOptions,
+        scroll_offsets: &HashMap<usize, ScrollOffset>,
+        focused_node_index: Option<usize>,
+        image_bitmaps: &HashMap<usize, Arc<ImageBitmap>>,
+        video_frames: &HashMap<usize, VideoFrameView<'_>>,
     ) -> Result<RenderedFrame, RenderError> {
         if options.width == 0
             || options.height == 0
@@ -346,13 +403,18 @@ impl Renderer {
             }
         }
 
-        // Decoded images are painted above backgrounds and below text.
+        // Decoded images and video frames are painted above backgrounds
+        // and below text, at the DOM node's actual layout position.
         for layout_box in layout.boxes() {
-            let Some(bitmap) = image_bitmaps.get(&layout_box.node_id.index()) else {
-                continue;
-            };
+            let node_index = layout_box.node_id.index();
+            let bitmap = image_bitmaps.get(&node_index);
+            let video = video_frames.get(&node_index);
 
-            let image_scroll = effective_scroll(
+            if bitmap.is_none() && video.is_none() {
+                continue;
+            }
+
+            let resource_scroll = effective_scroll(
                 layout.ancestor_boxes(layout_box.node_id),
                 scroll_y,
                 scroll_offsets,
@@ -370,7 +432,11 @@ impl Renderer {
                 })
                 .unwrap_or_default();
 
-            paint_image(&mut frame, layout_box, bitmap, image_scroll, &clips);
+            if let Some(video) = video {
+                paint_video_frame(&mut frame, layout_box, *video, resource_scroll, &clips);
+            } else if let Some(bitmap) = bitmap {
+                paint_image(&mut frame, layout_box, bitmap, resource_scroll, &clips);
+            }
         }
 
         // Text is painted after box decorations.
@@ -593,6 +659,90 @@ fn effective_scroll<'a>(
     total
 }
 
+fn paint_video_frame(
+    frame: &mut RenderedFrame,
+    layout_box: &LayoutBox,
+    video: VideoFrameView<'_>,
+    scroll_offset: ScrollOffset,
+    clips: &[paint::ClipRegion],
+) {
+    if !layout_box.visible || video.width == 0 || video.height == 0 {
+        return;
+    }
+
+    let Some(source_pixel_count) = (video.width as usize).checked_mul(video.height as usize) else {
+        return;
+    };
+
+    if video.pixels.len() != source_pixel_count {
+        return;
+    }
+
+    let content = layout_box.content_box;
+    let screen_x = content.x - scroll_offset.x;
+    let screen_y = content.y - scroll_offset.y;
+
+    if !screen_x.is_finite()
+        || !screen_y.is_finite()
+        || !content.width.is_finite()
+        || !content.height.is_finite()
+        || content.width <= 0.0
+        || content.height <= 0.0
+    {
+        return;
+    }
+
+    let screen_right = screen_x + content.width;
+    let screen_bottom = screen_y + content.height;
+
+    if !screen_right.is_finite() || !screen_bottom.is_finite() {
+        return;
+    }
+
+    let left = screen_x.floor().max(0.0).min(frame.width as f32) as u32;
+    let top = screen_y.floor().max(0.0).min(frame.height as f32) as u32;
+    let right = screen_right.ceil().max(0.0).min(frame.width as f32) as u32;
+    let bottom = screen_bottom.ceil().max(0.0).min(frame.height as f32) as u32;
+
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    let source_width = video.width as usize;
+    let source_height = video.height as usize;
+
+    for y in top..bottom {
+        let local_y = (y as f32 + 0.5 - screen_y) / content.height;
+        if !(0.0..1.0).contains(&local_y) {
+            continue;
+        }
+
+        let source_y = ((local_y * video.height as f32).floor() as usize).min(source_height - 1);
+
+        for x in left..right {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            if !paint::point_passes_clips(clips, px, py) {
+                continue;
+            }
+
+            let local_x = (px - screen_x) / content.width;
+            if !(0.0..1.0).contains(&local_x) {
+                continue;
+            }
+
+            let source_x = ((local_x * video.width as f32).floor() as usize).min(source_width - 1);
+
+            let source_index = source_y * source_width + source_x;
+            let destination_index = y as usize * frame.width as usize + x as usize;
+
+            // Video frames are opaque and already use 0x00RRGGBB pixels.
+            frame.pixels[destination_index] = video.pixels[source_index] & 0x00ff_ffff;
+        }
+    }
+}
+
 fn paint_image(
     frame: &mut RenderedFrame,
     layout_box: &LayoutBox,
@@ -784,6 +934,78 @@ mod tests {
             frame.pixel_at(translucent_x, sample_y),
             Some(Rgb::new(127, 127, 255).packed()),
             "translucent source pixel should blend over the white page"
+        );
+    }
+
+    #[test]
+    fn paints_packed_video_frames_inside_the_video_element() {
+        let font_bytes = system_test_font().expect("test font should be available");
+
+        let document = KatzEngine::new().parse_html(
+            r#"
+            <html>
+              <head>
+                <style>
+                  html, body { margin: 0; padding: 0; }
+                  video { display: block; width: 20px; height: 10px; }
+                </style>
+              </head>
+              <body>
+                <video id="paint-target"></video>
+              </body>
+            </html>
+            "#,
+        );
+
+        let styles = compute_styles(&document);
+        let layout = layout_document(&document, &styles, LayoutOptions::new(80.0));
+
+        let target = layout
+            .boxes()
+            .into_iter()
+            .find(|item| {
+                document.get_attribute(item.node_id, "id").ok().flatten() == Some("paint-target")
+            })
+            .expect("video should have a layout box");
+
+        let pixels = [Rgb::new(255, 0, 0).packed(), Rgb::new(0, 255, 0).packed()];
+
+        let video_frames = HashMap::from([(
+            target.node_id.index(),
+            VideoFrameView {
+                width: 2,
+                height: 1,
+                pixels: &pixels,
+            },
+        )]);
+
+        let renderer = Renderer::from_font_bytes(font_bytes).unwrap();
+        let frame = renderer
+            .render_with_images_and_video_frames_and_styles_and_two_axis_scroll_offsets_and_focus(
+                &layout,
+                &styles,
+                RenderOptions::new(80, 40),
+                &HashMap::new(),
+                None,
+                &HashMap::new(),
+                &video_frames,
+            )
+            .unwrap();
+
+        let sample_y = (target.content_box.y + target.content_box.height * 0.5).floor() as u32;
+        let left_x = (target.content_box.x + 2.0).floor() as u32;
+        let right_x = (target.content_box.x + 17.0).floor() as u32;
+
+        assert_eq!(
+            frame.pixel_at(left_x, sample_y),
+            Some(Rgb::new(255, 0, 0).packed()),
+            "the first video pixel should be painted on the left"
+        );
+
+        assert_eq!(
+            frame.pixel_at(right_x, sample_y),
+            Some(Rgb::new(0, 255, 0).packed()),
+            "the second video pixel should be painted on the right"
         );
     }
 
