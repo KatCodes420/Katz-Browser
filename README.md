@@ -4,7 +4,7 @@
 
 Katz Browser is intended to be built from the ground up. It will not embed, fork, wrap, or depend on Chromium/Blink/V8, Firefox/Gecko/SpiderMonkey, Safari/WebKit/JavaScriptCore, CEF, Electron, Servo, Ladybird, or another browser engine.
 
-> Project status: planning / pre-implementation. This repository blueprint defines the intended product, independent-engine architecture, compatibility system, Ghost Mode, Multi Mode Spaces, threat model, roadmap, and quality gates. It is not yet a working browser build.
+> Project status (December 23, 2026): working native desktop prototype, not a public beta. Katz Browser has an executable browser shell and original HTML, DOM, CSS, JavaScript, networking, rendering, and media components. An opt-in `--isolated-renderer` mode runs document rendering in a separate child process with initial Windows AppContainer and Linux user-namespace/Landlock/seccomp restrictions. Standards coverage remains limited, the normal GUI still uses the in-process renderer by default, and production-grade isolation and privacy protections remain outstanding.
 
 ## Product principles
 
@@ -57,7 +57,25 @@ A site-specific fix must be reversible, permission-aware, and limited in scope. 
 
 ## Development status
 
-No executable browser implementation is included in this blueprint. The first implementation milestone is an original engine skeleton with a minimal standards-based HTML/CSS rendering path, a tiny original JavaScript interpreter prototype, a secure process model, and a repeatable conformance-test harness. It is not a Chromium/CEF shell.
+Katz Browser has progressed beyond the planning stage and now has an executable native desktop prototype built with its own Rust-based browser components.
+
+The current implementation includes:
+
+- Native desktop browser shell with address bar and navigation.
+- Original HTML parser and DOM implementation.
+- CSS parsing, styling, layout, and rendering.
+- Original JavaScript interpreter with partial browser integration.
+- Asynchronous networking and resource loading.
+- Image and font rendering.
+- WebM/VP9 video and Opus audio decoding.
+- Inline HTML video with Play/Pause, timeline scrubbing, and seeking.
+- Initial isolated-renderer HTML-video support using brokered media transfer, child-side VP9 frame decoding, and host-side Opus audio playback.
+
+This is an early prototype, not a standards-complete browser or production-ready privacy browser. The opt-in isolated-renderer path and initial Windows/Linux sandbox backends are implemented, but the normal GUI still defaults to the in-process renderer. Complete production sandbox validation, site/origin isolation, fully capability-constrained IPC, profiles, and the planned privacy modes remain outstanding. Isolated HTML-video playback is an early implementation limited to a narrow WebM/VP9/Opus path; broader media compatibility remains future work.
+
+Do not treat the current prototype as a hardened environment for sensitive accounts or untrusted everyday browsing.
+
+See the [roadmap](docs/roadmap.md) for the next development milestones.
 
 ## License
 

@@ -1,5 +1,7 @@
 # Product requirements
 
+> **Implementation status:** This document describes the intended Katz Browser product and its long-term requirements. It does not claim that every listed feature is currently implemented. Katz Browser is presently an executable native desktop prototype. For the actual implementation inventory, see [implementation status](implementation-status.md). For development priorities, see the [roadmap](roadmap.md).
+
 ## Vision
 
 Katz Browser is an independent, privacy-first, high-performance browser with its own rendering and JavaScript engines. It should make the modern web work without relying on Chromium, Firefox, WebKit, or a system WebView. When a site breaks, Katz should diagnose and repair the issue inside Katz whenever safely possible.

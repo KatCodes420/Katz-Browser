@@ -1,6 +1,25 @@
 # Roadmap
 
-A complete browser engine is a large, multi-year engineering effort. The roadmap prioritizes a trustworthy foundation and demonstrable milestones over pretending that a minimal renderer is already a Chrome replacement.
+Katz Browser is now an executable native desktop prototype. This roadmap tracks the transition from the original project blueprint to a working, secure, standards-oriented browser.
+
+The phase requirements below describe the intended work. The following table records the current implementation status as of December 23, 2026.
+
+## Current progress
+
+| Phase | Status | Summary |
+|---|---|---|
+| 0 — Foundation | In progress | Original product and architecture plans exist. Repository documentation is being reconciled with the implementation. |
+| 1 — Secure application and engine | In progress | Native shell and HTTP(S) loading exist. An opt-in `--isolated-renderer` path uses a persistent child-renderer host, document transfer, bounded/versioned IPC, frames, resource requests, navigation, and broker-mediated HTML-video media/playback messages. The initial isolated HTML-video path has an automated integration test on WSL/Linux and native Windows. Windows uses parent-created AppContainer and Job Object restrictions. Linux now launches its child through a dedicated user namespace: it maps the browser host UID to namespace UID 0, maps the first delegated subordinate-GID range to namespace GID 0, clears inherited supplementary groups, drops all capabilities, locks no-root securebits, and sets `no_new_privs` before executing Katz. The launcher requires trusted util-linux tools, setuid `newuidmap`/`newgidmap`, and subordinate-ID delegation; missing prerequisites fail closed. The child verifies the maps and privilege state before IPC readiness, then applies Landlock, resource limits, and a targeted seccomp-BPF denylist. The namespace-aware descriptor test and all four Linux renderer smoke paths passed in WSL2. Both delegated cgroup attachment and CPU/memory enforcement tests also passed after namespace integration. The sandbox and GUI test binaries cross-compile for AArch64, but native ARM64 execution remains outstanding. Native Linux distribution/kernel coverage, macOS sandboxing, complete capability-scoped IPC, and site isolation remain incomplete. Normal GUI launch still uses the integrated in-process renderer. |
+| 2 — HTML, DOM, CSS, rendering | Substantially partial | Original HTML parser, DOM, CSS, layout, rendering, scrolling, images, fonts, and a limited inline-video subset are implemented. HTML-video media transfer and playback controls are also integrated into the opt-in isolated renderer. |
+| 3 — JavaScript runtime | Partial | Original Rust-based JavaScript interpreter and selected browser integrations exist. Full ECMAScript and Web API coverage remain outstanding. |
+| 4 — Web platform and privacy | Early partial | Asynchronous networking, CORS handling, and limited media decoding/playback exist. The initial WebM/VP9/Opus HTML-video path is integrated into the opt-in isolated renderer; broader codec, device, and Web API coverage remains outstanding. Profiles, storage partitioning, Ghost Mode, and Multi Mode remain outstanding. |
+| 5 — Compatibility diagnostics | Not started | Automated diagnosis, repair suggestions, and signed compatibility rules remain future work. |
+| 6 — Performance and hardening | Partial foundation | Worker-based asynchronous processing and bounded media pipelines exist. Systematic benchmarking, fuzzing, and security review remain outstanding. |
+| 7 — Public beta | Not started | Release packaging, signed updates, and public release operations remain future work. |
+
+**Security warning:** Katz Browser is not yet a hardened browser. The default GUI still uses the integrated in-process renderer. The opt-in child-renderer path has a Windows AppContainer backend and an initial Linux user-namespace, Landlock, resource-limit, and seccomp backend exercised in WSL2. Linux maps the browser's host UID to namespace UID 0 and one delegated subordinate-GID range to namespace GID 0; it clears supplementary groups, drops all capability sets, locks no-root securebits, and sets `no_new_privs` before Katz starts. Its launcher requires trusted util-linux tools, setuid mapping helpers, and subordinate-ID delegation; unsupported configurations fail closed. Linux still uses a targeted seccomp denylist, not a complete syscall allowlist, and Landlock does not prevent every filesystem metadata operation. The child installs Landlock, resource limits, and seccomp after exec but before its IPC hello and document transfer. The namespace-aware descriptor test, renderer smoke tests, and delegated cgroup attachment/enforcement tests passed in WSL2. Native Linux distribution coverage and native ARM64 runtime validation remain outstanding. The sandbox and GUI test binaries compile for AArch64, but have not been run there. macOS and mobile sandbox backends are not implemented. Complete site isolation, a fully enforced capability-based broker, and profile/session separation also remain outstanding. Do not treat it as a secure environment for sensitive accounts or untrusted everyday browsing.
+
+The detailed phase checklists below remain the target requirements. A feature should only be marked complete after its implementation and relevant tests have been verified.
 
 ## Phase 0 — Product and engineering foundation
 
@@ -96,3 +115,28 @@ A complete browser engine is a large, multi-year engineering effort. The roadmap
 - Optional Tor/proxy mode after a dedicated threat model and integration review.
 - End-to-end encrypted sync only after a reviewed cryptographic design and clear user demand.
 - Mobile ports as a separate project with platform-specific engine/security work.
+
+## Next milestone — 1A: Isolated renderer hardening and integration
+
+The next priority is to turn the opt-in renderer prototype into a properly enforced browser-process/renderer-process boundary. Do not make it the default browsing path until the platform sandbox and IPC security requirements are verified.
+
+- [x] **Initial platform sandboxing:** implement the Windows AppContainer launch backend and an initial Linux user-namespace, Landlock/seccomp/resource-limit backend. Windows native integration tests and WSL2 Linux sandbox tests have passed. Linux now enters a mapped user namespace before Katz starts, clears supplementary groups, drops all capability sets, locks no-root securebits, and sets `no_new_privs`; the child verifies the identity maps and privilege state before IPC. The launcher requires trusted util-linux binaries, setuid `newuidmap`/`newgidmap`, and subordinate-ID delegation, and fails closed if they are unavailable. The namespace-aware descriptor/credential regression test passed when explicitly run. The two delegated cgroup attachment/enforcement tests also passed when explicitly run through the new namespace-aware launcher inside a temporary delegated WSL2 systemd service. The December 23, 2026 WSL/Linux and native Windows workspace runs completed without failures. Per-platform test totals and ignored-test details are recorded in `implementation-status.md`.
+- [x] **AArch64 compile coverage:** cross-compilation of `katz-sandbox` and `katz-gui`, including both test-binary sets with `--no-run`, passed. These checks do not execute the binaries; native ARM64 runtime validation remains outstanding.
+- [ ] **Platform coverage:** validate Linux on native distributions and kernels, repeat delegated cgroup CPU/memory enforcement on native Linux, and implement the macOS backend before supporting isolated rendering there. WSL2 delegated cgroup attachment, CPU throttling, and memory OOM enforcement have passed. Unsupported platforms must fail closed.
+- [ ] **Windows validation:** continue regression testing of AppContainer document-transfer policy, required resource access, process identity, teardown, resource limits, and failure behavior.
+- [ ] **IPC authorization:** validate document-context identity on every renderer request, navigation transition, frame, and response. Keep browser-only capabilities outside the renderer.
+- [ ] **Lifecycle and reliability:** add startup-timeout coverage and broader malformed-message/fuzz testing. Document-context commit and abort now retire stale resource requests; broker cancellation is context-bound, suppresses already-queued completions, and rejects request-ID replay. The native Windows crash-recovery regression script also passed. Startup-timeout policy and broader platform coverage remain outstanding.
+- [ ] **Renderer rollout:** keep the existing in-process path available during development. Switch the normal GUI path only after platform-specific sandbox and security acceptance criteria pass.
+- [ ] **Feature parity:** build a repeatable comparison suite for both renderer paths covering text, CSS, forms, JavaScript events, links, images, navigation, and scrolling.
+- [x] **Initial HTML-video integration:** the child renderer discovers HTML video elements, requests media through the broker, decodes VP9 frames, and receives audio-clock updates. The host decodes and outputs Opus audio. Automated coverage verifies media transfer, frame progression, Play/Pause, seeking while paused and playing, and broker requests. The integration test passes in the default WSL/Linux and native Windows workspace suites. Native Windows manual playback and control checks also passed. The automated test uses a synthetic audio clock rather than a physical audio device.
+- [ ] **Expanded media parity:** broaden container/codec and HTML media support; validate audio-device output and A/V synchronization across more platforms and devices; and cover resource failures, cancellation, and navigation during playback.
+- [ ] **Compatibility benchmarks:** retain simple local test pages and a small set of real sites. Revisit YouTube after meaningful engine milestones rather than introducing site-specific workarounds prematurely.
+
+**Milestone exit criteria:**
+
+1. Untrusted page execution is separated from browser UI and privileged services.
+2. Every supported production platform has a verified renderer sandbox; unsupported production launches fail closed.
+3. Renderer IPC is bounded, context-validated, capability-scoped, and covered by negative security tests.
+4. Startup, navigation, crash, cancellation, and shutdown behavior have automated regression coverage.
+5. The ordinary GUI can use the validated renderer path without losing the required browser features.
+6. The test matrix documents remaining standards and site-compatibility limitations.
