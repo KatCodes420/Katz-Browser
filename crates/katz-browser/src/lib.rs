@@ -22,9 +22,10 @@ pub use katz_core::{KeyboardEventData, MouseEventData};
 
 use encoding_rs::Encoding;
 use katz_core::{
-    JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
+    ComputedStyleResolver, JsError, JsValue, KatzDomRuntime, KatzEngine, ScriptExecutionReport,
     ScriptResourceCredentialsMode, ScriptResourceError, ScriptResourceFetchOptions,
     ScriptResourceLoader, ScriptResourceRequest, ScriptResourceRequestMode, ScriptResourceResponse,
+    TimerExecutionReport,
 };
 use katz_css::{
     ComputedStyles, FontDisplay, MediaContext,
@@ -465,7 +466,20 @@ const MAX_IMAGES_PER_PAGE: usize = 64;
 /// Each encoded response is independently limited by the decoder's input bound.
 const MAX_IMAGE_RESPONSE_BYTES: usize = katz_image::MAX_ENCODED_IMAGE_BYTES;
 
-type ImageCacheKey = FontCacheKey;
+type ImageCacheKey = (
+    String,
+    String,
+    ScriptResourceRequestMode,
+    ScriptResourceCredentialsMode,
+);
+
+fn image_cache_key(
+    origin: String,
+    url: String,
+    options: ScriptResourceFetchOptions,
+) -> ImageCacheKey {
+    (origin, url, options.mode, options.credentials_mode)
+}
 type PendingImageKey = (u64, ImageCacheKey);
 
 struct CachedImage {
@@ -652,6 +666,140 @@ impl ScriptResourceLoader for BrowserScriptResourceLoader {
     }
 }
 
+type ComputedStylesheetCacheKey = (NodeId, String, String, Option<String>);
+type CachedComputedStylesheet = (String, Option<String>);
+
+const MAX_CACHED_COMPUTED_STYLESHEETS: usize = 128;
+const MAX_CACHED_COMPUTED_STYLESHEET_BYTES: usize = 16 * 1024 * 1024;
+
+fn computed_stylesheet_cache_fits(
+    current_entries: usize,
+    current_bytes: usize,
+    additional_bytes: usize,
+) -> bool {
+    current_entries < MAX_CACHED_COMPUTED_STYLESHEETS
+        && current_bytes
+            .checked_add(additional_bytes)
+            .is_some_and(|total| total <= MAX_CACHED_COMPUTED_STYLESHEET_BYTES)
+}
+
+fn media_context_for_layout(
+    mut media_context: MediaContext,
+    options: LayoutOptions,
+) -> MediaContext {
+    if media_context.viewport_width_px.is_none() {
+        let width = options.viewport_width_px;
+        if width.is_finite() && width >= 0.0 {
+            media_context.viewport_width_px = Some(width.floor().min(u32::MAX as f32) as u32);
+        }
+    }
+    media_context
+}
+
+#[derive(Debug)]
+struct BrowserComputedStyleResolver {
+    resource_loader: Rc<dyn BrowserResourceLoader>,
+    document_url: Url,
+    media_context: Rc<Cell<MediaContext>>,
+    stylesheet_cache: RefCell<HashMap<ComputedStylesheetCacheKey, CachedComputedStylesheet>>,
+    cached_stylesheet_bytes: Cell<usize>,
+}
+
+impl ComputedStyleResolver for BrowserComputedStyleResolver {
+    fn resolve(
+        &self,
+        document: &Document,
+        node_id: NodeId,
+    ) -> Result<Vec<(String, String)>, JsError> {
+        let media_context = self.media_context.get();
+        let base_url = document_base_url(document, &self.document_url);
+        let origin = self.document_url.origin().ascii_serialization();
+        let links = collect_linked_stylesheets(document, &media_context);
+        let mut external_stylesheets = Vec::new();
+
+        for link in links {
+            let cache_key = (
+                link.node_id,
+                link.href.clone(),
+                base_url.as_str().to_owned(),
+                link.crossorigin.clone(),
+            );
+
+            let cached = self.stylesheet_cache.borrow().get(&cache_key).cloned();
+
+            let (body, final_url) = if let Some(cached) = cached {
+                cached
+            } else {
+                let options = match link.crossorigin.as_deref() {
+                    Some(value) if value.eq_ignore_ascii_case("use-credentials") => {
+                        ScriptResourceFetchOptions {
+                            mode: ScriptResourceRequestMode::Cors,
+                            credentials_mode: ScriptResourceCredentialsMode::Include,
+                        }
+                    }
+                    Some(value) if value.is_empty() || value.eq_ignore_ascii_case("anonymous") => {
+                        ScriptResourceFetchOptions {
+                            mode: ScriptResourceRequestMode::Cors,
+                            credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                        }
+                    }
+                    _ => ScriptResourceFetchOptions {
+                        mode: ScriptResourceRequestMode::NoCors,
+                        credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                    },
+                };
+
+                let request = ScriptResourceRequest {
+                    src: link.href.clone(),
+                    origin: origin.clone(),
+                    base_url: Some(base_url.as_str().to_owned()),
+                    max_bytes: MAX_STYLESHEET_BYTES,
+                };
+
+                let fetched = match self.resource_loader.load_with_options(&request, &options) {
+                    Ok(fetched) => fetched,
+                    Err(_) => continue,
+                };
+
+                let response = fetched.response;
+                if response.body.len() > MAX_STYLESHEET_BYTES
+                    || validate_css_response(&response.content_type).is_err()
+                {
+                    continue;
+                }
+
+                let value = (response.body, response.final_url);
+                let mut cache = self.stylesheet_cache.borrow_mut();
+                let cached_bytes = self.cached_stylesheet_bytes.get();
+                let body_bytes = value.0.len();
+                if computed_stylesheet_cache_fits(cache.len(), cached_bytes, body_bytes) {
+                    cache.insert(cache_key, value.clone());
+                    self.cached_stylesheet_bytes.set(cached_bytes + body_bytes);
+                }
+                value
+            };
+
+            external_stylesheets.push((link.node_id, body, final_url));
+        }
+
+        let styles = compute_styles_with_external_stylesheets_and_media_and_bases(
+            document,
+            &external_stylesheets,
+            media_context,
+        );
+
+        Ok(styles
+            .get(node_id)
+            .map(|style| {
+                style
+                    .iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+}
+
 pub struct KatzBrowserSession {
     engine: KatzEngine,
     network: Rc<dyn BrowserResourceLoader>,
@@ -671,12 +819,15 @@ pub struct KatzBrowserSession {
     pending_images: RefCell<HashSet<PendingImageKey>>,
     image_page_budget: RefCell<ImagePageBudget>,
     image_node_keys: RefCell<HashMap<NodeId, ImageCacheKey>>,
+    image_notified: RefCell<HashMap<NodeId, ImageCacheKey>>,
+    image_events_pending: RefCell<Vec<(NodeId, ImageCacheKey, &'static str)>>,
     failed_fonts: RefCell<HashMap<PendingFontKey, String>>,
     expired_font_faces: RefCell<HashSet<FontDisplayUsageKey>>,
     page_generation: u64,
     font_page_budget: RefCell<FontPageBudget>,
     last_layout_request: RefCell<Option<LastLayoutRequest>>,
     reflowed_layout: RefCell<Option<ReflowedLayout>>,
+    computed_style_media_context: RefCell<Option<Rc<Cell<MediaContext>>>>,
 }
 
 impl KatzBrowserSession {
@@ -724,11 +875,14 @@ impl KatzBrowserSession {
             pending_images: RefCell::new(HashSet::new()),
             image_page_budget: RefCell::new(ImagePageBudget::default()),
             image_node_keys: RefCell::new(HashMap::new()),
+            image_notified: RefCell::new(HashMap::new()),
+            image_events_pending: RefCell::new(Vec::new()),
             expired_font_faces: RefCell::new(HashSet::new()),
             page_generation: 0,
             font_page_budget: RefCell::new(FontPageBudget::default()),
             last_layout_request: RefCell::new(None),
             reflowed_layout: RefCell::new(None),
+            computed_style_media_context: RefCell::new(None),
         }
     }
 
@@ -746,17 +900,94 @@ impl KatzBrowserSession {
             .collect()
     }
 
-    /// Return decoded images for the active page, keyed by DOM node index.
-    ///
-    /// The returned Arcs keep cached pixel buffers alive without copying them.
-    pub fn images_for_render(&self) -> HashMap<usize, Arc<ImageBitmap>> {
-        let node_keys = self.image_node_keys.borrow();
-        let mut cache = self.image_cache.borrow_mut();
+    fn queue_image_lifecycle_event(
+        &self,
+        node_id: NodeId,
+        key: &ImageCacheKey,
+        event_type: &'static str,
+        dimensions: (u32, u32),
+    ) {
+        {
+            let mut notified = self.image_notified.borrow_mut();
+            if notified.get(&node_id) == Some(key) {
+                return;
+            }
+            notified.insert(node_id, key.clone());
+        }
 
-        node_keys
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.set_image_intrinsic_size(node_id, dimensions.0, dimensions.1);
+        }
+
+        self.image_events_pending
+            .borrow_mut()
+            .push((node_id, key.clone(), event_type));
+    }
+
+    fn queue_image_lifecycle_event_for_key(
+        &self,
+        key: &ImageCacheKey,
+        event_type: &'static str,
+        dimensions: (u32, u32),
+    ) {
+        let node_ids: Vec<NodeId> = self
+            .image_node_keys
+            .borrow()
             .iter()
-            .filter_map(|(node_id, key)| cache.get(key).map(|bitmap| (node_id.index(), bitmap)))
-            .collect()
+            .filter_map(|(node_id, candidate)| (candidate == key).then_some(*node_id))
+            .collect();
+
+        for node_id in node_ids {
+            self.queue_image_lifecycle_event(node_id, key, event_type, dimensions);
+        }
+    }
+
+    fn dispatch_pending_image_events(&mut self, report: &mut ImageCompletionReport) {
+        let pending = std::mem::take(&mut *self.image_events_pending.borrow_mut());
+
+        for (node_id, key, event_type) in pending {
+            if self.image_node_keys.borrow().get(&node_id) != Some(&key) {
+                continue;
+            }
+
+            let Some(runtime) = self.runtime.as_mut() else {
+                continue;
+            };
+
+            if let Err(error) = runtime.dispatch_image_resource_event(node_id, event_type) {
+                report.errors.push(format!(
+                    "image {event_type} event dispatch failed: {error:?}"
+                ));
+            }
+        }
+    }
+
+    /// Return decoded images and live canvas surfaces for the active page,
+    /// keyed by DOM node index.
+    pub fn images_for_render(&self) -> HashMap<usize, Arc<ImageBitmap>> {
+        let mut images = {
+            let node_keys = self.image_node_keys.borrow();
+            let mut cache = self.image_cache.borrow_mut();
+
+            node_keys
+                .iter()
+                .filter_map(|(node_id, key)| cache.get(key).map(|bitmap| (node_id.index(), bitmap)))
+                .collect::<HashMap<_, _>>()
+        };
+
+        if let Some(runtime) = self.runtime.as_ref() {
+            for (node_id, width, height, rgba) in runtime.canvas_surfaces_for_render() {
+                if width == 0 || height == 0 {
+                    continue;
+                }
+
+                if let Ok(bitmap) = ImageBitmap::from_rgba8(width, height, rgba) {
+                    images.insert(node_id.index(), Arc::new(bitmap));
+                }
+            }
+        }
+
+        images
     }
 
     /// Discover HTML images and submit bounded asynchronous resource requests.
@@ -813,6 +1044,18 @@ impl KatzBrowserSession {
             stack.extend(node.children().iter().rev().copied());
         }
 
+        // Include detached Image objects retained by live JavaScript references.
+        if let Ok(candidates) = runtime.image_resource_candidates() {
+            for (node_id, src, crossorigin) in candidates {
+                if !discovered
+                    .iter()
+                    .any(|(existing, _, _)| *existing == node_id)
+                {
+                    discovered.push((node_id, src, crossorigin));
+                }
+            }
+        }
+
         let mut node_keys = HashMap::new();
 
         for (node_id, src, crossorigin) in discovered {
@@ -826,7 +1069,23 @@ impl KatzBrowserSession {
 
             image_url.set_fragment(None);
 
-            let key = (origin.clone(), image_url.as_str().to_owned());
+            let options = match crossorigin.as_deref() {
+                None => ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::NoCors,
+                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                },
+                Some(value) if value.eq_ignore_ascii_case("use-credentials") => {
+                    ScriptResourceFetchOptions {
+                        mode: ScriptResourceRequestMode::Cors,
+                        credentials_mode: ScriptResourceCredentialsMode::Include,
+                    }
+                }
+                Some(_) => ScriptResourceFetchOptions {
+                    mode: ScriptResourceRequestMode::Cors,
+                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
+                },
+            };
+            let key = image_cache_key(origin.clone(), image_url.as_str().to_owned(), options);
             let pending_key = (self.page_generation, key.clone());
 
             // A cache hit needs no network request but still consumes this
@@ -841,7 +1100,13 @@ impl KatzBrowserSession {
                     .is_ok();
 
                 if charged {
-                    node_keys.insert(node_id, key);
+                    node_keys.insert(node_id, key.clone());
+                    self.queue_image_lifecycle_event(
+                        node_id,
+                        &key,
+                        "load",
+                        (bitmap.width(), bitmap.height()),
+                    );
                 }
                 continue;
             }
@@ -900,23 +1165,6 @@ impl KatzBrowserSession {
                 max_bytes: reserved_bytes,
             };
 
-            let options = match crossorigin.as_deref() {
-                None => ScriptResourceFetchOptions {
-                    mode: ScriptResourceRequestMode::NoCors,
-                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
-                },
-                Some(value) if value.eq_ignore_ascii_case("use-credentials") => {
-                    ScriptResourceFetchOptions {
-                        mode: ScriptResourceRequestMode::Cors,
-                        credentials_mode: ScriptResourceCredentialsMode::Include,
-                    }
-                }
-                Some(_) => ScriptResourceFetchOptions {
-                    mode: ScriptResourceRequestMode::Cors,
-                    credentials_mode: ScriptResourceCredentialsMode::SameOrigin,
-                },
-            };
-
             self.pending_images.borrow_mut().insert(pending_key.clone());
 
             let completion_tx = self.image_completion_tx.clone();
@@ -947,11 +1195,20 @@ impl KatzBrowserSession {
                         .borrow_mut()
                         .requested_resources
                         .remove(&key);
+                    node_keys.insert(node_id, key.clone());
+                    self.queue_image_lifecycle_event(node_id, &key, "error", (0, 0));
                     eprintln!("Image request could not be scheduled: {error:?}");
                 }
             }
         }
 
+        self.image_notified
+            .borrow_mut()
+            .retain(|node_id, notified_key| {
+                node_keys
+                    .get(node_id)
+                    .is_some_and(|current_key| current_key == notified_key)
+            });
         *self.image_node_keys.borrow_mut() = node_keys;
     }
 
@@ -1026,11 +1283,24 @@ impl KatzBrowserSession {
             resource_loader: Rc::clone(&self.network),
         });
 
-        let mut candidate = self.engine.parse_html_runtime_with_resource_loader(
-            &response.body,
-            Some(final_url.as_str().to_owned()),
-            loader,
-        )?;
+        let style_media_context = Rc::new(Cell::new(MediaContext::default()));
+        let computed_style_resolver: Rc<dyn ComputedStyleResolver> =
+            Rc::new(BrowserComputedStyleResolver {
+                resource_loader: Rc::clone(&self.network),
+                document_url: final_url.clone(),
+                media_context: Rc::clone(&style_media_context),
+                stylesheet_cache: RefCell::new(HashMap::new()),
+                cached_stylesheet_bytes: Cell::new(0),
+            });
+
+        let mut candidate = self
+            .engine
+            .parse_html_runtime_with_resource_loader_and_computed_style_resolver(
+                &response.body,
+                Some(final_url.as_str().to_owned()),
+                loader,
+                computed_style_resolver,
+            )?;
 
         // Execute initial parser scripts before replacing the active document.
         // Failed candidate navigation therefore leaves the previous page intact.
@@ -1038,10 +1308,9 @@ impl KatzBrowserSession {
 
         let final_url = final_url.to_string();
         self.runtime = Some(candidate);
+        *self.computed_style_media_context.borrow_mut() = Some(style_media_context);
         self.current_url = Some(final_url.clone());
 
-        // A successful navigation starts fresh per-page budgets and failure
-        // state. Old asynchronous requests cannot charge the new page budget.
         self.page_generation = self.page_generation.saturating_add(1);
         *self.font_page_budget.borrow_mut() = FontPageBudget {
             generation: self.page_generation,
@@ -1052,6 +1321,8 @@ impl KatzBrowserSession {
             ..ImagePageBudget::default()
         };
         self.image_node_keys.borrow_mut().clear();
+        self.image_notified.borrow_mut().clear();
+        self.image_events_pending.borrow_mut().clear();
         self.failed_fonts.borrow_mut().clear();
         self.expired_font_faces.borrow_mut().clear();
         self.last_layout_request.borrow_mut().take();
@@ -1078,6 +1349,10 @@ impl KatzBrowserSession {
         &self,
         media_context: MediaContext,
     ) -> Result<(ComputedStyles, StylesheetLoadReport), BrowserError> {
+        if let Some(context) = self.computed_style_media_context.borrow().as_ref() {
+            context.set(media_context);
+        }
+
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
         let document = runtime.document();
 
@@ -1509,7 +1784,7 @@ impl KatzBrowserSession {
     ///
     /// Successful decodes are cached. If the active page has a previous layout,
     /// an updated layout is queued for retrieval through take_reflowed_layout().
-    pub fn process_async_image_completions(&self) -> ImageCompletionReport {
+    pub fn process_async_image_completions(&mut self) -> ImageCompletionReport {
         let mut report = ImageCompletionReport::default();
         let mut should_reflow = false;
 
@@ -1534,6 +1809,7 @@ impl KatzBrowserSession {
                         self.image_page_budget
                             .borrow_mut()
                             .cancel_download(completion.reserved_bytes);
+                        self.queue_image_lifecycle_event_for_key(&completion.key, "error", (0, 0));
                     }
 
                     report.failed += 1;
@@ -1551,6 +1827,7 @@ impl KatzBrowserSession {
                     .settle_download(completion.reserved_bytes, fetched.response.body.len());
 
                 if let Err(message) = settle_result {
+                    self.queue_image_lifecycle_event_for_key(&completion.key, "error", (0, 0));
                     report.failed += 1;
                     report.errors.push(message);
                     continue;
@@ -1570,6 +1847,9 @@ impl KatzBrowserSession {
                 && !media_type.eq_ignore_ascii_case("image/webp")
                 && !media_type.eq_ignore_ascii_case("image/svg+xml")
             {
+                if active_page {
+                    self.queue_image_lifecycle_event_for_key(&completion.key, "error", (0, 0));
+                }
                 report.failed += 1;
                 report.errors.push(format!(
                     "unsupported image Content-Type: {}",
@@ -1581,6 +1861,9 @@ impl KatzBrowserSession {
             let bitmap = match katz_image::decode_image(&fetched.response.body) {
                 Ok(bitmap) => bitmap,
                 Err(error) => {
+                    if active_page {
+                        self.queue_image_lifecycle_event_for_key(&completion.key, "error", (0, 0));
+                    }
                     report.failed += 1;
                     report
                         .errors
@@ -1595,15 +1878,20 @@ impl KatzBrowserSession {
                     .borrow_mut()
                     .charge_decoded(&completion.key, bitmap.rgba_bytes().len())
                 {
+                    self.queue_image_lifecycle_event_for_key(&completion.key, "error", (0, 0));
                     report.failed += 1;
                     report.errors.push(message);
                     continue;
                 }
             }
 
+            let dimensions = (bitmap.width(), bitmap.height());
             self.image_cache
                 .borrow_mut()
-                .insert(completion.key, Arc::new(bitmap));
+                .insert(completion.key.clone(), Arc::new(bitmap));
+            if active_page {
+                self.queue_image_lifecycle_event_for_key(&completion.key, "load", dimensions);
+            }
 
             report.loaded += 1;
 
@@ -1611,6 +1899,8 @@ impl KatzBrowserSession {
                 should_reflow = true;
             }
         }
+
+        self.dispatch_pending_image_events(&mut report);
 
         if should_reflow {
             match self.reflow_last_layout() {
@@ -2057,6 +2347,7 @@ impl KatzBrowserSession {
         options: LayoutOptions,
         media_context: MediaContext,
     ) -> Result<StyledLayout, BrowserError> {
+        let media_context = media_context_for_layout(media_context, options);
         let _ = self.process_async_font_completions_inner(false);
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
@@ -2105,6 +2396,7 @@ impl KatzBrowserSession {
         media_context: MediaContext,
         font: &FontFace,
     ) -> Result<(LayoutTree, StylesheetLoadReport), BrowserError> {
+        let media_context = media_context_for_layout(media_context, options);
         let _ = self.process_async_font_completions_inner(false);
         let (styles, mut report) = self.computed_styles_for_media(media_context)?;
         let runtime = self.runtime.as_ref().ok_or(BrowserError::NoDocument)?;
@@ -2179,6 +2471,21 @@ impl KatzBrowserSession {
             .as_mut()
             .map(KatzDomRuntime::process_async_script_completions)
             .unwrap_or_default()
+    }
+
+    /// Execute due JavaScript timers on the browser session's owner thread.
+    pub fn process_due_timers(&mut self) -> TimerExecutionReport {
+        self.runtime
+            .as_mut()
+            .map(KatzDomRuntime::process_due_timers)
+            .unwrap_or_default()
+    }
+
+    /// Return the next JavaScript timer deadline for event-loop scheduling.
+    pub fn next_timer_deadline(&self) -> Option<Instant> {
+        self.runtime
+            .as_ref()
+            .and_then(KatzDomRuntime::next_timer_deadline)
     }
 
     /// Take the report for dynamically inserted scripts since the prior call.
@@ -4728,6 +5035,232 @@ mod external_stylesheet_loading_tests {
     }
 
     #[test]
+    fn browser_fetches_decodes_and_exposes_detached_javascript_images() {
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 14, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 0, 66, 255, 1, 15, 249, 3, 253, 133, 17, 153, 118, 0, 0, 0, 0, 73, 69, 78, 68,
+            174, 66, 96, 130,
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 3 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><body><p>Detached image test</p></body></html>",
+                            ),
+                            "/tiny.png" => respond_bytes(&mut stream, "image/png", png),
+                            "/broken.png" => {
+                                respond(&mut stream, "text/plain; charset=utf-8", "not an image")
+                            }
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        // Both Image objects deliberately remain detached from the document.
+        session
+            .evaluate(
+                "window.imageLoadEvents = 0; \
+                 window.imageOnloadEvents = 0; \
+                 window.imageErrorEvents = 0; \
+                 window.imageOnerrorEvents = 0; \
+                 window.detachedImage = new Image(2, 1); \
+                 window.detachedImage.addEventListener('load', function() { \
+                     window.imageLoadEvents = window.imageLoadEvents + 1; \
+                 }); \
+                 window.detachedImage.onload = function() { \
+                     window.imageOnloadEvents = window.imageOnloadEvents + 1; \
+                 }; \
+                 window.failedImage = new Image(); \
+                 window.failedImage.addEventListener('error', function() { \
+                     window.imageErrorEvents = window.imageErrorEvents + 1; \
+                 }); \
+                 window.failedImage.onerror = function() { \
+                     window.imageOnerrorEvents = window.imageOnerrorEvents + 1; \
+                 }; \
+                 window.detachedImage.src = '/tiny.png'; \
+                 window.failedImage.src = '/broken.png';",
+            )
+            .unwrap();
+
+        let (image_node, failed_image_node) = {
+            let candidates = session
+                .runtime()
+                .unwrap()
+                .image_resource_candidates()
+                .expect("live detached images should be discoverable");
+
+            assert_eq!(candidates.len(), 2);
+
+            let loaded = candidates
+                .iter()
+                .find(|(_, src, _)| src == "/tiny.png")
+                .map(|(id, _, _)| *id)
+                .expect("successful image should be discovered");
+
+            let failed = candidates
+                .iter()
+                .find(|(_, src, _)| src == "/broken.png")
+                .map(|(id, _, _)| *id)
+                .expect("failing image should be discovered");
+
+            (loaded, failed)
+        };
+
+        assert_eq!(
+            session
+                .evaluate(
+                    "window.detachedImage.naturalWidth === 0 && \
+                     window.detachedImage.naturalHeight === 0 && \
+                     window.failedImage.naturalWidth === 0 && \
+                     window.failedImage.naturalHeight === 0",
+                )
+                .unwrap(),
+            JsValue::Boolean(true),
+        );
+
+        session
+            .layout(LayoutOptions::new(200.0))
+            .expect("page layout should schedule the detached images");
+
+        assert!(
+            session.images_for_render().is_empty(),
+            "images should not be exposed before their downloads complete"
+        );
+
+        // Wait for both independent requests; workers may finish in either order.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = 0;
+        let mut loaded = 0;
+        let mut failed = 0;
+        let mut errors = Vec::new();
+
+        while completed < 2 {
+            let next = session.process_async_image_completions();
+            completed += next.completed;
+            loaded += next.loaded;
+            failed += next.failed;
+            errors.extend(next.errors);
+
+            if completed < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for detached image completions"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        assert_eq!(completed, 2);
+        assert_eq!(loaded, 1);
+        assert_eq!(failed, 1);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("unsupported image Content-Type")),
+            "expected the invalid image response to be rejected: {errors:?}"
+        );
+
+        let images = session.images_for_render();
+        let bitmap = images
+            .get(&image_node.index())
+            .expect("decoded detached image should be exposed to rendering");
+
+        assert_eq!((bitmap.width(), bitmap.height()), (2, 1));
+        assert_eq!(bitmap.pixel_at(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(bitmap.pixel_at(1, 0), Some([0, 0, 255, 255]));
+        assert!(
+            !images.contains_key(&failed_image_node.index()),
+            "failed image must not be exposed as a decoded bitmap"
+        );
+
+        assert_eq!(
+            session
+                .evaluate(
+                    "window.detachedImage.naturalWidth === 2 && \
+                     window.detachedImage.naturalHeight === 1 && \
+                     window.failedImage.naturalWidth === 0 && \
+                     window.failedImage.naturalHeight === 0 && \
+                     window.imageLoadEvents === 1 && \
+                     window.imageOnloadEvents === 1 && \
+                     window.imageErrorEvents === 1 && \
+                     window.imageOnerrorEvents === 1",
+                )
+                .unwrap(),
+            JsValue::Boolean(true),
+            "intrinsic dimensions and both event-listener styles should be updated",
+        );
+
+        // A subsequent layout/cache hit and another completion poll must not
+        // dispatch duplicate lifecycle events.
+        session
+            .layout(LayoutOptions::new(200.0))
+            .expect("repeated layout should remain valid");
+
+        let repeated = session.process_async_image_completions();
+        assert_eq!(repeated.completed, 0);
+
+        assert_eq!(
+            session
+                .evaluate(
+                    "window.imageLoadEvents === 1 && \
+                     window.imageOnloadEvents === 1 && \
+                     window.imageErrorEvents === 1 && \
+                     window.imageOnerrorEvents === 1",
+                )
+                .unwrap(),
+            JsValue::Boolean(true),
+            "cached resources must not dispatch duplicate image events",
+        );
+
+        let requests = server
+            .join()
+            .expect("detached image test HTTP server panicked");
+        assert_eq!(requests.len(), 3);
+        assert!(requests.contains(&"/index.html".to_owned()));
+        assert!(requests.contains(&"/tiny.png".to_owned()));
+        assert!(requests.contains(&"/broken.png".to_owned()));
+    }
+
+    #[test]
     fn browser_fetches_decodes_and_exposes_images_for_rendering() {
         // A valid 2x1 RGBA PNG: one opaque red pixel followed by one opaque blue pixel.
         let png: &[u8] = &[
@@ -4927,6 +5460,118 @@ mod external_stylesheet_loading_tests {
 
         assert_eq!(computed.display(), Some("block"));
         assert_eq!(computed.visibility(), "hidden");
+    }
+
+    #[test]
+    fn computed_style_resolves_external_css_during_parser_execution_and_refreshes_dom_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut requests = Vec::new();
+
+            while requests.len() < 3 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let request_path = request
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+
+                        match request_path.as_str() {
+                            "/index.html" => respond(
+                                &mut stream,
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html>
+                                <html><head>
+                                    <link rel="stylesheet" href="/theme.css">
+                                </head><body>
+                                    <p id="target">Computed style test</p>
+                                    <script>
+                                        var target = document.getElementById("target");
+                                        target.setAttribute(
+                                            "data-parser-color",
+                                            getComputedStyle(target).color
+                                        );
+                                    </script>
+                                </body></html>"#,
+                            ),
+                            "/theme.css" => respond(
+                                &mut stream,
+                                "text/css; charset=utf-8",
+                                "#target { color: red; background-color: blue; } @media (min-width: 700px) { #target { background-color: red; } }",
+                            ),
+                            _ => respond(
+                                &mut stream,
+                                "text/plain; charset=utf-8",
+                                "unexpected request",
+                            ),
+                        }
+
+                        requests.push(request_path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("Test HTTP server failed: {error}"),
+                }
+            }
+
+            requests
+        });
+
+        let mut session = KatzBrowserSession::new().unwrap();
+        session
+            .navigate(&format!("http://{address}/index.html"))
+            .unwrap();
+
+        let parser_color = session
+            .evaluate(r#"document.getElementById("target").getAttribute("data-parser-color")"#)
+            .unwrap();
+
+        assert_eq!(parser_color, JsValue::String("red".to_owned()));
+
+        let initial_style = session
+            .evaluate(r#"getComputedStyle(document.getElementById("target")).backgroundColor"#)
+            .unwrap();
+
+        assert_eq!(initial_style, JsValue::String("blue".to_owned()));
+
+        session
+            .layout(LayoutOptions::new(800.0))
+            .expect("layout should publish the current CSS viewport width");
+
+        let responsive_background = session
+            .evaluate(r#"getComputedStyle(document.getElementById("target")).backgroundColor"#)
+            .unwrap();
+        assert_eq!(responsive_background, JsValue::String("red".to_owned()));
+
+        let updated_style = session
+            .evaluate(
+                r#"
+                var target = document.getElementById("target");
+                target.style.color = "green";
+                getComputedStyle(target).getPropertyValue("color");
+                "#,
+            )
+            .unwrap();
+
+        assert_eq!(updated_style, JsValue::String("green".to_owned()));
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![
+                "/index.html".to_owned(),
+                "/theme.css".to_owned(),
+                "/theme.css".to_owned(),
+            ],
+            "parser-time computed style reuses its cached sheet; explicit layout fetches its style snapshot"
+        );
     }
 
     #[test]
@@ -5474,7 +6119,7 @@ mod external_stylesheet_loading_tests {
                             "/layout.css" => respond(
                                 &mut stream,
                                 "text/css; charset=utf-8",
-                                "#container { width: 200px; margin: 5px; padding: 10px; border-width: 2px; } #paragraph { height: 30px; }",
+                                "#container { width: 200px; margin: 5px; padding: 10px; border-width: 2px; } #paragraph { height: 30px; margin-bottom: 0; }",
                             ),
                             _ => respond(
                                 &mut stream,
@@ -5565,7 +6210,7 @@ mod external_stylesheet_loading_tests {
                             "/inline.css" => respond(
                                 &mut stream,
                                 "text/css; charset=utf-8",
-                                "#container { max-width: 240px; margin: 0 auto; } #preserved { white-space: pre; }",
+                                "#container { max-width: 240px; margin: 0 auto; } #line { margin-bottom: 0; } #preserved { white-space: pre; }",
                             ),
                             _ => respond(
                                 &mut stream,
@@ -5819,7 +6464,7 @@ mod external_stylesheet_loading_tests {
                             "/inline.css" => respond(
                                 &mut stream,
                                 "text/css; charset=utf-8",
-                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; } #raised { vertical-align: super; } #leading { line-height: 1.5; }",
+                                "#decorated { margin: 0 3px; padding: 2px 4px; border-width: 1px; } #raised { vertical-align: super; } #leading { line-height: 1.5; } #paragraph { margin-bottom: 0; }",
                             ),
                             _ => respond(
                                 &mut stream,
@@ -5991,5 +6636,106 @@ mod link_destination_tests {
                 "link '{id}' must not be activated"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod image_cache_key_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn image_cache_key_separates_cors_and_credentials_policies() {
+        let make_key = |mode, credentials_mode| {
+            image_cache_key(
+                "https://page.example".to_owned(),
+                "https://cdn.example/image.png".to_owned(),
+                ScriptResourceFetchOptions {
+                    mode,
+                    credentials_mode,
+                },
+            )
+        };
+
+        let no_cors = make_key(
+            ScriptResourceRequestMode::NoCors,
+            ScriptResourceCredentialsMode::SameOrigin,
+        );
+        let cors_anonymous = make_key(
+            ScriptResourceRequestMode::Cors,
+            ScriptResourceCredentialsMode::SameOrigin,
+        );
+        let cors_with_credentials = make_key(
+            ScriptResourceRequestMode::Cors,
+            ScriptResourceCredentialsMode::Include,
+        );
+
+        assert_ne!(no_cors, cors_anonymous);
+        assert_ne!(cors_anonymous, cors_with_credentials);
+        assert_eq!(
+            cors_anonymous,
+            make_key(
+                ScriptResourceRequestMode::Cors,
+                ScriptResourceCredentialsMode::SameOrigin,
+            )
+        );
+
+        let keys: HashSet<_> = [no_cors, cors_anonymous, cors_with_credentials]
+            .into_iter()
+            .collect();
+        assert_eq!(keys.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod browser_stylesheet_budget_tests {
+    use super::{
+        MAX_CACHED_COMPUTED_STYLESHEET_BYTES, MAX_CACHED_COMPUTED_STYLESHEETS,
+        computed_stylesheet_cache_fits, media_context_for_layout,
+    };
+    use katz_css::{MediaContext, MediaType};
+    use katz_layout::LayoutOptions;
+
+    #[test]
+    fn stylesheet_cache_obeys_entry_and_aggregate_byte_limits() {
+        assert!(computed_stylesheet_cache_fits(0, 0, 1024));
+        assert!(computed_stylesheet_cache_fits(
+            MAX_CACHED_COMPUTED_STYLESHEETS - 1,
+            MAX_CACHED_COMPUTED_STYLESHEET_BYTES - 1,
+            1,
+        ));
+        assert!(!computed_stylesheet_cache_fits(
+            MAX_CACHED_COMPUTED_STYLESHEETS,
+            0,
+            1,
+        ));
+        assert!(!computed_stylesheet_cache_fits(
+            0,
+            MAX_CACHED_COMPUTED_STYLESHEET_BYTES,
+            1,
+        ));
+        assert!(!computed_stylesheet_cache_fits(0, usize::MAX, 1));
+    }
+
+    #[test]
+    fn layout_viewport_width_fills_an_unspecified_media_context() {
+        let context = media_context_for_layout(MediaContext::default(), LayoutOptions::new(800.9));
+
+        assert_eq!(context.media_type, MediaType::Screen);
+        assert_eq!(context.viewport_width_px, Some(800));
+    }
+
+    #[test]
+    fn explicit_media_viewport_width_is_preserved() {
+        let context = media_context_for_layout(
+            MediaContext {
+                media_type: MediaType::Print,
+                viewport_width_px: Some(640),
+            },
+            LayoutOptions::new(1280.0),
+        );
+
+        assert_eq!(context.media_type, MediaType::Print);
+        assert_eq!(context.viewport_width_px, Some(640));
     }
 }

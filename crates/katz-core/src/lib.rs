@@ -432,7 +432,7 @@ pub struct ScriptResourceRequest {
 }
 
 /// Fetch mode required for an external script resource.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ScriptResourceRequestMode {
     /// Fetch without CORS response sharing.
     NoCors,
@@ -441,7 +441,7 @@ pub enum ScriptResourceRequestMode {
 }
 
 /// Credentials policy for an external script resource.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ScriptResourceCredentialsMode {
     /// Send credentials only for same-origin requests.
     SameOrigin,
