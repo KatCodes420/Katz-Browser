@@ -39,6 +39,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -206,6 +207,69 @@ pub struct BinaryResourceFetchResponse {
     pub cors_validated: bool,
 }
 
+/// Browser-owned document and subresource transport.
+///
+/// Renderer sessions depend on this interface rather than a concrete HTTP
+/// client. Implementations must enforce their own request and response limits.
+pub trait BrowserResourceLoader: ScriptResourceLoader {
+    fn load_document(&self, url: &Url) -> Result<ScriptResourceResponse, ScriptResourceError>;
+
+    fn load_binary_resource(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+    ) -> Result<BinaryResourceFetchResponse, ScriptResourceError>;
+
+    fn start_load_binary_resource(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+        completion: Box<
+            dyn FnOnce(Result<BinaryResourceFetchResponse, ScriptResourceError>) + Send + 'static,
+        >,
+    ) -> Result<(), ScriptResourceError>;
+}
+
+const RESOURCE_REQUEST_ACTIVE: u8 = 0;
+const RESOURCE_REQUEST_CANCELLED: u8 = 1;
+const RESOURCE_REQUEST_COMPLETED: u8 = 2;
+
+/// Outcome of an asynchronously loaded binary resource.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BinaryResourceLoadOutcome {
+    Completed(Result<BinaryResourceFetchResponse, ScriptResourceError>),
+    Cancelled,
+}
+
+/// Handle used to request cancellation of one binary resource load.
+#[derive(Clone, Debug)]
+pub struct BinaryResourceRequestHandle {
+    state: Arc<AtomicU8>,
+}
+
+impl BinaryResourceRequestHandle {
+    /// Request cancellation.
+    ///
+    /// Returns true if this call changed the request from active to cancelled.
+    /// Returns false if cancellation was already requested or completion won.
+    /// Active blocking HTTP operations may take time to observe cancellation.
+    pub fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(
+                RESOURCE_REQUEST_ACTIVE,
+                RESOURCE_REQUEST_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Check whether cancellation won the request lifecycle transition.
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == RESOURCE_REQUEST_CANCELLED
+    }
+}
+
 #[derive(Clone)]
 pub struct KatzNetworkLoader {
     client: Client,
@@ -257,6 +321,17 @@ fn decode_html_document(bytes: &[u8], content_type: &str) -> String {
 
     let (decoded, _had_errors) = encoding.decode_with_bom_removal(bytes);
     decoded.into_owned()
+}
+
+fn check_resource_cancellation(cancellation: Option<&AtomicU8>) -> Result<(), ScriptResourceError> {
+    if cancellation.is_some_and(|state| state.load(Ordering::Acquire) == RESOURCE_REQUEST_CANCELLED)
+    {
+        return Err(ScriptResourceError::Failed(
+            "Resource request cancelled".to_owned(),
+        ));
+    }
+
+    Ok(())
 }
 
 impl KatzNetworkLoader {
@@ -339,6 +414,57 @@ impl KatzNetworkLoader {
             let result = run_worker_request(|| loader.fetch_binary(&request, &options));
             completion(result);
         }))
+    }
+
+    /// Start a binary resource load that can be cancelled by its caller.
+    ///
+    /// Queued jobs check cancellation before starting. Active jobs report
+    /// cancellation after their current blocking operation returns; additional
+    /// cancellation checkpoints are applied during redirects and body reads.
+    pub fn start_load_binary_resource_cancellable(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+        completion: Box<dyn FnOnce(BinaryResourceLoadOutcome) + Send + 'static>,
+    ) -> Result<BinaryResourceRequestHandle, ScriptResourceError> {
+        let state = Arc::new(AtomicU8::new(RESOURCE_REQUEST_ACTIVE));
+        let job_state = Arc::clone(&state);
+        let handle = BinaryResourceRequestHandle { state };
+
+        let loader = self.clone();
+        let request = request.clone();
+        let options = *options;
+
+        self.workers.submit(Box::new(move || {
+            if job_state.load(Ordering::Acquire) == RESOURCE_REQUEST_CANCELLED {
+                completion(BinaryResourceLoadOutcome::Cancelled);
+                return;
+            }
+
+            let result = run_worker_request(|| {
+                loader.fetch_binary_with_cancellation(&request, &options, Some(job_state.as_ref()))
+            });
+
+            // Cancellation and completion compete for one terminal transition.
+            // If cancellation wins, never deliver a possibly partial result.
+            let outcome = if job_state
+                .compare_exchange(
+                    RESOURCE_REQUEST_ACTIVE,
+                    RESOURCE_REQUEST_COMPLETED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                BinaryResourceLoadOutcome::Completed(result)
+            } else {
+                BinaryResourceLoadOutcome::Cancelled
+            };
+
+            completion(outcome);
+        }))?;
+
+        Ok(handle)
     }
 
     /// Create a loader with a caller-selected timeout and default worker limits.
@@ -449,6 +575,16 @@ impl KatzNetworkLoader {
         request: &ScriptResourceRequest,
         options: &ScriptResourceFetchOptions,
     ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
+        self.fetch_binary_with_cancellation(request, options, None)
+    }
+
+    fn fetch_binary_with_cancellation(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+        cancellation: Option<&AtomicU8>,
+    ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
+        check_resource_cancellation(cancellation)?;
         validate_serialized_origin(&request.origin)?;
 
         let mut current = resolve_request_url(request)?;
@@ -460,6 +596,7 @@ impl KatzNetworkLoader {
         let mut redirect_tainted = false;
 
         loop {
+            check_resource_cancellation(cancellation)?;
             validate_http_url(&current)?;
 
             let same_origin = is_same_origin(&current, &request.origin);
@@ -502,6 +639,7 @@ impl KatzNetworkLoader {
                 ScriptResourceError::Failed(format!("HTTP request failed: {error}"))
             })?;
 
+            check_resource_cancellation(cancellation)?;
             let status = response.status();
 
             // Process response cookies before surfacing a CORS failure.
@@ -562,7 +700,13 @@ impl KatzNetworkLoader {
                 }
             }
 
-            return self.finish_response(response, &current, request.max_bytes, cors_tainted);
+            return self.finish_response(
+                response,
+                &current,
+                request.max_bytes,
+                cors_tainted,
+                cancellation,
+            );
         }
     }
 
@@ -572,7 +716,9 @@ impl KatzNetworkLoader {
         final_url: &Url,
         max_bytes: usize,
         cors_validated: bool,
+        cancellation: Option<&AtomicU8>,
     ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
+        check_resource_cancellation(cancellation)?;
         let status = response.status();
         if !status.is_success() {
             return Err(ScriptResourceError::Failed(format!(
@@ -603,18 +749,29 @@ impl KatzNetworkLoader {
             .unwrap_or_default();
 
         // Read at most max_bytes + 1 to detect oversized bodies without
-        // buffering an unbounded response.
+        // buffering an unbounded response. Check cancellation between reads.
         let read_limit = max_bytes_u64.saturating_add(1);
         let mut body_bytes = Vec::new();
         let mut limited_response = response.take(read_limit);
+        let mut buffer = [0u8; 8 * 1024];
 
-        limited_response
-            .read_to_end(&mut body_bytes)
-            .map_err(|error| {
+        loop {
+            check_resource_cancellation(cancellation)?;
+
+            let count = limited_response.read(&mut buffer).map_err(|error| {
                 ScriptResourceError::Failed(format!(
                     "Could not read the HTTP response body: {error}"
                 ))
             })?;
+
+            if count == 0 {
+                break;
+            }
+
+            body_bytes.extend_from_slice(&buffer[..count]);
+        }
+
+        check_resource_cancellation(cancellation)?;
 
         if body_bytes.len() > max_bytes {
             return Err(ScriptResourceError::TooLarge { limit: max_bytes });
@@ -680,6 +837,31 @@ impl ScriptResourceLoader for KatzNetworkLoader {
             let result = run_worker_request(|| loader.fetch(&request, &options));
             completion(result);
         }))
+    }
+}
+
+impl BrowserResourceLoader for KatzNetworkLoader {
+    fn load_document(&self, url: &Url) -> Result<ScriptResourceResponse, ScriptResourceError> {
+        KatzNetworkLoader::load_document(self, url)
+    }
+
+    fn load_binary_resource(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+    ) -> Result<BinaryResourceFetchResponse, ScriptResourceError> {
+        KatzNetworkLoader::load_binary_resource(self, request, options)
+    }
+
+    fn start_load_binary_resource(
+        &self,
+        request: &ScriptResourceRequest,
+        options: &ScriptResourceFetchOptions,
+        completion: Box<
+            dyn FnOnce(Result<BinaryResourceFetchResponse, ScriptResourceError>) + Send + 'static,
+        >,
+    ) -> Result<(), ScriptResourceError> {
+        KatzNetworkLoader::start_load_binary_resource(self, request, options, completion)
     }
 }
 
@@ -989,13 +1171,25 @@ mod tests {
                     .unwrap();
 
                 let request = read_request_headers(&mut stream);
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_owned();
+                let Some(request_line) = request.lines().find(|line| !line.trim().is_empty())
+                else {
+                    // Ignore connections that close or time out before sending
+                    // a complete HTTP request. They are not script requests.
+                    continue;
+                };
 
+                let mut parts = request_line.split_whitespace();
+                let (Some(method), Some(path), Some(version)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+
+                if method != "GET" || !version.starts_with("HTTP/") {
+                    continue;
+                }
+
+                let path = path.to_owned();
                 server_paths.lock().unwrap().push(path.clone());
 
                 let async_started_tx = async_started_tx.clone();
@@ -2054,5 +2248,162 @@ mod tests {
 
         assert!(matches!(result, Err(ScriptResourceError::Blocked(_))));
         assert_eq!(count.load(Ordering::SeqCst), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn queued_binary_resource_can_be_cancelled_before_fetch_starts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/resource.bin")).unwrap();
+
+        let (request_seen_tx, request_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request_headers(&mut stream);
+            request_seen_tx.send(()).unwrap();
+
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            stream.write_all(response).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let loader = KatzNetworkLoader::with_worker_limits(1, 1).unwrap();
+        let request = test_request(&url, &url.origin().ascii_serialization(), 1024);
+        let options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+
+        let (first_tx, first_rx) = mpsc::channel();
+        let first_handle = loader
+            .start_load_binary_resource_cancellable(
+                &request,
+                &options,
+                Box::new(move |outcome| {
+                    let _ = first_tx.send(outcome);
+                }),
+            )
+            .unwrap();
+
+        request_seen_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first request did not occupy the worker");
+
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let queued_handle = loader
+            .start_load_binary_resource_cancellable(
+                &request,
+                &options,
+                Box::new(move |outcome| {
+                    let _ = queued_tx.send(outcome);
+                }),
+            )
+            .expect("second request should fit in the bounded queue");
+
+        assert!(queued_handle.cancel());
+        assert!(!queued_handle.cancel(), "cancellation must be one-shot");
+        assert!(queued_handle.is_cancelled());
+
+        release_tx.send(()).unwrap();
+
+        let first = first_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first request did not complete");
+
+        match first {
+            BinaryResourceLoadOutcome::Completed(Ok(response)) => {
+                assert_eq!(response.response.body, b"ok");
+            }
+            other => panic!("first request should complete successfully: {other:?}"),
+        }
+
+        assert!(
+            !first_handle.cancel(),
+            "a completed request must not be retroactively cancelled"
+        );
+        assert!(
+            !first_handle.is_cancelled(),
+            "completed request must remain in the completed state"
+        );
+
+        let queued = queued_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancelled queued request did not report cancellation");
+
+        assert_eq!(queued, BinaryResourceLoadOutcome::Cancelled);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn active_binary_resource_can_be_cancelled_during_body_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{address}/stream.bin")).unwrap();
+
+        let (prefix_sent_tx, prefix_sent_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request_headers(&mut stream);
+
+            let total_bytes = 16 * 1024;
+            let prefix = vec![b'a'; 8 * 1024];
+            let remainder = vec![b'b'; 8 * 1024];
+
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_bytes}\r\nConnection: close\r\n\r\n"
+            );
+
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(&prefix).unwrap();
+            stream.flush().unwrap();
+            prefix_sent_tx.send(()).unwrap();
+
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // The client may already have closed the connection after
+            // observing cancellation.
+            let _ = stream.write_all(&remainder);
+            let _ = stream.flush();
+        });
+
+        let loader = KatzNetworkLoader::with_worker_limits(1, 1).unwrap();
+        let request = test_request(&url, &url.origin().ascii_serialization(), 32 * 1024);
+        let options = ScriptResourceFetchOptions {
+            mode: ScriptResourceRequestMode::NoCors,
+            credentials_mode: ScriptResourceCredentialsMode::Include,
+        };
+
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let handle = loader
+            .start_load_binary_resource_cancellable(
+                &request,
+                &options,
+                Box::new(move |outcome| {
+                    let _ = completion_tx.send(outcome);
+                }),
+            )
+            .unwrap();
+
+        prefix_sent_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server did not send the first response-body portion");
+
+        assert!(handle.cancel());
+        assert!(!handle.cancel(), "cancellation must be one-shot");
+        assert!(handle.is_cancelled());
+        release_tx.send(()).unwrap();
+
+        let outcome = completion_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancelled active request did not complete");
+
+        assert_eq!(outcome, BinaryResourceLoadOutcome::Cancelled);
+        server.join().unwrap();
     }
 }

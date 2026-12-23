@@ -16,6 +16,9 @@ members = [
     "crates/katz-gui-android",
     "crates/katz-gui-ios",
     "crates/katz-media",
+    "crates/katz-ipc",
+    "crates/katz-broker",
+    "crates/katz-sandbox",
 ]
 
 [workspace.package]

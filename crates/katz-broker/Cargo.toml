@@ -1,0 +1,15 @@
+[package]
+name = "katz-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+katz-core = { path = "../katz-core" }
+katz-ipc = { path = "../katz-ipc" }
+katz-net = { path = "../katz-net" }
+getrandom = "0.4"
+url = "2.5"
+
+[lints]
+workspace = true
