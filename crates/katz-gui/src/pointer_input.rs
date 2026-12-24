@@ -6,7 +6,7 @@ use winit::event::TouchPhase;
 
 use super::host_input::mouse_event_data;
 use super::host_scroll::{TouchEndOutcome, TouchStartOutcome};
-use super::toolbar::{TOOLBAR_HEIGHT, toolbar_geometry};
+use super::toolbar::{TOOLBAR_HEIGHT, tab_strip_geometry, toolbar_geometry};
 
 impl super::KatzGui {
     pub(super) fn handle_toolbar_press(&mut self, x: f64, y: f64) -> bool {
@@ -14,7 +14,24 @@ impl super::KatzGui {
             return false;
         }
 
-        let geometry = toolbar_geometry(self.viewport_width().round().max(0.0) as u32);
+        let width = self.viewport_width().round().max(0.0) as u32;
+        let strip = tab_strip_geometry(width, self.tabs.len());
+
+        for (index, rect) in strip.tabs.iter().enumerate() {
+            if rect.contains(x, y) {
+                self.activate_tab_at_index(index);
+                self.request_redraw();
+                return true;
+            }
+        }
+
+        if strip.add.contains(x, y) {
+            self.create_new_tab();
+            self.request_redraw();
+            return true;
+        }
+
+        let geometry = toolbar_geometry(width);
 
         if geometry.back.contains(x, y) {
             self.blur_address();
@@ -38,8 +55,8 @@ impl super::KatzGui {
     }
 
     fn restore_touch_video_play_button(&mut self) {
-        if let Some((node_index, was_paused)) = self.touch_video_play_button.take() {
-            if let Some(playback) = self.html_video_players.get_mut(&node_index) {
+        if let Some((node_index, was_paused)) = self.active_tab.touch_video_play_button.take() {
+            if let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) {
                 playback.restore_paused_state(was_paused, Instant::now());
             }
         }
@@ -61,7 +78,7 @@ impl super::KatzGui {
     fn begin_renderer_touch_drag(&mut self, x: f64, y: f64) {
         self.mouse_buttons &= !1;
         self.restore_touch_video_play_button();
-        self.renderer_touch_drag_active = true;
+        self.active_tab.renderer_touch_drag_active = true;
 
         let modifiers = self.renderer_input_modifiers();
         self.send_renderer_input(move |document_context_id| {
@@ -93,9 +110,9 @@ impl super::KatzGui {
             self.modifiers,
         );
 
-        let had_renderer_drag = self.renderer_touch_drag_active;
+        let had_renderer_drag = self.active_tab.renderer_touch_drag_active;
 
-        if self.renderer_state.is_enabled() {
+        if self.active_tab.renderer_state.is_enabled() {
             if (had_primary_press || had_renderer_drag)
                 && mouse.client_x.is_finite()
                 && mouse.client_y.is_finite()
@@ -114,25 +131,26 @@ impl super::KatzGui {
             }
         } else if had_primary_press {
             if let Err(error) = self
+                .active_tab
                 .input_dispatcher
-                .dispatch_cancelled_mouse_press(&mut self.session, mouse)
+                .dispatch_cancelled_mouse_press(&mut self.active_tab.session, mouse)
             {
                 eprintln!("Could not cancel touch-generated page press: {error}");
             }
         }
 
-        self.renderer_touch_drag_active = false;
-        self.input_dispatcher.cancel_mouse_press();
+        self.active_tab.renderer_touch_drag_active = false;
+        self.active_tab.input_dispatcher.cancel_mouse_press();
         self.request_redraw();
     }
 
     fn cancel_touch_compatibility_press(&mut self, x: f64, y: f64) {
-        self.dragging_scrollbar = None;
+        self.active_tab.dragging_scrollbar = None;
 
         // A local timeline drag pauses playback while previewing. Discard
         // the preview and restore the original playback state on cancellation.
-        if let Some((node_index, was_playing)) = self.dragging_video_timeline.take() {
-            if let Some(playback) = self.html_video_players.get_mut(&node_index) {
+        if let Some((node_index, was_playing)) = self.active_tab.dragging_video_timeline.take() {
+            if let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) {
                 playback.scrub_preview_seconds = None;
 
                 if was_playing && playback.is_paused() {
@@ -142,11 +160,11 @@ impl super::KatzGui {
         }
 
         self.cancel_touch_pointer_press(x, y);
-        self.touch_input.clear_gesture();
+        self.active_tab.touch_input.clear_gesture();
     }
 
     pub(super) fn handle_mouse_press(&mut self, x: f64, y: f64, mouse: MouseEventData) {
-        self.input_dispatcher.cancel_mouse_press();
+        self.active_tab.input_dispatcher.cancel_mouse_press();
 
         if self.handle_toolbar_press(x, y) {
             return;
@@ -155,12 +173,13 @@ impl super::KatzGui {
         self.blur_address();
 
         if let Some(node_index) = self.html_video_control_at_pointer(x, y) {
-            self.touch_video_play_button = None;
+            self.active_tab.touch_video_play_button = None;
 
-            let from_touch = self.touch_input.has_gesture();
-            if let Some(playback) = self.html_video_players.get_mut(&node_index) {
+            let from_touch = self.active_tab.touch_input.has_gesture();
+            if let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) {
                 if from_touch {
-                    self.touch_video_play_button = Some((node_index, playback.is_paused()));
+                    self.active_tab.touch_video_play_button =
+                        Some((node_index, playback.is_paused()));
                 }
                 playback.toggle_play_pause(Instant::now());
             }
@@ -176,7 +195,7 @@ impl super::KatzGui {
             return;
         }
 
-        if self.renderer_state.is_enabled() {
+        if self.active_tab.renderer_state.is_enabled() {
             if y >= TOOLBAR_HEIGHT as f64 {
                 let modifiers = self.renderer_input_modifiers();
                 self.send_renderer_input(move |document_context_id| {
@@ -198,39 +217,47 @@ impl super::KatzGui {
             return;
         }
 
-        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
+        let Some((layout, styles)) = self
+            .active_tab
+            .layout
+            .as_ref()
+            .zip(self.active_tab.styles.as_ref())
+        else {
             return;
         };
 
-        if let Err(error) =
-            self.input_dispatcher
-                .mouse_button(&mut self.session, styles, layout, true, mouse)
-        {
+        if let Err(error) = self.active_tab.input_dispatcher.mouse_button(
+            &mut self.active_tab.session,
+            styles,
+            layout,
+            true,
+            mouse,
+        ) {
             eprintln!("Could not dispatch page mousedown: {error}");
             return;
         }
 
         // The dispatcher already performed the DOM focus transition.
         // This updates IME/text-edit state and reveals the focused control.
-        if self.input_dispatcher.last_mouse_down_allowed {
+        if self.active_tab.input_dispatcher.last_mouse_down_allowed {
             self.focus_at_pointer(x, y);
         }
     }
 
     pub(super) fn handle_mouse_release(&mut self, x: f64, _y: f64, mouse: MouseEventData) {
-        if self.dragging_video_timeline.is_some() {
+        if self.active_tab.dragging_video_timeline.is_some() {
             self.finish_html_video_timeline_drag(x);
-            self.input_dispatcher.cancel_mouse_press();
+            self.active_tab.input_dispatcher.cancel_mouse_press();
             return;
         }
 
         // A scrollbar press/release is not a document click.
-        if self.dragging_scrollbar.take().is_some() {
-            self.input_dispatcher.cancel_mouse_press();
+        if self.active_tab.dragging_scrollbar.take().is_some() {
+            self.active_tab.input_dispatcher.cancel_mouse_press();
             return;
         }
 
-        if self.renderer_state.is_enabled() {
+        if self.active_tab.renderer_state.is_enabled() {
             let modifiers = self.renderer_input_modifiers();
             self.send_renderer_input(move |document_context_id| {
                 IpcMessageKind::BrowserMouseButton {
@@ -246,15 +273,23 @@ impl super::KatzGui {
             return;
         }
 
-        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
-            self.input_dispatcher.cancel_mouse_press();
+        let Some((layout, styles)) = self
+            .active_tab
+            .layout
+            .as_ref()
+            .zip(self.active_tab.styles.as_ref())
+        else {
+            self.active_tab.input_dispatcher.cancel_mouse_press();
             return;
         };
 
-        match self
-            .input_dispatcher
-            .mouse_button(&mut self.session, styles, layout, false, mouse)
-        {
+        match self.active_tab.input_dispatcher.mouse_button(
+            &mut self.active_tab.session,
+            styles,
+            layout,
+            false,
+            mouse,
+        ) {
             Ok(Some(destination)) => self.navigate_to(&destination),
             Ok(None) => {}
             Err(error) => eprintln!("Could not complete page mouse click: {error}"),
@@ -264,7 +299,7 @@ impl super::KatzGui {
     pub(super) fn handle_touch_event(&mut self, finger_id: u64, phase: TouchPhase, x: f64, y: f64) {
         match phase {
             TouchPhase::Started => {
-                match self.touch_input.start(finger_id, x, y) {
+                match self.active_tab.touch_input.start(finger_id, x, y) {
                     TouchStartOutcome::Ignored | TouchStartOutcome::Suppressed => return,
                     TouchStartOutcome::CancelPress { cancel_x, cancel_y } => {
                         self.cursor_position = Some((x, y));
@@ -291,7 +326,7 @@ impl super::KatzGui {
             }
 
             TouchPhase::Moved => {
-                let Some(movement) = self.touch_input.move_to(finger_id, x, y) else {
+                let Some(movement) = self.active_tab.touch_input.move_to(finger_id, x, y) else {
                     return;
                 };
 
@@ -301,7 +336,7 @@ impl super::KatzGui {
                     return;
                 }
 
-                if let Some((node_index, _)) = self.dragging_video_timeline {
+                if let Some((node_index, _)) = self.active_tab.dragging_video_timeline {
                     if movement.delta.is_some() {
                         self.update_html_video_timeline_preview(node_index, x);
                         self.request_redraw();
@@ -310,10 +345,10 @@ impl super::KatzGui {
                 }
 
                 if let Some((delta_x, delta_y)) = movement.delta {
-                    if self.dragging_scrollbar.is_some() {
+                    if self.active_tab.dragging_scrollbar.is_some() {
                         self.update_scrollbar_drag(x, y - TOOLBAR_HEIGHT as f64);
-                    } else if self.renderer_state.is_enabled() {
-                        if self.renderer_touch_drag_active {
+                    } else if self.active_tab.renderer_state.is_enabled() {
+                        if self.active_tab.renderer_touch_drag_active {
                             self.send_renderer_touch_pointer_move(x, y);
                         } else if self.mouse_buttons & 1 != 0 {
                             self.begin_renderer_touch_drag(x, y);
@@ -331,7 +366,7 @@ impl super::KatzGui {
             }
 
             TouchPhase::Ended => {
-                let gesture = match self.touch_input.end(finger_id) {
+                let gesture = match self.active_tab.touch_input.end(finger_id) {
                     TouchEndOutcome::Ignored | TouchEndOutcome::Suppressed => return,
                     TouchEndOutcome::Completed(gesture) => gesture,
                 };
@@ -349,9 +384,9 @@ impl super::KatzGui {
 
                 // Keep a video-button toggle for a completed tap. A
                 // cancelled gesture restores it before reaching this point.
-                self.touch_video_play_button = None;
+                self.active_tab.touch_video_play_button = None;
 
-                if self.renderer_touch_drag_active {
+                if self.active_tab.renderer_touch_drag_active {
                     self.send_renderer_input(move |document_context_id| {
                         IpcMessageKind::BrowserTouchDragEnd {
                             document_context_id,
@@ -359,13 +394,13 @@ impl super::KatzGui {
                             client_y: y - TOOLBAR_HEIGHT as f64,
                         }
                     });
-                    self.renderer_touch_drag_active = false;
+                    self.active_tab.renderer_touch_drag_active = false;
                     return;
                 }
 
                 if gesture.dragging
-                    && self.dragging_scrollbar.is_none()
-                    && self.dragging_video_timeline.is_none()
+                    && self.active_tab.dragging_scrollbar.is_none()
+                    && self.active_tab.dragging_video_timeline.is_none()
                 {
                     // The original content press was cancelled at threshold.
                 } else {
@@ -376,7 +411,7 @@ impl super::KatzGui {
             }
 
             TouchPhase::Cancelled => {
-                if let Some((cancel_x, cancel_y)) = self.touch_input.cancel(finger_id) {
+                if let Some((cancel_x, cancel_y)) = self.active_tab.touch_input.cancel(finger_id) {
                     self.cancel_touch_compatibility_press(cancel_x, cancel_y);
                 }
             }

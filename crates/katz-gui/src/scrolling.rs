@@ -34,21 +34,26 @@ impl super::KatzGui {
     }
 
     fn max_scroll(&self) -> f32 {
-        self.layout
+        self.active_tab
+            .layout
             .as_ref()
             .map(|layout| (layout.document_height - self.viewport_height()).max(0.0))
             .unwrap_or(0.0)
     }
 
     pub(super) fn clamp_scroll(&mut self) {
-        self.input_dispatcher.page_scroll_y = self
+        self.active_tab.input_dispatcher.page_scroll_y = self
+            .active_tab
             .input_dispatcher
             .page_scroll_y
             .clamp(0.0, self.max_scroll());
     }
 
     pub(super) fn clamp_nested_scroll(&mut self) {
-        let limits = match (self.layout.as_ref(), self.styles.as_ref()) {
+        let limits = match (
+            self.active_tab.layout.as_ref(),
+            self.active_tab.styles.as_ref(),
+        ) {
             (Some(layout), Some(styles)) => layout
                 .scroll_containers(styles)
                 .into_iter()
@@ -60,12 +65,13 @@ impl super::KatzGui {
                 })
                 .collect::<HashMap<_, _>>(),
             _ => {
-                self.input_dispatcher.scroll_offsets.clear();
+                self.active_tab.input_dispatcher.scroll_offsets.clear();
                 return;
             }
         };
 
-        self.input_dispatcher
+        self.active_tab
+            .input_dispatcher
             .scroll_offsets
             .retain(|node_index, offset| {
                 let Some((max_x, max_y)) = limits.get(node_index) else {
@@ -95,9 +101,9 @@ impl super::KatzGui {
 
         let target = {
             let (Some(styles), Some(layout), Some(runtime)) = (
-                self.styles.as_ref(),
-                self.layout.as_ref(),
-                self.session.runtime(),
+                self.active_tab.styles.as_ref(),
+                self.active_tab.layout.as_ref(),
+                self.active_tab.session.runtime(),
             ) else {
                 return;
             };
@@ -108,8 +114,8 @@ impl super::KatzGui {
                 &document,
                 styles,
                 layout,
-                &self.input_dispatcher.scroll_offsets,
-                self.input_dispatcher.page_scroll_y,
+                &self.active_tab.input_dispatcher.scroll_offsets,
+                self.active_tab.input_dispatcher.page_scroll_y,
                 x,
                 y - TOOLBAR_HEIGHT as f64,
             )
@@ -129,32 +135,42 @@ impl super::KatzGui {
             return false;
         }
 
-        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
+        let Some((layout, styles)) = self
+            .active_tab
+            .layout
+            .as_ref()
+            .zip(self.active_tab.styles.as_ref())
+        else {
             return false;
         };
 
         let Some(drag) = begin_scrollbar_drag_at(
             layout,
             styles,
-            &mut self.input_dispatcher.scroll_offsets,
-            self.input_dispatcher.page_scroll_y,
+            &mut self.active_tab.input_dispatcher.scroll_offsets,
+            self.active_tab.input_dispatcher.page_scroll_y,
             x,
             y - TOOLBAR_HEIGHT as f64,
         ) else {
             return false;
         };
 
-        self.dragging_scrollbar = Some(drag);
+        self.active_tab.dragging_scrollbar = Some(drag);
         self.request_redraw();
         true
     }
 
     pub(super) fn update_scrollbar_drag(&mut self, x: f64, y: f64) {
-        let Some(drag) = self.dragging_scrollbar else {
+        let Some(drag) = self.active_tab.dragging_scrollbar else {
             return;
         };
 
-        if update_scrollbar_drag_at(&mut self.input_dispatcher.scroll_offsets, drag, x, y) {
+        if update_scrollbar_drag_at(
+            &mut self.active_tab.input_dispatcher.scroll_offsets,
+            drag,
+            x,
+            y,
+        ) {
             self.request_redraw();
         }
     }
@@ -178,7 +194,7 @@ impl super::KatzGui {
             _ => (0.0, -1.0),
         };
 
-        if self.renderer_state.is_enabled() {
+        if self.active_tab.renderer_state.is_enabled() {
             self.send_renderer_input(|document_context_id| IpcMessageKind::BrowserWheel {
                 document_context_id,
                 client_x,
@@ -189,11 +205,16 @@ impl super::KatzGui {
             return;
         }
 
-        let Some((layout, styles)) = self.layout.as_ref().zip(self.styles.as_ref()) else {
+        let Some((layout, styles)) = self
+            .active_tab
+            .layout
+            .as_ref()
+            .zip(self.active_tab.styles.as_ref())
+        else {
             return;
         };
 
-        if self.input_dispatcher.scroll_wheel(
+        if self.active_tab.input_dispatcher.scroll_wheel(
             layout,
             styles,
             self.viewport_height(),
@@ -207,7 +228,10 @@ impl super::KatzGui {
     }
 
     fn scroll_focused_element_into_view(&mut self, target: NodeId) {
-        let (Some(layout), Some(styles)) = (self.layout.as_ref(), self.styles.as_ref()) else {
+        let (Some(layout), Some(styles)) = (
+            self.active_tab.layout.as_ref(),
+            self.active_tab.styles.as_ref(),
+        ) else {
             return;
         };
 
@@ -218,8 +242,8 @@ impl super::KatzGui {
             layout,
             styles,
             target,
-            &mut self.input_dispatcher.page_scroll_y,
-            &mut self.input_dispatcher.scroll_offsets,
+            &mut self.active_tab.input_dispatcher.page_scroll_y,
+            &mut self.active_tab.input_dispatcher.scroll_offsets,
             viewport_width,
             viewport_height,
         );

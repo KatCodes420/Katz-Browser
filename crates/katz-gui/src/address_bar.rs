@@ -3,10 +3,10 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 impl super::KatzGui {
     pub(super) fn focus_address(&mut self) {
-        self.input_dispatcher.page_input = None;
-        self.toolbar.address_focused = true;
-        self.toolbar.select_all = true;
-        self.toolbar.cursor = self.toolbar.address.len();
+        self.active_tab.input_dispatcher.page_input = None;
+        self.active_tab.toolbar.address_focused = true;
+        self.active_tab.toolbar.select_all = true;
+        self.active_tab.toolbar.cursor = self.active_tab.toolbar.address.len();
 
         if let Some(window) = self.window.as_ref() {
             window.set_ime_allowed(true);
@@ -16,11 +16,11 @@ impl super::KatzGui {
     }
 
     pub(super) fn blur_address(&mut self) {
-        self.toolbar.address_focused = false;
-        self.toolbar.select_all = false;
+        self.active_tab.toolbar.address_focused = false;
+        self.active_tab.toolbar.select_all = false;
 
         if let Some(window) = self.window.as_ref() {
-            window.set_ime_allowed(self.input_dispatcher.page_input.is_some());
+            window.set_ime_allowed(self.active_tab.input_dispatcher.page_input.is_some());
         }
 
         self.request_redraw();
@@ -36,43 +36,62 @@ impl super::KatzGui {
             return;
         }
 
-        if self.toolbar.select_all {
-            self.toolbar.address.clear();
-            self.toolbar.cursor = 0;
-            self.toolbar.select_all = false;
+        if self.active_tab.toolbar.select_all {
+            self.active_tab.toolbar.address.clear();
+            self.active_tab.toolbar.cursor = 0;
+            self.active_tab.toolbar.select_all = false;
         }
 
-        let cursor = self.toolbar.cursor.min(self.toolbar.address.len());
-        self.toolbar.address.insert_str(cursor, &filtered);
-        self.toolbar.cursor = cursor + filtered.len();
+        let cursor = self
+            .active_tab
+            .toolbar
+            .cursor
+            .min(self.active_tab.toolbar.address.len());
+        self.active_tab
+            .toolbar
+            .address
+            .insert_str(cursor, &filtered);
+        self.active_tab.toolbar.cursor = cursor + filtered.len();
         self.request_redraw();
     }
 
     fn delete_address_before_cursor(&mut self) {
-        if self.toolbar.select_all {
-            self.toolbar.address.clear();
-            self.toolbar.cursor = 0;
-            self.toolbar.select_all = false;
-        } else if self.toolbar.cursor > 0 {
-            let previous = previous_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+        if self.active_tab.toolbar.select_all {
+            self.active_tab.toolbar.address.clear();
+            self.active_tab.toolbar.cursor = 0;
+            self.active_tab.toolbar.select_all = false;
+        } else if self.active_tab.toolbar.cursor > 0 {
+            let previous = previous_char_boundary(
+                &self.active_tab.toolbar.address,
+                self.active_tab.toolbar.cursor,
+            );
 
-            self.toolbar.address.drain(previous..self.toolbar.cursor);
-            self.toolbar.cursor = previous;
+            self.active_tab
+                .toolbar
+                .address
+                .drain(previous..self.active_tab.toolbar.cursor);
+            self.active_tab.toolbar.cursor = previous;
         }
 
         self.request_redraw();
     }
 
     fn delete_address_at_cursor(&mut self) {
-        if self.toolbar.select_all {
-            self.toolbar.address.clear();
-            self.toolbar.cursor = 0;
-            self.toolbar.select_all = false;
+        if self.active_tab.toolbar.select_all {
+            self.active_tab.toolbar.address.clear();
+            self.active_tab.toolbar.cursor = 0;
+            self.active_tab.toolbar.select_all = false;
         } else {
-            let next = next_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+            let next = next_char_boundary(
+                &self.active_tab.toolbar.address,
+                self.active_tab.toolbar.cursor,
+            );
 
-            if next > self.toolbar.cursor {
-                self.toolbar.address.drain(self.toolbar.cursor..next);
+            if next > self.active_tab.toolbar.cursor {
+                self.active_tab
+                    .toolbar
+                    .address
+                    .drain(self.active_tab.toolbar.cursor..next);
             }
         }
 
@@ -88,8 +107,8 @@ impl super::KatzGui {
         if modifiers.control_key()
             && (key_matches_character(key, "a") || key_matches_character(key, "l"))
         {
-            self.toolbar.select_all = true;
-            self.toolbar.cursor = self.toolbar.address.len();
+            self.active_tab.toolbar.select_all = true;
+            self.active_tab.toolbar.cursor = self.active_tab.toolbar.address.len();
             self.request_redraw();
             return;
         }
@@ -106,33 +125,37 @@ impl super::KatzGui {
                 self.delete_address_at_cursor();
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if self.toolbar.select_all {
-                    self.toolbar.cursor = 0;
-                    self.toolbar.select_all = false;
+                if self.active_tab.toolbar.select_all {
+                    self.active_tab.toolbar.cursor = 0;
+                    self.active_tab.toolbar.select_all = false;
                 } else {
-                    self.toolbar.cursor =
-                        previous_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+                    self.active_tab.toolbar.cursor = previous_char_boundary(
+                        &self.active_tab.toolbar.address,
+                        self.active_tab.toolbar.cursor,
+                    );
                 }
                 self.request_redraw();
             }
             Key::Named(NamedKey::ArrowRight) => {
-                if self.toolbar.select_all {
-                    self.toolbar.cursor = self.toolbar.address.len();
-                    self.toolbar.select_all = false;
+                if self.active_tab.toolbar.select_all {
+                    self.active_tab.toolbar.cursor = self.active_tab.toolbar.address.len();
+                    self.active_tab.toolbar.select_all = false;
                 } else {
-                    self.toolbar.cursor =
-                        next_char_boundary(&self.toolbar.address, self.toolbar.cursor);
+                    self.active_tab.toolbar.cursor = next_char_boundary(
+                        &self.active_tab.toolbar.address,
+                        self.active_tab.toolbar.cursor,
+                    );
                 }
                 self.request_redraw();
             }
             Key::Named(NamedKey::Home) => {
-                self.toolbar.cursor = 0;
-                self.toolbar.select_all = false;
+                self.active_tab.toolbar.cursor = 0;
+                self.active_tab.toolbar.select_all = false;
                 self.request_redraw();
             }
             Key::Named(NamedKey::End) => {
-                self.toolbar.cursor = self.toolbar.address.len();
-                self.toolbar.select_all = false;
+                self.active_tab.toolbar.cursor = self.active_tab.toolbar.address.len();
+                self.active_tab.toolbar.select_all = false;
                 self.request_redraw();
             }
             _ => {

@@ -37,6 +37,54 @@ pub(super) struct ToolbarGeometry {
     pub(super) go: UiRect,
 }
 
+pub(super) struct TabStripGeometry {
+    pub(super) tabs: Vec<UiRect>,
+    pub(super) add: UiRect,
+}
+
+pub(super) fn tab_strip_geometry(width: u32, count: usize) -> TabStripGeometry {
+    let margin = 8_u32;
+    let gap = 4_u32;
+    let tab_y = 52_u32;
+    let tab_height = 24_u32;
+    let add_width = 28_u32;
+    let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+    let reserved = margin
+        .saturating_mul(2)
+        .saturating_add(add_width)
+        .saturating_add(gap.saturating_mul(count_u32));
+    let available = width.saturating_sub(reserved);
+    let tab_width = if count == 0 {
+        0
+    } else {
+        (available / count_u32.max(1)).min(190)
+    };
+    let add_x = margin.saturating_add(count_u32.saturating_mul(tab_width.saturating_add(gap)));
+
+    let tabs = (0..count)
+        .map(|index| UiRect {
+            x: margin.saturating_add(
+                u32::try_from(index)
+                    .unwrap_or(u32::MAX)
+                    .saturating_mul(tab_width.saturating_add(gap)),
+            ),
+            y: tab_y,
+            width: tab_width,
+            height: tab_height,
+        })
+        .collect();
+
+    TabStripGeometry {
+        tabs,
+        add: UiRect {
+            x: add_x,
+            y: tab_y,
+            width: add_width.min(width.saturating_sub(add_x)),
+            height: tab_height,
+        },
+    }
+}
+
 pub(super) fn toolbar_geometry(width: u32) -> ToolbarGeometry {
     let button_y = 8;
     let button_width = 34;
@@ -280,6 +328,59 @@ pub(super) fn measure_ui_text(font: &UiFont, text: &str, font_size: f32) -> f32 
         .sum()
 }
 
+pub(super) fn draw_tab_strip(
+    font: &UiFont,
+    items: &[(String, bool)],
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+) {
+    let geometry = tab_strip_geometry(width, items.len());
+
+    for (rect, (title, active)) in geometry.tabs.iter().zip(items) {
+        let background = if *active {
+            TOOLBAR_BUTTON
+        } else {
+            TOOLBAR_INPUT
+        };
+        let border = if *active {
+            TOOLBAR_ACCENT
+        } else {
+            TOOLBAR_BORDER
+        };
+
+        fill_ui_rect(pixels, width, height, *rect, background);
+        stroke_ui_rect(pixels, width, height, *rect, border);
+        draw_ui_text(
+            font,
+            pixels,
+            width,
+            height,
+            title,
+            rect.x as f32 + 7.0,
+            rect.y as f32 + 16.5,
+            11.0,
+            rect.width.saturating_sub(14) as f32,
+            if *active { TOOLBAR_TEXT } else { TOOLBAR_MUTED },
+        );
+    }
+
+    fill_ui_rect(pixels, width, height, geometry.add, TOOLBAR_BUTTON);
+    stroke_ui_rect(pixels, width, height, geometry.add, TOOLBAR_BORDER);
+    draw_ui_text(
+        font,
+        pixels,
+        width,
+        height,
+        "+",
+        geometry.add.x as f32 + 9.0,
+        geometry.add.y as f32 + 17.0,
+        16.0,
+        geometry.add.width as f32,
+        TOOLBAR_TEXT,
+    );
+}
+
 pub(super) fn draw_toolbar(
     font: &UiFont,
     toolbar: &BrowserToolbar,
@@ -415,22 +516,5 @@ pub(super) fn draw_toolbar(
         TOOLBAR_BORDER,
     );
 
-    let page_label = if toolbar.page_title.is_empty() {
-        "New page"
-    } else {
-        &toolbar.page_title
-    };
-
-    draw_ui_text(
-        font,
-        pixels,
-        width,
-        height,
-        page_label,
-        12.0,
-        72.0,
-        12.0,
-        width.saturating_sub(24) as f32,
-        TOOLBAR_MUTED,
-    );
+    // The lower toolbar row is reserved for the tab strip.
 }

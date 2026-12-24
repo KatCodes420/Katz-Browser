@@ -6,7 +6,7 @@ use super::{
     draw_page_input_feedback, draw_video_frame,
     html_video_controls::draw_html_video_controls,
     logical_frame_dimensions, scale_pixels_bilinear,
-    toolbar::{TOOLBAR_BACKGROUND, TOOLBAR_HEIGHT_PX, draw_toolbar},
+    toolbar::{TOOLBAR_BACKGROUND, TOOLBAR_HEIGHT_PX, draw_tab_strip, draw_toolbar},
     video_playback::LocalVideoPlayback,
 };
 
@@ -32,8 +32,13 @@ impl super::KatzGui {
         if render_width == 0 || render_height == 0 {
             return;
         }
-        if self.renderer_state.is_enabled() {
-            if self.renderer_state.has_process() {
+        if self.active_tab.is_new_tab {
+            self.draw_new_tab_frame(width, height, render_width, render_height);
+            return;
+        }
+
+        if self.active_tab.renderer_state.is_enabled() {
+            if self.active_tab.renderer_state.has_process() {
                 self.draw_renderer_process_frame(width, height, render_width, render_height);
             } else {
                 self.draw_renderer_failure_frame(width, height, render_width, render_height);
@@ -41,14 +46,14 @@ impl super::KatzGui {
             return;
         }
 
-        let Some(layout) = self.layout.as_ref() else {
+        let Some(layout) = self.active_tab.layout.as_ref() else {
             return;
         };
-        let Some(styles) = self.styles.as_ref() else {
+        let Some(styles) = self.active_tab.styles.as_ref() else {
             return;
         };
 
-        let focused_node_index = self.session.runtime().and_then(|runtime| {
+        let focused_node_index = self.active_tab.session.runtime().and_then(|runtime| {
             let document = runtime.document();
             document.active_element().map(|node| node.index())
         });
@@ -56,11 +61,12 @@ impl super::KatzGui {
         let content_height = render_height.saturating_sub(TOOLBAR_HEIGHT_PX).max(1);
 
         let options = RenderOptions::new(render_width, content_height)
-            .with_scroll(self.input_dispatcher.page_scroll_y);
+            .with_scroll(self.active_tab.input_dispatcher.page_scroll_y);
 
-        let images = self.session.images_for_render();
+        let images = self.active_tab.session.images_for_render();
 
         let video_frames: HashMap<usize, VideoFrameView<'_>> = self
+            .active_tab
             .html_video_players
             .iter()
             .filter_map(|(node_index, playback)| {
@@ -77,12 +83,13 @@ impl super::KatzGui {
             .collect();
 
         let frame = match self
+            .active_tab
             .renderer
             .render_with_images_and_video_frames_and_styles_and_two_axis_scroll_offsets_and_focus(
                 layout,
                 styles,
                 options,
-                &self.input_dispatcher.scroll_offsets,
+                &self.active_tab.input_dispatcher.scroll_offsets,
                 focused_node_index,
                 &images,
                 &video_frames,
@@ -117,7 +124,12 @@ impl super::KatzGui {
             }
         }
 
-        if let Some(frame) = self.video.as_ref().and_then(LocalVideoPlayback::frame) {
+        if let Some(frame) = self
+            .active_tab
+            .video
+            .as_ref()
+            .and_then(LocalVideoPlayback::frame)
+        {
             if !draw_video_frame(
                 frame,
                 &mut composed,
@@ -131,26 +143,28 @@ impl super::KatzGui {
 
         draw_html_video_controls(
             &self.ui_font,
-            &self.session,
+            &self.active_tab.session,
             layout,
-            &self.html_video_players,
-            &self.input_dispatcher.scroll_offsets,
-            self.input_dispatcher.page_scroll_y,
+            &self.active_tab.html_video_players,
+            &self.active_tab.input_dispatcher.scroll_offsets,
+            self.active_tab.input_dispatcher.page_scroll_y,
             &mut composed,
             render_width,
             render_height,
             TOOLBAR_HEIGHT_PX,
         );
 
-        if let (Some(edit), Some(layout)) = (self.input_dispatcher.page_input, self.layout.as_ref())
-        {
+        if let (Some(edit), Some(layout)) = (
+            self.active_tab.input_dispatcher.page_input,
+            self.active_tab.layout.as_ref(),
+        ) {
             draw_page_input_feedback(
                 &self.ui_font,
                 layout,
-                &self.session,
+                &self.active_tab.session,
                 edit,
-                &self.input_dispatcher.scroll_offsets,
-                self.input_dispatcher.page_scroll_y,
+                &self.active_tab.input_dispatcher.scroll_offsets,
+                self.active_tab.input_dispatcher.page_scroll_y,
                 &mut composed,
                 render_width,
                 render_height,
@@ -160,12 +174,20 @@ impl super::KatzGui {
 
         draw_toolbar(
             &self.ui_font,
-            &self.toolbar,
+            &self.active_tab.toolbar,
             &mut composed,
             render_width,
             render_height,
-            self.history_index > 0,
-            self.history_index + 1 < self.history.len(),
+            self.active_tab.history_index > 0,
+            self.active_tab.history_index + 1 < self.active_tab.history.len(),
+        );
+        let tab_items = self.tab_strip_items();
+        draw_tab_strip(
+            &self.ui_font,
+            &tab_items,
+            &mut composed,
+            render_width,
+            render_height,
         );
 
         let Some(surface) = self.surface.as_mut() else {
