@@ -482,49 +482,53 @@ impl super::KatzGui {
     pub(super) fn poll_video_playback(&mut self) -> (bool, Instant) {
         // Wait for audio prebuffering to finish before starting video timing.
         let audio_start_result = self
+            .active_tab
             .pending_remote_audio
             .as_ref()
             .map(|receiver| receiver.try_recv());
 
         match audio_start_result {
             Some(Ok(Ok(Some(audio)))) => {
-                if let Some(video) = self.video.as_mut() {
+                if let Some(video) = self.active_tab.video.as_mut() {
                     video.audio_clock = Some(audio.clock.clone());
                 }
 
-                self._audio = Some(audio);
-                self.pending_remote_audio = None;
+                self.active_tab._audio = Some(audio);
+                self.active_tab.pending_remote_audio = None;
                 eprintln!("Remote Opus audio output started.");
             }
             Some(Ok(Ok(None))) => {
-                self.pending_remote_audio = None;
+                self.active_tab.pending_remote_audio = None;
                 eprintln!("Remote WebM has no Opus audio track; continuing video only.");
             }
             Some(Ok(Err(error))) => {
-                self.pending_remote_audio = None;
+                self.active_tab.pending_remote_audio = None;
                 eprintln!("Remote audio unavailable: {error}. Continuing video only.");
             }
             Some(Err(TryRecvError::Disconnected)) => {
-                self.pending_remote_audio = None;
+                self.active_tab.pending_remote_audio = None;
                 eprintln!("Remote audio startup worker disconnected; continuing video only.");
             }
             Some(Err(TryRecvError::Empty)) | None => {}
         }
 
-        let audio_initializing = self.pending_remote_audio.is_some();
+        let audio_initializing = self.active_tab.pending_remote_audio.is_some();
         let now = Instant::now();
 
         let video_result = if audio_initializing {
             None
         } else {
-            self.video.as_mut().map(|video| video.advance(now))
+            self.active_tab
+                .video
+                .as_mut()
+                .map(|video| video.advance(now))
         };
 
         let video_changed = match video_result {
             Some(Ok(changed)) => changed,
             Some(Err(error)) => {
                 eprintln!("Local video playback stopped: {error}");
-                self.video = None;
+                self.active_tab.video = None;
                 false
             }
             None => false,
@@ -533,7 +537,7 @@ impl super::KatzGui {
         let mut html_video_changed = false;
         let mut failed_html_video_nodes = Vec::new();
 
-        for (node_index, playback) in &mut self.html_video_players {
+        for (node_index, playback) in &mut self.active_tab.html_video_players {
             match playback.advance(now) {
                 Ok(changed) => {
                     html_video_changed |= changed;
@@ -546,23 +550,25 @@ impl super::KatzGui {
         }
 
         for node_index in failed_html_video_nodes {
-            self.html_video_players.remove(&node_index);
+            self.active_tab.html_video_players.remove(&node_index);
         }
         (video_changed || html_video_changed, now)
     }
 }
 
 impl super::KatzGui {
-    pub(super) fn next_wake_deadline(&self, now: Instant) -> Instant {
+    fn active_tab_next_wake_deadline(&self, now: Instant) -> Instant {
         // Keep the normal asynchronous browser poll while also waking at
         // the next video presentation timestamp when it is sooner.
-        let poll_interval = if self.isolated_video_audio.has_active_audio()
-            || self.isolated_video_audio.has_pending_audio()
+        let poll_interval = if self.active_tab.isolated_video_audio.has_active_audio()
+            || self.active_tab.isolated_video_audio.has_pending_audio()
             || self
+                .active_tab
                 .video
                 .as_ref()
                 .is_some_and(|video| video.audio_clock.is_some())
             || self
+                .active_tab
                 .html_video_players
                 .values()
                 .any(|video| !video.is_paused() || video.pending_seek_seconds.is_some())
@@ -573,18 +579,40 @@ impl super::KatzGui {
         };
 
         let fallback_wake = now + poll_interval;
-        self.video
+        self.active_tab
+            .video
             .as_ref()
             .and_then(|video| video.next_frame_deadline(now))
             .into_iter()
             .chain(
-                self.html_video_players
+                self.active_tab
+                    .html_video_players
                     .values()
                     .filter_map(|video| video.next_frame_deadline(now)),
             )
-            .chain(self.session.next_timer_deadline())
+            .chain(self.active_tab.session.next_timer_deadline())
             .min()
             .map_or(fallback_wake, |deadline| deadline.min(fallback_wake))
+    }
+
+    pub(super) fn next_wake_deadline(&mut self, now: Instant) -> Instant {
+        let Some(active_id) = self.tabs.active_id() else {
+            return now + Duration::from_millis(50);
+        };
+
+        let tab_ids = self.tabs.tab_ids().to_vec();
+        let mut earliest = now + Duration::from_millis(50);
+
+        for id in tab_ids {
+            if self.tabs.activate(id, &mut self.active_tab) {
+                earliest = earliest.min(self.active_tab_next_wake_deadline(now));
+            }
+        }
+
+        let restored = self.tabs.activate(active_id, &mut self.active_tab);
+        debug_assert!(restored, "wake scheduling lost the active tab");
+
+        earliest
     }
 }
 

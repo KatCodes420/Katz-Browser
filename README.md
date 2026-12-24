@@ -69,9 +69,9 @@ The current implementation includes:
 - Image and font rendering.
 - WebM/VP9 video and Opus audio decoding.
 - Inline HTML video with Play/Pause, timeline scrubbing, and seeking.
-- Initial isolated-renderer HTML-video support using brokered media transfer, child-side VP9 frame decoding, and host-side Opus audio playback.
+- Initial isolated-renderer HTML-video support: the child fetches media through the browser broker, decodes VP9 video and Opus audio, and sends bounded PCM frames to the browser host for trusted audio-device output.
 
-This is an early prototype, not a standards-complete browser or production-ready privacy browser. The opt-in isolated-renderer path and initial Windows/Linux sandbox backends are implemented, but the normal GUI still defaults to the in-process renderer. Complete production sandbox validation, site/origin isolation, fully capability-constrained IPC, profiles, and the planned privacy modes remain outstanding. Isolated HTML-video playback is an early implementation limited to a narrow WebM/VP9/Opus path; broader media compatibility remains future work.
+This is an early prototype, not a standards-complete browser or production-ready privacy browser. The browser shell is currently single-window and single-page: tabs, new windows, persistent history, bookmarks, downloads, settings/help, page zoom, printing, and browsing-data controls are not yet implemented. The opt-in isolated-renderer path and initial Windows/Linux sandbox backends are implemented, but the normal GUI still defaults to the in-process renderer. Complete production sandbox validation, site/origin isolation, fully capability-constrained IPC, profiles, and the planned privacy modes remain outstanding. Isolated HTML-video playback is an early implementation limited to a narrow WebM/VP9/Opus path; broader media compatibility remains future work.
 
 Do not treat the current prototype as a hardened environment for sensitive accounts or untrusted everyday browsing.
 

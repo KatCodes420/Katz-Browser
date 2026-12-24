@@ -22,23 +22,26 @@ impl super::KatzGui {
 
         // Keep isolated mode enabled so the document can never fall back
         // to execution in the browser process.
-        self.renderer_state.mark_failed();
-        self.renderer_touch_drag_active = false;
-        self.isolated_video_audio.clear();
+        self.active_tab.renderer_state.mark_failed();
+        self.active_tab.renderer_touch_drag_active = false;
+        self.active_tab.isolated_video_audio.clear();
 
-        self.toolbar.page_title = "Renderer stopped — Reload or enter another address".to_owned();
-        self.title = "Katz Browser — Renderer stopped".to_owned();
+        self.active_tab.toolbar.page_title =
+            "Renderer stopped — Reload or enter another address".to_owned();
+        self.active_tab.title = "Katz Browser — Renderer stopped".to_owned();
 
-        if let Some(window) = self.window.as_ref() {
-            window.set_title(&self.title);
-            window.set_ime_allowed(false);
+        if !self.servicing_background_tab {
+            if let Some(window) = self.window.as_ref() {
+                window.set_title(&self.active_tab.title);
+                window.set_ime_allowed(false);
+            }
         }
 
         self.request_redraw();
     }
 
     pub(super) fn queue_renderer_viewport_resize(&mut self, debounce: Duration) {
-        if !self.renderer_state.has_process() {
+        if !self.active_tab.renderer_state.has_process() {
             return;
         }
 
@@ -58,18 +61,23 @@ impl super::KatzGui {
             logical_frame_dimensions(size.width, size.height, scale_factor);
         let page_height = render_height.saturating_sub(TOOLBAR_HEIGHT_PX).max(1);
 
-        self.renderer_state
+        self.active_tab
+            .renderer_state
             .queue_viewport_resize((render_width, page_height), debounce);
     }
 
     pub(super) fn flush_pending_renderer_viewport(&mut self) {
-        if let Some(Err(error)) = self.renderer_state.flush_pending_viewport(Instant::now()) {
+        if let Some(Err(error)) = self
+            .active_tab
+            .renderer_state
+            .flush_pending_viewport(Instant::now())
+        {
             eprintln!("Could not update isolated renderer viewport: {error}");
         }
     }
 
     pub(super) fn send_renderer_input(&mut self, build: impl FnOnce([u8; 16]) -> IpcMessageKind) {
-        let Some(renderer) = self.renderer_state.process_mut() else {
+        let Some(renderer) = self.active_tab.renderer_state.process_mut() else {
             return;
         };
 
@@ -84,10 +92,14 @@ impl super::KatzGui {
     pub(super) fn poll_isolated_renderer(&mut self) -> bool {
         // Retry packets first. If the device worker has caught up, this frees
         // bounded deferred capacity before the renderer host is drained.
-        self.isolated_video_audio
-            .flush_deferred_pcm(self.renderer_state.process_slot_mut());
+        self.active_tab
+            .isolated_video_audio
+            .flush_deferred_pcm(self.active_tab.renderer_state.process_slot_mut());
 
-        let audio_event_limit = self.isolated_video_audio.available_deferred_frame_slots();
+        let audio_event_limit = self
+            .active_tab
+            .isolated_video_audio
+            .available_deferred_frame_slots();
 
         let RendererPollResult {
             frame_changed: renderer_frame_changed,
@@ -95,6 +107,7 @@ impl super::KatzGui {
             failure: renderer_failure,
             audio_events: isolated_audio_events,
         } = self
+            .active_tab
             .renderer_state
             .poll_with_audio_event_limit(audio_event_limit);
 
@@ -110,22 +123,31 @@ impl super::KatzGui {
             for event in isolated_audio_events {
                 match event {
                     RendererHtmlVideoAudioEvent::PcmFrame(frame) => self
+                        .active_tab
                         .isolated_video_audio
-                        .handle_pcm_frame(self.renderer_state.process_slot_mut(), frame),
+                        .handle_pcm_frame(self.active_tab.renderer_state.process_slot_mut(), frame),
                     RendererHtmlVideoAudioEvent::Playback(event) => self
+                        .active_tab
                         .isolated_video_audio
-                        .handle_playback(self.renderer_state.process_slot_mut(), event),
-                    RendererHtmlVideoAudioEvent::Status(event) => self
-                        .isolated_video_audio
-                        .handle_audio_status(self.renderer_state.process_slot_mut(), event),
+                        .handle_playback(self.active_tab.renderer_state.process_slot_mut(), event),
+                    RendererHtmlVideoAudioEvent::Status(event) => {
+                        self.active_tab.isolated_video_audio.handle_audio_status(
+                            self.active_tab.renderer_state.process_slot_mut(),
+                            event,
+                        )
+                    }
                 }
             }
-            self.isolated_video_audio
-                .poll_startups(self.renderer_state.process_slot_mut());
-            self.isolated_video_audio
-                .flush_deferred_pcm(self.renderer_state.process_slot_mut());
-            self.isolated_video_audio
-                .send_clocks(self.renderer_state.process_slot_mut(), Instant::now());
+            self.active_tab
+                .isolated_video_audio
+                .poll_startups(self.active_tab.renderer_state.process_slot_mut());
+            self.active_tab
+                .isolated_video_audio
+                .flush_deferred_pcm(self.active_tab.renderer_state.process_slot_mut());
+            self.active_tab.isolated_video_audio.send_clocks(
+                self.active_tab.renderer_state.process_slot_mut(),
+                Instant::now(),
+            );
         }
         renderer_frame_changed
     }

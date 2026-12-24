@@ -238,20 +238,20 @@ pub(super) fn draw_html_video_controls(
 
 impl super::KatzGui {
     pub(super) fn html_video_control_at_pointer(&self, x: f64, y: f64) -> Option<usize> {
-        let layout = self.layout.as_ref()?;
-        let runtime = self.session.runtime()?;
+        let layout = self.active_tab.layout.as_ref()?;
+        let runtime = self.active_tab.session.runtime()?;
         let document = runtime.document();
         let window = self.window.as_ref()?;
         let size = window.inner_size();
         let (width, height) =
             logical_frame_dimensions(size.width, size.height, window.scale_factor());
 
-        for node_index in self.html_video_players.keys() {
+        for node_index in self.active_tab.html_video_players.keys() {
             let Some((node_id, _panel, button, _timeline)) = video_control_rects(
                 layout,
                 *node_index,
-                &self.input_dispatcher.scroll_offsets,
-                self.input_dispatcher.page_scroll_y,
+                &self.active_tab.input_dispatcher.scroll_offsets,
+                self.active_tab.input_dispatcher.page_scroll_y,
                 TOOLBAR_HEIGHT_PX,
                 width,
                 height,
@@ -267,8 +267,8 @@ impl super::KatzGui {
     }
 
     fn html_video_timeline_rect_for_node(&self, node_index: usize) -> Option<UiRect> {
-        let layout = self.layout.as_ref()?;
-        let runtime = self.session.runtime()?;
+        let layout = self.active_tab.layout.as_ref()?;
+        let runtime = self.active_tab.session.runtime()?;
         let document = runtime.document();
         let window = self.window.as_ref()?;
         let size = window.inner_size();
@@ -278,8 +278,8 @@ impl super::KatzGui {
         let (node_id, _panel, _button, timeline) = video_control_rects(
             layout,
             node_index,
-            &self.input_dispatcher.scroll_offsets,
-            self.input_dispatcher.page_scroll_y,
+            &self.active_tab.input_dispatcher.scroll_offsets,
+            self.active_tab.input_dispatcher.page_scroll_y,
             TOOLBAR_HEIGHT_PX,
             width,
             height,
@@ -289,8 +289,8 @@ impl super::KatzGui {
     }
 
     fn html_video_timeline_at_pointer(&self, x: f64, y: f64) -> Option<(usize, UiRect)> {
-        for node_index in self.html_video_players.keys() {
-            let Some(playback) = self.html_video_players.get(node_index) else {
+        for node_index in self.active_tab.html_video_players.keys() {
+            let Some(playback) = self.active_tab.html_video_players.get(node_index) else {
                 continue;
             };
 
@@ -320,7 +320,7 @@ impl super::KatzGui {
         };
 
         let now = Instant::now();
-        let Some(playback) = self.html_video_players.get_mut(&node_index) else {
+        let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) else {
             return false;
         };
 
@@ -329,7 +329,7 @@ impl super::KatzGui {
             playback.toggle_play_pause(now);
         }
 
-        self.dragging_video_timeline = Some((node_index, was_playing));
+        self.active_tab.dragging_video_timeline = Some((node_index, was_playing));
         self.update_html_video_timeline_preview(node_index, x);
         self.request_redraw();
         true
@@ -340,7 +340,7 @@ impl super::KatzGui {
             return;
         };
 
-        let Some(playback) = self.html_video_players.get_mut(&node_index) else {
+        let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) else {
             return;
         };
 
@@ -352,7 +352,8 @@ impl super::KatzGui {
     }
 
     pub(super) fn finish_html_video_timeline_drag(&mut self, x: f64) {
-        let Some((node_index, resume_after_seek)) = self.dragging_video_timeline.take() else {
+        let Some((node_index, resume_after_seek)) = self.active_tab.dragging_video_timeline.take()
+        else {
             return;
         };
 
@@ -361,7 +362,7 @@ impl super::KatzGui {
         let now = Instant::now();
         let mut failure = None;
 
-        if let Some(playback) = self.html_video_players.get_mut(&node_index) {
+        if let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) {
             if let Some(target) = playback.scrub_preview_seconds.take() {
                 if let Err(error) = playback.seek_to_seconds(target, now, resume_after_seek) {
                     if resume_after_seek && playback.is_paused() {

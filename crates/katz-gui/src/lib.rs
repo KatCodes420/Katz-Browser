@@ -16,6 +16,7 @@ mod renderer_control;
 pub mod renderer_host;
 mod renderer_presentation;
 mod scrolling;
+mod tabs;
 mod toolbar;
 mod video_playback;
 mod window_rendering;
@@ -31,6 +32,7 @@ use host_scroll::*;
 use html_video_controls::{format_video_time, video_timeline_position_seconds};
 use isolated_html_video_audio::IsolatedHtmlVideoAudio;
 use isolated_renderer_state::IsolatedRendererState;
+use tabs::{BrowserTab, TabCloseResult, TabCollection, TabId};
 use toolbar::*;
 use video_playback::*;
 
@@ -640,35 +642,24 @@ fn draw_video_frame(
 }
 
 struct KatzGui {
+    // Native-window resources are shared by every tab in this window.
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
     surface: Option<WindowSurface>,
-    session: KatzBrowserSession,
-    renderer: Renderer,
-    renderer_state: IsolatedRendererState,
-    isolated_video_audio: IsolatedHtmlVideoAudio,
-    video: Option<LocalVideoPlayback>,
-    _audio: Option<LocalAudioPlayback>,
-    pending_remote_audio: Option<Receiver<Result<Option<LocalAudioPlayback>, String>>>,
-    html_video_players: HashMap<usize, LocalVideoPlayback>,
-    pending_html_video_requests: HashMap<u64, usize>,
-    queued_html_video_sources: VecDeque<(usize, String)>,
     ui_font: UiFont,
-    toolbar: BrowserToolbar,
-    input_dispatcher: RendererInputDispatcher,
-    history: Vec<String>,
-    history_index: usize,
-    layout: Option<LayoutTree>,
-    styles: Option<ComputedStyles>,
-    dragging_scrollbar: Option<ScrollbarDrag>,
-    dragging_video_timeline: Option<(usize, bool)>,
-    touch_video_play_button: Option<(usize, bool)>,
+    renderer_font_bytes: Vec<u8>,
+
+    // Keep the active tab as a direct field so Rust can safely split borrows
+    // of its independent page-state fields. The collection stores inactive tabs.
+    active_tab: BrowserTab,
+    tabs: TabCollection<BrowserTab>,
+
+    // These track the native window's current input-device state.
     cursor_position: Option<(f64, f64)>,
     mouse_buttons: u16,
-    touch_input: TouchInputState,
-    renderer_touch_drag_active: bool,
     modifiers: ModifiersState,
-    title: String,
+    should_close_window: bool,
+    servicing_background_tab: bool,
 }
 
 impl KatzGui {
@@ -722,7 +713,7 @@ impl KatzGui {
         let font_bytes = load_system_font()?;
         let ui_font = UiFont::from_bytes(font_bytes.clone(), FontSettings::default())
             .map_err(|error| io::Error::other(format!("Could not load toolbar font: {error:?}")))?;
-        let renderer = Renderer::from_font_bytes(font_bytes)?;
+        let renderer = Renderer::from_font_bytes(font_bytes.clone())?;
         let page_title = if renderer_process.is_some() {
             final_url.clone()
         } else {
@@ -738,21 +729,18 @@ impl KatzGui {
             video.audio_clock = Some(audio.clock.clone());
         }
 
-        let mut gui = Self {
-            context,
-            window: None,
-            surface: None,
+        let initial_tab = BrowserTab {
             session,
             renderer,
+            is_new_tab: false,
             renderer_state: IsolatedRendererState::new(isolated_renderer, renderer_process),
+            isolated_video_audio: IsolatedHtmlVideoAudio::new(isolated_html_video_media_budget),
             video,
             _audio: audio,
             pending_remote_audio: None,
-            isolated_video_audio: IsolatedHtmlVideoAudio::new(isolated_html_video_media_budget),
             html_video_players: HashMap::new(),
             pending_html_video_requests: HashMap::new(),
             queued_html_video_sources,
-            ui_font,
             toolbar: BrowserToolbar::new(final_url.clone(), page_title.clone()),
             input_dispatcher: RendererInputDispatcher::default(),
             history: vec![final_url.clone()],
@@ -762,22 +750,225 @@ impl KatzGui {
             dragging_scrollbar: None,
             dragging_video_timeline: None,
             touch_video_play_button: None,
-            cursor_position: None,
-            mouse_buttons: 0,
             touch_input: TouchInputState::default(),
             renderer_touch_drag_active: false,
-            modifiers: ModifiersState::empty(),
             title: format!("Katz Browser — {page_title}"),
+        };
+
+        let mut gui = Self {
+            context,
+            window: None,
+            surface: None,
+            ui_font,
+            renderer_font_bytes: font_bytes,
+            active_tab: initial_tab,
+            tabs: TabCollection::new(),
+            cursor_position: None,
+            mouse_buttons: 0,
+            modifiers: ModifiersState::empty(),
+            should_close_window: false,
+            servicing_background_tab: false,
         };
 
         gui.start_next_html_video_request();
         Ok(gui)
     }
 
+    fn tab_strip_items(&self) -> Vec<(String, bool)> {
+        let active_id = self.tabs.active_id();
+
+        self.tabs
+            .tab_ids()
+            .iter()
+            .map(|id| {
+                let active = Some(*id) == active_id;
+                let title = if active {
+                    self.active_tab.toolbar.page_title.clone()
+                } else {
+                    self.tabs
+                        .inactive_value(*id)
+                        .map(|tab| tab.toolbar.page_title.clone())
+                        .unwrap_or_default()
+                };
+
+                let title = if title.trim().is_empty() {
+                    "New tab".to_owned()
+                } else {
+                    title
+                };
+
+                (title, active)
+            })
+            .collect()
+    }
+
+    fn reset_active_tab_pointer_state(&mut self) {
+        if let Some((node_index, was_paused)) = self.active_tab.touch_video_play_button.take() {
+            if let Some(playback) = self.active_tab.html_video_players.get_mut(&node_index) {
+                playback.restore_paused_state(was_paused, Instant::now());
+            }
+        }
+
+        self.active_tab.input_dispatcher.cancel_mouse_press();
+        self.active_tab.dragging_scrollbar = None;
+        self.active_tab.dragging_video_timeline = None;
+        self.active_tab.touch_input.reset();
+        self.active_tab.renderer_touch_drag_active = false;
+        self.mouse_buttons = 0;
+        self.cursor_position = None;
+    }
+
+    fn activate_tab(&mut self, id: TabId) -> bool {
+        if self.tabs.active_id() == Some(id) {
+            return true;
+        }
+
+        self.reset_active_tab_pointer_state();
+
+        if !self.tabs.activate(id, &mut self.active_tab) {
+            return false;
+        }
+
+        if let Some(window) = self.window.as_ref() {
+            window.set_title(&self.active_tab.title);
+            window.set_ime_allowed(self.active_tab.toolbar.address_focused);
+        }
+
+        self.relayout();
+        self.queue_renderer_viewport_resize(Duration::ZERO);
+        self.flush_pending_renderer_viewport();
+        self.request_redraw();
+        true
+    }
+
+    fn create_new_tab(&mut self) {
+        self.reset_active_tab_pointer_state();
+
+        let isolated = self.active_tab.renderer_state.is_enabled();
+        let tab = match BrowserTab::new_blank(&self.renderer_font_bytes, isolated) {
+            Ok(tab) => tab,
+            Err(error) => {
+                eprintln!("Could not create a new tab: {error}");
+                return;
+            }
+        };
+
+        let id = match self.tabs.insert_active(tab, &mut self.active_tab) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("Could not add the new tab: {error:?}");
+                return;
+            }
+        };
+
+        eprintln!("Created tab {}", id.get());
+
+        if let Some(window) = self.window.as_ref() {
+            window.set_title(&self.active_tab.title);
+            window.set_ime_allowed(true);
+        }
+
+        self.relayout();
+        self.focus_address();
+        self.request_redraw();
+    }
+
+    fn activate_tab_at_index(&mut self, index: usize) -> bool {
+        let Some(id) = self.tabs.tab_ids().get(index).copied() else {
+            return false;
+        };
+        self.activate_tab(id)
+    }
+
+    fn cycle_tabs(&mut self, backwards: bool) {
+        let count = self.tabs.len();
+        if count < 2 {
+            return;
+        }
+
+        let current = self.tabs.active_index().unwrap_or(0);
+        let next = if backwards {
+            (current + count - 1) % count
+        } else {
+            (current + 1) % count
+        };
+
+        self.activate_tab_at_index(next);
+    }
+
+    fn close_active_tab(&mut self) {
+        let Some(id) = self.tabs.active_id() else {
+            self.should_close_window = true;
+            return;
+        };
+
+        self.reset_active_tab_pointer_state();
+
+        match self.tabs.close(id, &mut self.active_tab) {
+            TabCloseResult::Closed(closed_tab) => {
+                // Dropping the tab also shuts down its renderer and media workers.
+                drop(closed_tab);
+
+                if let Some(window) = self.window.as_ref() {
+                    window.set_title(&self.active_tab.title);
+                    window.set_ime_allowed(self.active_tab.toolbar.address_focused);
+                }
+
+                self.relayout();
+                self.queue_renderer_viewport_resize(Duration::ZERO);
+                self.flush_pending_renderer_viewport();
+                self.request_redraw();
+            }
+            TabCloseResult::LastTab => {
+                self.should_close_window = true;
+            }
+            TabCloseResult::NotFound => {
+                eprintln!("Could not close the active tab: tab identity was not found");
+            }
+        }
+    }
+
+    fn service_background_tabs(&mut self) {
+        let Some(active_id) = self.tabs.active_id() else {
+            return;
+        };
+
+        let tab_ids = self.tabs.tab_ids().to_vec();
+        let mouse_buttons = self.mouse_buttons;
+        let mut tab_strip_changed = false;
+        self.servicing_background_tab = true;
+
+        for id in tab_ids {
+            if id == active_id || !self.tabs.activate(id, &mut self.active_tab) {
+                continue;
+            }
+
+            let previous_page_title = self.active_tab.toolbar.page_title.clone();
+            self.queue_renderer_viewport_resize(Duration::ZERO);
+            let renderer_frame_changed = self.poll_isolated_renderer();
+            self.flush_pending_renderer_viewport();
+            let completion_effects = self.process_async_completions();
+            let (video_changed, _now) = self.poll_video_playback();
+            self.apply_page_updates(completion_effects, video_changed, renderer_frame_changed);
+            tab_strip_changed |= self.active_tab.toolbar.page_title != previous_page_title;
+        }
+
+        let restored = self.tabs.activate(active_id, &mut self.active_tab);
+        self.servicing_background_tab = false;
+        self.mouse_buttons = mouse_buttons;
+
+        debug_assert!(restored, "background servicing lost the active tab");
+
+        if tab_strip_changed {
+            self.request_redraw();
+        }
+    }
+
     fn relayout(&mut self) {
-        if self.renderer_state.is_enabled() {
-            self.layout = None;
-            self.styles = None;
+        // New tabs have no document to lay out yet.
+        if self.active_tab.is_new_tab || self.active_tab.renderer_state.is_enabled() {
+            self.active_tab.layout = None;
+            self.active_tab.styles = None;
             return;
         }
         let Some((size, scale_factor)) = self
@@ -805,10 +996,14 @@ impl KatzGui {
             viewport_width_px: Some(media_width),
         };
 
-        match self.session.layout_for_media_with_styles(options, media) {
+        match self
+            .active_tab
+            .session
+            .layout_for_media_with_styles(options, media)
+        {
             Ok(styled) => {
-                self.layout = Some(styled.layout);
-                self.styles = Some(styled.styles);
+                self.active_tab.layout = Some(styled.layout);
+                self.active_tab.styles = Some(styled.styles);
                 self.clamp_scroll();
                 self.clamp_nested_scroll();
             }
@@ -819,6 +1014,9 @@ impl KatzGui {
     }
 
     fn request_redraw(&self) {
+        if self.servicing_background_tab {
+            return;
+        }
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -831,7 +1029,7 @@ impl ApplicationHandler<()> for KatzGui {
             return;
         }
 
-        let attributes = Window::default_attributes().with_title(self.title.clone());
+        let attributes = Window::default_attributes().with_title(self.active_tab.title.clone());
 
         // Desktop windows get a convenient starting size. On iOS, leave
         // the size unset so Winit uses the device's full screen bounds.
@@ -910,7 +1108,7 @@ impl ApplicationHandler<()> for KatzGui {
 
                 self.cursor_position = Some((x, y));
 
-                if let Some((node_index, _)) = self.dragging_video_timeline {
+                if let Some((node_index, _)) = self.active_tab.dragging_video_timeline {
                     self.update_html_video_timeline_preview(node_index, x);
                     self.request_redraw();
                 }
@@ -918,8 +1116,10 @@ impl ApplicationHandler<()> for KatzGui {
                 self.update_scrollbar_drag(x, y - TOOLBAR_HEIGHT as f64);
 
                 // Page DOM pointer movement is renderer-dispatched.
-                if self.dragging_scrollbar.is_none() && self.dragging_video_timeline.is_none() {
-                    if self.renderer_state.is_enabled() {
+                if self.active_tab.dragging_scrollbar.is_none()
+                    && self.active_tab.dragging_video_timeline.is_none()
+                {
+                    if self.active_tab.renderer_state.is_enabled() {
                         if y >= TOOLBAR_HEIGHT as f64 {
                             let client_y = y - TOOLBAR_HEIGHT as f64;
                             let buttons = self.mouse_buttons;
@@ -935,8 +1135,11 @@ impl ApplicationHandler<()> for KatzGui {
                                 }
                             });
                         }
-                    } else if let Some((layout, styles)) =
-                        self.layout.as_ref().zip(self.styles.as_ref())
+                    } else if let Some((layout, styles)) = self
+                        .active_tab
+                        .layout
+                        .as_ref()
+                        .zip(self.active_tab.styles.as_ref())
                     {
                         let mouse = mouse_event_data(
                             x,
@@ -946,8 +1149,8 @@ impl ApplicationHandler<()> for KatzGui {
                             self.modifiers,
                         );
 
-                        if let Err(error) = self.input_dispatcher.pointer_move(
-                            &mut self.session,
+                        if let Err(error) = self.active_tab.input_dispatcher.pointer_move(
+                            &mut self.active_tab.session,
                             styles,
                             layout,
                             mouse,
@@ -996,7 +1199,7 @@ impl ApplicationHandler<()> for KatzGui {
                             }
                             (ElementState::Pressed, _) | (ElementState::Released, _) => {
                                 if y >= TOOLBAR_HEIGHT as f64 {
-                                    if self.renderer_state.is_enabled() {
+                                    if self.active_tab.renderer_state.is_enabled() {
                                         self.send_renderer_input(|document_context_id| {
                                             IpcMessageKind::BrowserMouseButton {
                                                 document_context_id,
@@ -1013,17 +1216,22 @@ impl ApplicationHandler<()> for KatzGui {
                                                 },
                                             }
                                         });
-                                    } else if let Some((layout, styles)) =
-                                        self.layout.as_ref().zip(self.styles.as_ref())
+                                    } else if let Some((layout, styles)) = self
+                                        .active_tab
+                                        .layout
+                                        .as_ref()
+                                        .zip(self.active_tab.styles.as_ref())
                                     {
                                         let pressed = state == ElementState::Pressed;
-                                        if let Err(error) = self.input_dispatcher.mouse_button(
-                                            &mut self.session,
-                                            styles,
-                                            layout,
-                                            pressed,
-                                            mouse,
-                                        ) {
+                                        if let Err(error) =
+                                            self.active_tab.input_dispatcher.mouse_button(
+                                                &mut self.active_tab.session,
+                                                styles,
+                                                layout,
+                                                pressed,
+                                                mouse,
+                                            )
+                                        {
                                             eprintln!(
                                                 "Could not dispatch non-primary page mouse event: {error}"
                                             );
@@ -1033,9 +1241,9 @@ impl ApplicationHandler<()> for KatzGui {
                             }
                         }
                     } else if !pressed && dom_button == 0 {
-                        self.dragging_scrollbar = None;
-                        self.dragging_video_timeline = None;
-                        self.input_dispatcher.mouse_down_target = None;
+                        self.active_tab.dragging_scrollbar = None;
+                        self.active_tab.dragging_video_timeline = None;
+                        self.active_tab.input_dispatcher.mouse_down_target = None;
                     }
                 }
             }
@@ -1070,31 +1278,38 @@ impl ApplicationHandler<()> for KatzGui {
 
                 match event.state {
                     ElementState::Pressed => {
-                        if self.toolbar.address_focused {
-                            self.handle_address_key(
-                                &event.logical_key,
-                                event.text.as_deref(),
-                                self.modifiers,
-                            );
-                        } else if !self.handle_browser_shortcut(&event.logical_key, self.modifiers)
-                        {
-                            self.handle_key(
-                                &event.logical_key,
-                                keyboard,
-                                self.modifiers.shift_key(),
-                                event.text.as_deref(),
-                            );
+                        if !self.handle_browser_shortcut(
+                            &event.logical_key,
+                            self.modifiers,
+                            event.repeat,
+                        ) {
+                            if self.active_tab.toolbar.address_focused {
+                                self.handle_address_key(
+                                    &event.logical_key,
+                                    event.text.as_deref(),
+                                    self.modifiers,
+                                );
+                            } else {
+                                self.handle_key(
+                                    &event.logical_key,
+                                    keyboard,
+                                    self.modifiers.shift_key(),
+                                    event.text.as_deref(),
+                                );
+                            }
                         }
                     }
                     ElementState::Released => {
-                        if !self.toolbar.address_focused {
+                        if !self.active_tab.toolbar.address_focused
+                            && !self.is_browser_shortcut(&event.logical_key, self.modifiers)
+                        {
                             self.handle_key_release(&event.logical_key, keyboard);
                         }
                     }
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if self.toolbar.address_focused {
+                if self.active_tab.toolbar.address_focused {
                     self.insert_address_text(&text);
                 } else {
                     self.insert_page_input_text(&text);
@@ -1105,6 +1320,11 @@ impl ApplicationHandler<()> for KatzGui {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.should_close_window {
+            event_loop.exit();
+            return;
+        }
+
         let renderer_frame_changed = self.poll_isolated_renderer();
 
         self.flush_pending_renderer_viewport();
@@ -1114,6 +1334,7 @@ impl ApplicationHandler<()> for KatzGui {
         let (video_changed, now) = self.poll_video_playback();
 
         self.apply_page_updates(completion_effects, video_changed, renderer_frame_changed);
+        self.service_background_tabs();
 
         let next_wake = self.next_wake_deadline(now);
 
@@ -3810,6 +4031,66 @@ mod toolbar_tests {
             geometry.forward.x as f64 + 1.0,
             geometry.forward.y as f64 + 1.0,
         ));
+    }
+
+    #[test]
+    fn tab_strip_tabs_and_add_button_have_separate_regions() {
+        let geometry = tab_strip_geometry(1024, 4);
+
+        assert_eq!(geometry.tabs.len(), 4);
+        for (index, rect) in geometry.tabs.iter().enumerate() {
+            assert!(rect.width > 0);
+            assert_eq!(rect.y, 52);
+            assert_eq!(rect.height, 24);
+            assert!(rect.x + rect.width <= 1024);
+
+            if let Some(next) = geometry.tabs.get(index + 1) {
+                assert!(rect.x + rect.width <= next.x);
+            }
+        }
+
+        let last = geometry.tabs.last().unwrap();
+        assert!(last.x + last.width <= geometry.add.x);
+        assert!(geometry.add.width > 0);
+        assert!(geometry.add.x + geometry.add.width <= 1024);
+
+        assert!(
+            geometry
+                .add
+                .contains(geometry.add.x as f64 + 1.0, geometry.add.y as f64 + 1.0,)
+        );
+        assert!(
+            !geometry
+                .add
+                .contains(last.x as f64 + 1.0, last.y as f64 + 1.0,)
+        );
+    }
+
+    #[test]
+    fn tab_strip_geometry_stays_inside_narrow_windows() {
+        for width in [20, 100, 320, 640] {
+            let geometry = tab_strip_geometry(width, 3);
+
+            assert_eq!(geometry.tabs.len(), 3);
+            for rect in &geometry.tabs {
+                assert!(rect.x.saturating_add(rect.width) <= width);
+            }
+
+            assert!(geometry.add.x.saturating_add(geometry.add.width) <= width);
+        }
+    }
+
+    #[test]
+    fn empty_tab_strip_still_exposes_add_button() {
+        let geometry = tab_strip_geometry(800, 0);
+
+        assert!(geometry.tabs.is_empty());
+        assert_eq!(geometry.add.width, 28);
+        assert!(
+            geometry
+                .add
+                .contains(geometry.add.x as f64 + 1.0, geometry.add.y as f64 + 1.0,)
+        );
     }
 }
 
