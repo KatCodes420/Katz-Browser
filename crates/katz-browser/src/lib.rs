@@ -4424,7 +4424,7 @@ mod external_stylesheet_loading_tests {
         };
 
         assert_eq!(report.completed, 1);
-        assert_eq!(report.loaded, 1);
+        assert_eq!(report.loaded, 1, "SVG image completion report: {report:?}");
         assert_eq!(report.failed, 0);
         assert!(report.errors.is_empty());
         assert!(report.reflowed);
