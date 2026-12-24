@@ -162,7 +162,7 @@ jobs:
           shasum -a 256 *.zip *.png > SHA256SUMS-IOS
 
       - name: Upload iOS application artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Katz-Browser-iOS-unsigned-build
           path: |
