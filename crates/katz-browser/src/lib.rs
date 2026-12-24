@@ -5354,7 +5354,7 @@ mod external_stylesheet_loading_tests {
         };
 
         assert_eq!(image_report.completed, 1);
-        assert_eq!(image_report.loaded, 1);
+        assert_eq!(image_report.loaded, 1, "image completion report: {image_report:?}");
         assert_eq!(image_report.failed, 0);
         assert!(image_report.errors.is_empty());
         assert!(
