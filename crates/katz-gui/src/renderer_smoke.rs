@@ -1762,32 +1762,25 @@ fn start_renderer_html_video_smoke_server() -> io::Result<RendererSmokeServer<2>
     Ok((address, request_counts, server, stop_sender))
 }
 
-fn wait_for_renderer_html_video_media(
+fn wait_for_renderer_html_video_pcm_frame(
     host: &mut RendererProcessHost,
     timeout: Duration,
-) -> io::Result<(usize, Vec<u8>, bool)> {
+) -> io::Result<katz_ipc::AssembledRendererAudioFrame> {
     let deadline = Instant::now() + timeout;
 
     loop {
         host.poll()?;
 
-        let mut media = host.take_html_video_media();
-        if !media.is_empty() {
-            if media.len() != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("expected one HTML video transfer, received {}", media.len()),
-                ));
+        for event in host.take_html_video_audio_events() {
+            if let katz_gui::renderer_host::RendererHtmlVideoAudioEvent::PcmFrame(frame) = event {
+                return Ok(frame);
             }
-
-            let media = media.remove(0);
-            return Ok((media.node_index, media.bytes.as_ref().clone(), media.muted));
         }
 
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "isolated renderer did not transfer its HTML video resource",
+                "isolated renderer did not send decoded HTML video PCM",
             ));
         }
 
@@ -1855,6 +1848,11 @@ fn wait_for_renderer_html_video_frame_change(
 
     loop {
         host.poll()?;
+
+        // This smoke test validates video presentation without a physical
+        // audio device. Drain PCM/status events to prevent bounded IPC
+        // queues from backpressuring the renderer while video is advancing.
+        let _ = host.take_html_video_audio_events();
 
         if host
             .latest_frame()
@@ -2015,26 +2013,43 @@ pub(super) fn renderer_html_video_smoke_test() -> Result<(), Box<dyn Error>> {
             .into());
         }
 
-        // The parent receives the child's complete media transfer only after
-        // the broker has fetched the WebM resource for the active document.
-        let (node_index, media_bytes, muted) =
-            wait_for_renderer_html_video_media(&mut host, Duration::from_secs(10))?;
+        // Remote WebM/Opus parsing must stay in the isolated renderer.
+        // The trusted parent receives bounded decoded PCM, never compressed
+        // media bytes.
+        let pcm_frame = wait_for_renderer_html_video_pcm_frame(&mut host, Duration::from_secs(10))?;
 
-        if muted {
-            return Err(io::Error::other("HTML video fixture unexpectedly reports muted").into());
-        }
+        let node_index = pcm_frame.node_index as usize;
+        let channels = usize::from(pcm_frame.channels);
 
-        if media_bytes.as_slice() != RENDERER_HTML_VIDEO_SMOKE_WEBM {
+        if !(8_000..=192_000).contains(&pcm_frame.sample_rate)
+            || channels == 0
+            || channels > 8
+            || pcm_frame.samples.is_empty()
+            || pcm_frame.samples.len() % channels != 0
+            || pcm_frame.samples.iter().any(|sample| !sample.is_finite())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "transferred WebM bytes differ from fixture: expected {}, received {}",
-                    RENDERER_HTML_VIDEO_SMOKE_WEBM.len(),
-                    media_bytes.len()
-                ),
+                "isolated renderer returned invalid PCM frame metadata or samples",
             )
             .into());
         }
+
+        if !pcm_frame.samples.iter().any(|sample| sample.abs() > 0.0001) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "isolated renderer PCM frame contains no audible signal",
+            )
+            .into());
+        }
+
+        eprintln!(
+            "Renderer smoke received {} PCM samples at {} Hz, {} channel(s), for DOM node {}",
+            pcm_frame.samples.len(),
+            pcm_frame.sample_rate,
+            pcm_frame.channels,
+            node_index
+        );
 
         // Drive the child's real VP9 presentation loop with a deterministic
         // trusted audio clock. No physical audio device is opened by this test.
@@ -2261,7 +2276,11 @@ pub(super) fn renderer_html_video_smoke_test() -> Result<(), Box<dyn Error>> {
 
         host.shutdown(Duration::from_secs(5))?;
 
-        Ok((media_bytes.len(), presented_frame_updates, node_index))
+        Ok((
+            pcm_frame.samples.len() * std::mem::size_of::<f32>(),
+            presented_frame_updates,
+            node_index,
+        ))
     })();
 
     let _ = stop_server.send(());
@@ -2269,7 +2288,7 @@ pub(super) fn renderer_html_video_smoke_test() -> Result<(), Box<dyn Error>> {
         .join()
         .map_err(|_| io::Error::other("HTML video smoke-test server panicked"))?;
 
-    let (media_bytes, presented_frames, node_index) = test_result?;
+    let (pcm_bytes, presented_frames, node_index) = test_result?;
     server_result?;
 
     let counts = *request_counts
@@ -2284,7 +2303,7 @@ pub(super) fn renderer_html_video_smoke_test() -> Result<(), Box<dyn Error>> {
     }
 
     println!(
-        "Isolated HTML video IPC smoke test passed: {media_bytes} WebM bytes transferred for DOM node {node_index}; {presented_frames} audio-clock-driven video frame updates; Pause, Play, mouse Seek, paused touch-drag Seek, playing touch-drag Seek and cancelled touch-drag playback restoration verified; broker requests [HTML, WebM]={counts:?}. Synthetic audio clock used; no audio device required."
+        "Isolated HTML video IPC smoke test passed: {pcm_bytes} decoded PCM bytes in the received frame for DOM node {node_index}; {presented_frames} audio-clock-driven video frame updates; Pause, Play, mouse Seek, paused touch-drag Seek, playing touch-drag Seek and cancelled touch-drag playback restoration verified; broker requests [HTML, WebM]={counts:?}. Synthetic audio clock used; no audio device required."
     );
 
     Ok(())

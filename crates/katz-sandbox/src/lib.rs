@@ -85,18 +85,16 @@ impl std::error::Error for SandboxError {}
 pub fn apply_renderer_sandbox() -> Result<(), SandboxError> {
     #[cfg(target_os = "windows")]
     {
-        return Err(SandboxError::ParentMustApplyAtProcessCreation {
+        Err(SandboxError::ParentMustApplyAtProcessCreation {
             platform: "windows",
-        });
+        })
     }
 
     #[cfg(target_os = "linux")]
     {
-        return linux::apply_renderer_sandbox().map_err(|error| {
-            SandboxError::LinuxSandboxFailure {
-                detail: error.to_string(),
-            }
-        });
+        linux::apply_renderer_sandbox().map_err(|error| SandboxError::LinuxSandboxFailure {
+            detail: error.to_string(),
+        })
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]

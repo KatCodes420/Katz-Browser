@@ -38,6 +38,23 @@ fn appcontainer_renderer_exchanges_ipc_messages() {
 }
 
 #[test]
+fn appcontainer_renderer_cannot_create_child_processes() {
+    let mut renderer = start_probe();
+
+    renderer.stdin().write_all(b"CHLD").unwrap();
+    renderer.stdin().flush().unwrap();
+
+    let response = read_response(&mut renderer);
+    assert_eq!(
+        response,
+        *b"DENY",
+        "Expected ERROR_CHILD_PROCESS_BLOCKED; probe returned {:?} ({})",
+        response,
+        String::from_utf8_lossy(&response)
+    );
+}
+
+#[test]
 fn appcontainer_renderer_can_write_to_private_temp() {
     let mut renderer = start_probe();
 
@@ -73,7 +90,7 @@ fn appcontainer_renderer_cannot_read_host_temp_file() {
     file.write_all(b"host-private-test-data").unwrap();
     drop(file);
 
-    let result = (|| {
+    let result = {
         let path = host_file
             .to_str()
             .expect("test path should be valid UTF-8")
@@ -92,7 +109,7 @@ fn appcontainer_renderer_cannot_read_host_temp_file() {
         renderer.stdin().flush().unwrap();
 
         read_response(&mut renderer)
-    })();
+    };
 
     let cleanup = fs::remove_file(&host_file);
 

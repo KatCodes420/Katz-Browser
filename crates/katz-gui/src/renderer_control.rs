@@ -5,6 +5,7 @@ use katz_ipc::{BrowserInputModifiers, IpcMessageKind};
 use super::isolated_renderer_state::RendererPollResult;
 use super::logical_frame_dimensions;
 use super::toolbar::TOOLBAR_HEIGHT_PX;
+use crate::renderer_host::RendererHtmlVideoAudioEvent;
 
 impl super::KatzGui {
     pub(super) fn renderer_input_modifiers(&self) -> BrowserInputModifiers {
@@ -81,13 +82,21 @@ impl super::KatzGui {
 
 impl super::KatzGui {
     pub(super) fn poll_isolated_renderer(&mut self) -> bool {
+        // Retry packets first. If the device worker has caught up, this frees
+        // bounded deferred capacity before the renderer host is drained.
+        self.isolated_video_audio
+            .flush_deferred_pcm(self.renderer_state.process_slot_mut());
+
+        let audio_event_limit = self.isolated_video_audio.available_deferred_frame_slots();
+
         let RendererPollResult {
             frame_changed: renderer_frame_changed,
             navigation_request,
             failure: renderer_failure,
-            video_media: isolated_video_media,
-            playback_events: isolated_playback_events,
-        } = self.renderer_state.poll();
+            audio_events: isolated_audio_events,
+        } = self
+            .renderer_state
+            .poll_with_audio_event_limit(audio_event_limit);
 
         if let Some(detail) = renderer_failure.as_ref() {
             self.handle_isolated_renderer_failure(detail.clone());
@@ -98,14 +107,23 @@ impl super::KatzGui {
             .is_some_and(|destination| self.navigate_url(destination, true));
 
         if renderer_failure.is_none() && !navigation_succeeded {
-            self.isolated_video_audio
-                .handle_media(self.renderer_state.process_slot_mut(), isolated_video_media);
-            for event in isolated_playback_events {
-                self.isolated_video_audio
-                    .handle_playback(self.renderer_state.process_slot_mut(), event);
+            for event in isolated_audio_events {
+                match event {
+                    RendererHtmlVideoAudioEvent::PcmFrame(frame) => self
+                        .isolated_video_audio
+                        .handle_pcm_frame(self.renderer_state.process_slot_mut(), frame),
+                    RendererHtmlVideoAudioEvent::Playback(event) => self
+                        .isolated_video_audio
+                        .handle_playback(self.renderer_state.process_slot_mut(), event),
+                    RendererHtmlVideoAudioEvent::Status(event) => self
+                        .isolated_video_audio
+                        .handle_audio_status(self.renderer_state.process_slot_mut(), event),
+                }
             }
             self.isolated_video_audio
                 .poll_startups(self.renderer_state.process_slot_mut());
+            self.isolated_video_audio
+                .flush_deferred_pcm(self.renderer_state.process_slot_mut());
             self.isolated_video_audio
                 .send_clocks(self.renderer_state.process_slot_mut(), Instant::now());
         }

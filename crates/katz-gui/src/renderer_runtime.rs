@@ -7,8 +7,9 @@ use std::{
     io,
     rc::Rc,
     sync::{
-        Arc,
-        mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -21,16 +22,146 @@ use katz_css::{MediaContext, MediaType};
 use katz_dom::{ElementNamespace, NodeId};
 use katz_gui::RendererInputDispatcher;
 use katz_ipc::{
-    DocumentResponseAssembler, DocumentTransferUpdate, HtmlVideoPlaybackCommand,
-    IPC_PROTOCOL_VERSION, IpcMessage, IpcMessageKind, MAX_IPC_RENDERER_FRAME_DIMENSION,
-    MAX_IPC_RENDERER_FRAME_PIXELS, MAX_IPC_RESOURCE_BODY_BYTES, ResourceCredentialsMode,
-    ResourceFetchMode, ResourceResponseAssembler, ResourceTransferUpdate, read_message,
-    write_message,
+    DocumentResponseAssembler, DocumentTransferUpdate, HtmlVideoAudioStatus,
+    HtmlVideoPlaybackCommand, IPC_PROTOCOL_VERSION, IpcMessage, IpcMessageKind,
+    MAX_IPC_HTML_VIDEO_NODES, MAX_IPC_RENDERER_FRAME_DIMENSION, MAX_IPC_RENDERER_FRAME_PIXELS,
+    MAX_IPC_RESOURCE_BODY_BYTES, ResourceCredentialsMode, ResourceFetchMode,
+    ResourceResponseAssembler, ResourceTransferUpdate, read_message, write_message,
 };
 use katz_layout::{LayoutOptions, LayoutTree, Rect};
-use katz_media::{VideoFrame, WebmVp9Decoder};
+use katz_media::{AudioFrame, MediaError, VideoFrame, WebmOpusDecoder, WebmVp9Decoder};
 use katz_render::{RenderOptions, Renderer, ScrollOffset, VideoFrameView};
 use url::Url;
+
+const MAX_RENDERER_HTML_VIDEO_SOURCE_URL_BYTES: usize = 4 * 1024;
+const MAX_RENDERER_VIDEO_DECODER_WORKERS: usize = 8;
+const MAX_RENDERER_VIDEO_DECODED_FRAME_PIXELS: usize = 10 * 1024 * 1024;
+const MAX_RENDERER_VIDEO_FRAME_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Default)]
+struct RendererVideoWorkerCancellation(Arc<AtomicBool>);
+
+impl RendererVideoWorkerCancellation {
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Shared limit on live VP9 and Opus decoder threads, including seek workers.
+#[derive(Clone, Default)]
+struct RendererVideoDecoderWorkerBudget(Arc<Mutex<usize>>);
+
+struct RendererVideoDecoderWorkerPermit {
+    budget: RendererVideoDecoderWorkerBudget,
+}
+
+impl RendererVideoDecoderWorkerBudget {
+    fn try_reserve(&self) -> Result<RendererVideoDecoderWorkerPermit, String> {
+        let mut active = self.0.lock().unwrap_or_else(|error| error.into_inner());
+
+        if *active >= MAX_RENDERER_VIDEO_DECODER_WORKERS {
+            return Err("HTML video decoder-worker budget exhausted".to_owned());
+        }
+
+        *active += 1;
+        Ok(RendererVideoDecoderWorkerPermit {
+            budget: self.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn active_for_test(&self) -> usize {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl Drop for RendererVideoDecoderWorkerPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .budget
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *active = active.saturating_sub(1);
+    }
+}
+
+/// Accounts for converted frames retained by every player and decoder worker.
+#[derive(Clone, Default)]
+struct RendererVideoFrameBudget(Arc<Mutex<usize>>);
+
+struct RendererVideoFrameReservation {
+    budget: RendererVideoFrameBudget,
+    bytes: usize,
+}
+
+impl RendererVideoFrameBudget {
+    fn try_reserve(&self, bytes: usize) -> Result<RendererVideoFrameReservation, String> {
+        let mut used = self.0.lock().unwrap_or_else(|error| error.into_inner());
+
+        let next = used
+            .checked_add(bytes)
+            .ok_or_else(|| "HTML video decoded-frame budget overflow".to_owned())?;
+
+        if next > MAX_RENDERER_VIDEO_FRAME_MEMORY_BYTES {
+            return Err("aggregate HTML video decoded-frame memory budget exhausted".to_owned());
+        }
+
+        *used = next;
+        Ok(RendererVideoFrameReservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn used_bytes_for_test(&self) -> usize {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl RendererVideoFrameReservation {
+    /// Adjust the charge when a raw decoded frame becomes a retained pixel frame.
+    fn resize_to(&mut self, bytes: usize) -> Result<(), String> {
+        let mut used = self
+            .budget
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        if bytes > self.bytes {
+            let additional = bytes - self.bytes;
+            let next = used
+                .checked_add(additional)
+                .ok_or_else(|| "HTML video decoded-frame budget overflow".to_owned())?;
+
+            if next > MAX_RENDERER_VIDEO_FRAME_MEMORY_BYTES {
+                return Err("aggregate HTML video decoded-frame memory budget exhausted".to_owned());
+            }
+            *used = next;
+        } else {
+            *used = used.saturating_sub(self.bytes - bytes);
+        }
+
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for RendererVideoFrameReservation {
+    fn drop(&mut self) {
+        let mut used = self
+            .budget
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *used = used.saturating_sub(self.bytes);
+    }
+}
 
 pub(super) fn renderer_process_main() -> Result<(), Box<dyn Error>> {
     // Restrict the legacy renderer before its IPC handshake. On macOS this
@@ -195,6 +326,22 @@ pub(super) fn renderer_process_main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn enqueue_renderer_video_source(
+    sources: &mut VecDeque<(usize, String, bool)>,
+    node_index: usize,
+    src: String,
+    muted: bool,
+) -> bool {
+    if sources.len() >= MAX_IPC_HTML_VIDEO_NODES
+        || src.len() > MAX_RENDERER_HTML_VIDEO_SOURCE_URL_BYTES
+    {
+        return false;
+    }
+
+    sources.push_back((node_index, src, muted));
+    true
+}
+
 /// Find connected HTML video elements after the document's initial scripts
 /// have executed. Relative URLs are resolved by the owning browser session.
 fn renderer_document_video_sources(
@@ -206,6 +353,7 @@ fn renderer_document_video_sources(
         return sources;
     };
 
+    let mut skipped_sources = 0usize;
     let document = runtime.document();
     let mut pending = vec![document.root()];
 
@@ -230,7 +378,9 @@ fn renderer_document_video_sources(
                         .ok()
                         .flatten()
                         .is_some();
-                    sources.push_back((node_id.index(), src, muted));
+                    if !enqueue_renderer_video_source(&mut sources, node_id.index(), src, muted) {
+                        skipped_sources = skipped_sources.saturating_add(1);
+                    }
                 }
             }
         }
@@ -238,7 +388,371 @@ fn renderer_document_video_sources(
         pending.extend(node.children().iter().rev().copied());
     }
 
+    if skipped_sources > 0 {
+        eprintln!(
+            "Renderer skipped {skipped_sources} HTML video source(s):              per-document source count or URL-size policy reached."
+        );
+    }
+
     sources
+}
+
+enum RendererAudioWorkerMessage {
+    Frame {
+        generation: u64,
+        frame: AudioFrame,
+    },
+    Status {
+        generation: u64,
+        status: HtmlVideoAudioStatus,
+        media_time_seconds: f64,
+        playing: bool,
+    },
+    Failed {
+        generation: u64,
+        detail: String,
+        media_time_seconds: f64,
+        playing: bool,
+    },
+}
+
+#[derive(Default)]
+struct RendererAudioWorkerControl {
+    paused: bool,
+    pending_seek: Option<(f64, u64)>,
+    stopped: bool,
+}
+
+/// Decodes remote WebM Opus in the isolated renderer.
+///
+/// The bounded frame channel keeps decoded memory finite. Pause and seek
+/// controls are checked between packets; a seek advances the generation so
+/// queued packets from the previous position can be discarded by the runtime.
+struct RendererOpusAudioPlayback {
+    receiver: Receiver<RendererAudioWorkerMessage>,
+    control: Arc<(Mutex<RendererAudioWorkerControl>, Condvar)>,
+    generation: u64,
+    _worker: thread::JoinHandle<()>,
+}
+
+impl RendererOpusAudioPlayback {
+    fn spawn(
+        bytes: Arc<Vec<u8>>,
+        start_seconds: f64,
+        worker_budget: &RendererVideoDecoderWorkerBudget,
+    ) -> Result<Self, String> {
+        if !start_seconds.is_finite() || !(0.0..=86_400.0).contains(&start_seconds) {
+            return Err("Initial Opus audio timestamp is outside policy.".to_owned());
+        }
+
+        let worker_permit = worker_budget.try_reserve()?;
+        let (sender, receiver) = sync_channel(4);
+        let control = Arc::new((
+            Mutex::new(RendererAudioWorkerControl::default()),
+            Condvar::new(),
+        ));
+        let worker_control = Arc::clone(&control);
+
+        let worker = thread::Builder::new()
+            .name("katz-renderer-opus-decoder".to_owned())
+            .spawn(move || {
+                let _worker_permit = worker_permit;
+                decode_renderer_opus_audio(bytes, sender, worker_control, start_seconds, 1);
+            })
+            .map_err(|error| format!("Could not start isolated Opus decoder: {error}"))?;
+
+        Ok(Self {
+            receiver,
+            control,
+            generation: 1,
+            _worker: worker,
+        })
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        let (lock, wake) = &*self.control;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        state.paused = paused;
+        wake.notify_all();
+    }
+
+    fn seek(&mut self, target_seconds: f64) -> Result<(), String> {
+        if !target_seconds.is_finite() || !(0.0..=86_400.0).contains(&target_seconds) {
+            return Err("Opus seek timestamp is outside policy.".to_owned());
+        }
+
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| "Opus audio generation space exhausted.".to_owned())?;
+
+        let (lock, wake) = &*self.control;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Err("Opus audio worker has stopped.".to_owned());
+        }
+
+        state.pending_seek = Some((target_seconds, generation));
+        self.generation = generation;
+        wake.notify_all();
+        Ok(())
+    }
+
+    fn is_current_generation(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+
+    fn try_recv(&self) -> Result<RendererAudioWorkerMessage, TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+impl Drop for RendererOpusAudioPlayback {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.control;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        state.stopped = true;
+        wake.notify_all();
+        // The worker is detached on drop. Dropping its bounded receiver makes
+        // a pending send fail and lets it exit without blocking the GUI thread.
+    }
+}
+
+fn trim_renderer_audio_frame_to_start(frame: &mut AudioFrame, target: f64) -> bool {
+    if !target.is_finite()
+        || !(0.0..=86_400.0).contains(&target)
+        || frame.sample_rate == 0
+        || frame.channels == 0
+        || frame.channels > 8
+        || frame.samples.is_empty()
+        || frame.samples.len() % frame.channels != 0
+    {
+        return false;
+    }
+
+    let frame_count = frame.samples.len() / frame.channels;
+    let frame_start = frame
+        .timestamp_seconds
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(target);
+
+    if target <= frame_start {
+        frame.timestamp_seconds = Some(frame_start);
+        return true;
+    }
+
+    let frames_to_skip = ((target - frame_start) * f64::from(frame.sample_rate))
+        .ceil()
+        .clamp(0.0, frame_count as f64) as usize;
+
+    if frames_to_skip >= frame_count {
+        return false;
+    }
+
+    let samples_to_skip = frames_to_skip * frame.channels;
+    frame.samples.drain(..samples_to_skip);
+    frame.timestamp_seconds =
+        Some(frame_start + frames_to_skip as f64 / f64::from(frame.sample_rate));
+    !frame.samples.is_empty()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RendererAudioWorkerSendResult {
+    Sent,
+    Interrupted,
+    Stopped,
+}
+
+/// Send one decoded frame without trapping the decoder behind a full queue.
+/// Pause waits for playback to resume; seek and stop interrupt the pending
+/// frame so the worker can return to its control-state loop.
+fn send_renderer_audio_worker_frame(
+    sender: &SyncSender<RendererAudioWorkerMessage>,
+    frame: AudioFrame,
+    generation: u64,
+    control: &Arc<(Mutex<RendererAudioWorkerControl>, Condvar)>,
+) -> RendererAudioWorkerSendResult {
+    let mut message = Some(RendererAudioWorkerMessage::Frame { generation, frame });
+
+    loop {
+        let (lock, wake) = &**control;
+        let state = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+        if state.stopped {
+            return RendererAudioWorkerSendResult::Stopped;
+        }
+
+        if state
+            .pending_seek
+            .is_some_and(|(_, pending_generation)| pending_generation > generation)
+        {
+            return RendererAudioWorkerSendResult::Interrupted;
+        }
+
+        if state.paused {
+            let _state = wake
+                .wait_while(state, |state| {
+                    state.paused && state.pending_seek.is_none() && !state.stopped
+                })
+                .unwrap_or_else(|error| error.into_inner());
+            continue;
+        }
+
+        // try_send is nonblocking. Holding the control lock across this call
+        // prevents pause/seek from racing the decision to enqueue a frame.
+        match sender.try_send(message.take().expect("pending PCM frame must exist")) {
+            Ok(()) => return RendererAudioWorkerSendResult::Sent,
+            Err(TrySendError::Full(returned)) => message = Some(returned),
+            Err(TrySendError::Disconnected(_)) => {
+                return RendererAudioWorkerSendResult::Stopped;
+            }
+        }
+
+        drop(state);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn decode_renderer_opus_audio(
+    bytes: Arc<Vec<u8>>,
+    sender: SyncSender<RendererAudioWorkerMessage>,
+    control: Arc<(Mutex<RendererAudioWorkerControl>, Condvar)>,
+    initial_target: f64,
+    initial_generation: u64,
+) {
+    let open_decoder = |bytes: &Arc<Vec<u8>>| WebmOpusDecoder::from_shared_bytes(Arc::clone(bytes));
+
+    let mut target = initial_target;
+    let mut generation = initial_generation;
+    let mut last_media_time = initial_target;
+    let mut ended = false;
+
+    let mut decoder = match open_decoder(&bytes) {
+        Ok(decoder) => decoder,
+        Err(MediaError::Unsupported(_)) => {
+            let _ = sender.send(RendererAudioWorkerMessage::Status {
+                generation,
+                status: HtmlVideoAudioStatus::Unavailable,
+                media_time_seconds: initial_target,
+                playing: true,
+            });
+            return;
+        }
+        Err(error) => {
+            let _ = sender.send(RendererAudioWorkerMessage::Failed {
+                generation,
+                detail: error.to_string(),
+                media_time_seconds: initial_target,
+                playing: true,
+            });
+            return;
+        }
+    };
+
+    loop {
+        let (paused, seek, stopped) = {
+            let (lock, wake) = &*control;
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+            while (state.paused || ended) && state.pending_seek.is_none() && !state.stopped {
+                state = wake.wait(state).unwrap_or_else(|error| error.into_inner());
+            }
+
+            (state.paused, state.pending_seek.take(), state.stopped)
+        };
+
+        if stopped {
+            return;
+        }
+
+        if let Some((seek_seconds, seek_generation)) = seek {
+            target = seek_seconds;
+            generation = seek_generation;
+            last_media_time = target;
+            ended = false;
+
+            decoder = match open_decoder(&bytes) {
+                Ok(decoder) => decoder,
+                Err(error) => {
+                    let _ = sender.send(RendererAudioWorkerMessage::Failed {
+                        generation,
+                        detail: error.to_string(),
+                        media_time_seconds: target,
+                        playing: !paused,
+                    });
+                    return;
+                }
+            };
+        }
+
+        if paused {
+            continue;
+        }
+
+        match decoder.next_frame() {
+            Ok(Some(mut frame)) => {
+                if !trim_renderer_audio_frame_to_start(&mut frame, target) {
+                    continue;
+                }
+
+                let timestamp = frame.timestamp_seconds.unwrap_or(target);
+                let frame_count = frame.samples.len() / frame.channels;
+                let frame_end = timestamp + frame_count as f64 / f64::from(frame.sample_rate);
+
+                if !timestamp.is_finite()
+                    || !(0.0..=86_400.0).contains(&timestamp)
+                    || !frame_end.is_finite()
+                    || frame_end > 86_400.0
+                {
+                    let _ = sender.send(RendererAudioWorkerMessage::Failed {
+                        generation,
+                        detail: "Decoded Opus timestamp is outside policy.".to_owned(),
+                        media_time_seconds: last_media_time,
+                        playing: true,
+                    });
+                    return;
+                }
+
+                last_media_time = frame_end;
+
+                match send_renderer_audio_worker_frame(&sender, frame, generation, &control) {
+                    RendererAudioWorkerSendResult::Sent => {}
+                    // The outer loop consumes the pending seek and advances
+                    // the decoder generation before producing another frame.
+                    RendererAudioWorkerSendResult::Interrupted => continue,
+                    RendererAudioWorkerSendResult::Stopped => return,
+                }
+            }
+            Ok(None) => {
+                let playing = {
+                    let (lock, _) = &*control;
+                    let state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    !state.paused
+                };
+
+                // Keep the worker alive at EOF. A later seek reopens the
+                // decoder and resumes at the new generation.
+                ended = true;
+                let _ = sender.send(RendererAudioWorkerMessage::Status {
+                    generation,
+                    status: HtmlVideoAudioStatus::Ended,
+                    media_time_seconds: last_media_time,
+                    playing,
+                });
+            }
+            Err(error) => {
+                let (lock, _) = &*control;
+                let state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                let _ = sender.send(RendererAudioWorkerMessage::Failed {
+                    generation,
+                    detail: error.to_string(),
+                    media_time_seconds: last_media_time,
+                    playing: !state.paused,
+                });
+                return;
+            }
+        }
+    }
 }
 
 struct RendererDecodedVideoFrame {
@@ -246,6 +760,7 @@ struct RendererDecodedVideoFrame {
     height: u32,
     timestamp_seconds: Option<f64>,
     pixels: Vec<u32>,
+    _reservation: RendererVideoFrameReservation,
 }
 
 enum RendererVideoWorkerMessage {
@@ -259,9 +774,13 @@ enum RendererVideoWorkerMessage {
 /// channel bounds queued decoded-frame memory.
 struct RendererVideoPlayback {
     receiver: Receiver<RendererVideoWorkerMessage>,
+    video_worker_cancellation: RendererVideoWorkerCancellation,
     current_frame: Option<RendererDecodedVideoFrame>,
     next_frame: Option<RendererDecodedVideoFrame>,
     source_bytes: Arc<Vec<u8>>,
+    worker_budget: RendererVideoDecoderWorkerBudget,
+    video_frame_budget: RendererVideoFrameBudget,
+    audio: Option<RendererOpusAudioPlayback>,
     muted: bool,
     waiting_for_audio: bool,
     audio_clock_seconds: Option<f64>,
@@ -276,20 +795,48 @@ struct RendererVideoPlayback {
     finished: bool,
 }
 
+impl Drop for RendererVideoPlayback {
+    fn drop(&mut self) {
+        self.video_worker_cancellation.cancel();
+    }
+}
+
 impl RendererVideoPlayback {
-    fn spawn_shared_bytes(bytes: Arc<Vec<u8>>, muted: bool) -> Result<Self, Box<dyn Error>> {
+    fn spawn_shared_bytes(
+        bytes: Arc<Vec<u8>>,
+        muted: bool,
+        worker_budget: RendererVideoDecoderWorkerBudget,
+        video_frame_budget: RendererVideoFrameBudget,
+    ) -> Result<Self, Box<dyn Error>> {
+        let worker_permit = worker_budget.try_reserve().map_err(io::Error::other)?;
         let (sender, receiver) = sync_channel(2);
 
         let worker_bytes = Arc::clone(&bytes);
+        let worker_frame_budget = video_frame_budget.clone();
+        let video_worker_cancellation = RendererVideoWorkerCancellation::default();
+        let worker_cancellation = video_worker_cancellation.clone();
         thread::Builder::new()
             .name("katz-renderer-vp9-decoder".to_owned())
-            .spawn(move || decode_renderer_video(worker_bytes, sender, None))?;
+            .spawn(move || {
+                let _worker_permit = worker_permit;
+                decode_renderer_video(
+                    worker_bytes,
+                    sender,
+                    None,
+                    worker_frame_budget,
+                    worker_cancellation,
+                );
+            })?;
 
         Ok(Self {
             receiver,
+            video_worker_cancellation,
             current_frame: None,
             next_frame: None,
             source_bytes: bytes,
+            worker_budget,
+            video_frame_budget,
+            audio: None,
             muted,
             waiting_for_audio: !muted,
             audio_clock_seconds: None,
@@ -303,6 +850,32 @@ impl RendererVideoPlayback {
             scrub_preview_seconds: None,
             finished: false,
         })
+    }
+
+    fn start_audio_worker(&mut self) -> Result<(), String> {
+        if self.muted {
+            return Ok(());
+        }
+
+        self.audio = Some(RendererOpusAudioPlayback::spawn(
+            Arc::clone(&self.source_bytes),
+            0.0,
+            &self.worker_budget,
+        )?);
+        Ok(())
+    }
+
+    fn take_audio_worker_message(&self) -> Result<RendererAudioWorkerMessage, TryRecvError> {
+        self.audio
+            .as_ref()
+            .ok_or(TryRecvError::Disconnected)?
+            .try_recv()
+    }
+
+    fn is_current_audio_generation(&self, generation: u64) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.is_current_generation(generation))
     }
 
     fn frame(&self) -> Option<&RendererDecodedVideoFrame> {
@@ -331,6 +904,9 @@ impl RendererVideoPlayback {
 
         self.audio_clock_playing = playing;
         self.waiting_for_audio = false;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(!playing);
+        }
 
         if audio_available {
             self.audio_clock_seconds = Some(media_time_seconds);
@@ -373,6 +949,9 @@ impl RendererVideoPlayback {
     fn toggle_play_pause(&mut self, now: Instant) {
         if self.waiting_for_audio || self.audio_clock_seconds.is_some() {
             self.audio_clock_playing = !self.audio_clock_playing;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_paused(!self.audio_clock_playing);
+            }
             if self.audio_clock_seconds.is_some() {
                 self.paused_at = if self.audio_clock_playing {
                     None
@@ -389,6 +968,10 @@ impl RendererVideoPlayback {
             }
         } else {
             self.paused_at = Some(now);
+        }
+
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(self.paused_at.is_some());
         }
     }
 
@@ -415,15 +998,30 @@ impl RendererVideoPlayback {
             return Err("Video seek timestamp is invalid.".to_owned());
         }
 
+        let worker_permit = self.worker_budget.try_reserve()?;
         let bytes = Arc::clone(&self.source_bytes);
+        let video_frame_budget = self.video_frame_budget.clone();
         let (sender, receiver) = sync_channel(2);
+        let video_worker_cancellation = RendererVideoWorkerCancellation::default();
+        let worker_cancellation = video_worker_cancellation.clone();
         thread::Builder::new()
             .name("katz-renderer-vp9-seek".to_owned())
             .spawn(move || {
-                decode_renderer_video(bytes, sender, Some(absolute_target));
+                let _worker_permit = worker_permit;
+                decode_renderer_video(
+                    bytes,
+                    sender,
+                    Some(absolute_target),
+                    video_frame_budget,
+                    worker_cancellation,
+                );
             })
             .map_err(|error| format!("Could not start video seek worker: {error}"))?;
 
+        // Signal the old decoder before dropping its receiver. Dropping that
+        // receiver also releases a worker blocked on its bounded frame queue.
+        self.video_worker_cancellation.cancel();
+        self.video_worker_cancellation = video_worker_cancellation;
         self.receiver = receiver;
         self.next_frame = None;
         self.finished = false;
@@ -437,6 +1035,11 @@ impl RendererVideoPlayback {
             self.waiting_for_audio = true;
             self.audio_clock_seconds = None;
             self.audio_clock_playing = resume_after_seek;
+        }
+
+        if let Some(audio) = self.audio.as_mut() {
+            audio.seek(absolute_target)?;
+            audio.set_paused(!resume_after_seek);
         }
 
         Ok(())
@@ -565,61 +1168,111 @@ impl RendererVideoPlayback {
     }
 }
 
-fn decode_renderer_video(
-    bytes: Arc<Vec<u8>>,
-    sender: SyncSender<RendererVideoWorkerMessage>,
-    target_timestamp_seconds: Option<f64>,
-) {
-    let result = (|| -> Result<(), String> {
-        let mut decoder =
-            WebmVp9Decoder::from_shared_bytes(bytes).map_err(|error| error.to_string())?;
+fn flush_renderer_opus_audio_events(
+    loader: &IpcResourceLoader,
+    players: &mut HashMap<usize, RendererVideoPlayback>,
+) -> Result<bool, Box<dyn Error>> {
+    let mut audio_changed = false;
 
-        sender
-            .send(RendererVideoWorkerMessage::Duration(
-                decoder.duration_seconds(),
-            ))
-            .map_err(|_| "Renderer video playback receiver was closed.".to_owned())?;
+    for (&node_index, playback) in players.iter_mut() {
+        while let Ok(message) = playback.take_audio_worker_message() {
+            match message {
+                RendererAudioWorkerMessage::Frame { generation, frame } => {
+                    if !playback.is_current_audio_generation(generation) {
+                        continue;
+                    }
 
-        let mut last_before_target = None;
-        let mut reached_target = false;
+                    let Some(timestamp) = frame
+                        .timestamp_seconds
+                        .filter(|value| value.is_finite() && (0.0..=86_400.0).contains(value))
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "child Opus decoder produced an invalid PCM timestamp",
+                        )
+                        .into());
+                    };
 
-        while let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
-            let before_target = target_timestamp_seconds.is_some_and(|target| {
-                frame
-                    .timestamp_seconds()
-                    .is_some_and(|timestamp| timestamp < target)
-            });
+                    let channels = u8::try_from(frame.channels).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "child Opus decoder produced an invalid channel count",
+                        )
+                    })?;
+                    let timestamp_micros = (timestamp * 1_000_000.0).round() as u64;
 
-            if before_target {
-                last_before_target = Some(frame);
-                continue;
+                    loader
+                        .send_html_video_pcm_frame(
+                            node_index,
+                            frame.sample_rate,
+                            channels,
+                            timestamp_micros,
+                            &frame.samples,
+                        )
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "could not send decoded HTML video PCM to the audio host: {error:?}"
+                            ))
+                        })?;
+                    audio_changed = true;
+                }
+                RendererAudioWorkerMessage::Status {
+                    generation,
+                    status,
+                    media_time_seconds,
+                    playing,
+                } => {
+                    if !playback.is_current_audio_generation(generation) {
+                        continue;
+                    }
+
+                    loader
+                        .send_html_video_audio_status(
+                            node_index,
+                            status,
+                            media_time_seconds,
+                            playing,
+                        )
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "could not send HTML video audio status: {error:?}"
+                            ))
+                        })?;
+                }
+                RendererAudioWorkerMessage::Failed {
+                    generation,
+                    detail,
+                    media_time_seconds,
+                    playing,
+                } => {
+                    if !playback.is_current_audio_generation(generation) {
+                        continue;
+                    }
+
+                    eprintln!(
+                        "Renderer HTML video Opus decode failed for DOM node {node_index}: {detail}"
+                    );
+                    loader
+                        .send_html_video_audio_status(
+                            node_index,
+                            HtmlVideoAudioStatus::Unavailable,
+                            media_time_seconds,
+                            playing,
+                        )
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "could not report unavailable HTML video audio: {error:?}"
+                            ))
+                        })?;
+                }
             }
-
-            send_renderer_decoded_frame(&sender, frame)?;
-            reached_target = true;
         }
+    }
 
-        if !reached_target {
-            if let Some(frame) = last_before_target {
-                send_renderer_decoded_frame(&sender, frame)?;
-            }
-        }
-
-        Ok(())
-    })();
-
-    let terminal = match result {
-        Ok(()) => RendererVideoWorkerMessage::Finished,
-        Err(error) => RendererVideoWorkerMessage::Failed(error),
-    };
-
-    let _ = sender.send(terminal);
+    Ok(audio_changed)
 }
 
-fn send_renderer_decoded_frame(
-    sender: &SyncSender<RendererVideoWorkerMessage>,
-    frame: VideoFrame,
-) -> Result<(), String> {
+fn renderer_video_frame_bytes(frame: &VideoFrame) -> Result<usize, String> {
     let pixel_count = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .ok_or_else(|| "Decoded renderer video dimensions overflow.".to_owned())?;
@@ -633,27 +1286,156 @@ fn send_renderer_decoded_frame(
         || frame.width > MAX_IPC_RENDERER_FRAME_DIMENSION
         || frame.height > MAX_IPC_RENDERER_FRAME_DIMENSION
         || pixel_count > MAX_IPC_RENDERER_FRAME_PIXELS
+        || pixel_count > MAX_RENDERER_VIDEO_DECODED_FRAME_PIXELS
         || frame.rgba.len() != expected_bytes
     {
-        return Err("Decoded renderer video frame exceeds dimension or buffer policy.".into());
+        return Err(
+            "Decoded renderer video frame exceeds dimension, pixel, or buffer policy.".to_owned(),
+        );
+    }
+
+    Ok(expected_bytes)
+}
+
+fn decode_renderer_video(
+    bytes: Arc<Vec<u8>>,
+    sender: SyncSender<RendererVideoWorkerMessage>,
+    target_timestamp_seconds: Option<f64>,
+    frame_budget: RendererVideoFrameBudget,
+    cancellation: RendererVideoWorkerCancellation,
+) {
+    if cancellation.is_cancelled() {
+        return;
+    }
+
+    let result = (|| -> Result<(), String> {
+        let mut decoder = WebmVp9Decoder::from_shared_bytes_with_pixel_limit(
+            bytes,
+            MAX_RENDERER_VIDEO_DECODED_FRAME_PIXELS as u64,
+        )
+        .map_err(|error| error.to_string())?;
+
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+
+        sender
+            .send(RendererVideoWorkerMessage::Duration(
+                decoder.duration_seconds(),
+            ))
+            .map_err(|_| "Renderer video playback receiver was closed.".to_owned())?;
+
+        // Seeking past the final frame keeps only one raw frame, with its
+        // memory charged until it is either converted or discarded.
+        let mut last_before_target: Option<(VideoFrame, RendererVideoFrameReservation)> = None;
+        let mut reached_target = false;
+
+        loop {
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+
+            let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? else {
+                break;
+            };
+
+            // A packet already in progress may finish after cancellation.
+            // Discard it before reserving memory or publishing a stale frame.
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+
+            let before_target = target_timestamp_seconds.is_some_and(|target| {
+                frame
+                    .timestamp_seconds()
+                    .is_some_and(|timestamp| timestamp < target)
+            });
+
+            if before_target {
+                drop(last_before_target.take());
+                let raw_bytes = renderer_video_frame_bytes(&frame)?;
+                let reservation = frame_budget.try_reserve(raw_bytes)?;
+                last_before_target = Some((frame, reservation));
+                continue;
+            }
+
+            // The retained pre-seek frame is no longer needed once a frame at
+            // or after the target is found.
+            drop(last_before_target.take());
+            send_renderer_decoded_frame(&sender, frame, &frame_budget, None)?;
+            reached_target = true;
+        }
+
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+
+        if !reached_target {
+            if let Some((frame, reservation)) = last_before_target {
+                send_renderer_decoded_frame(&sender, frame, &frame_budget, Some(reservation))?;
+            }
+        }
+
+        Ok(())
+    })();
+
+    if cancellation.is_cancelled() {
+        return;
+    }
+
+    let terminal = match result {
+        Ok(()) => RendererVideoWorkerMessage::Finished,
+        Err(error) => RendererVideoWorkerMessage::Failed(error),
+    };
+
+    let _ = sender.send(terminal);
+}
+
+fn send_renderer_decoded_frame(
+    sender: &SyncSender<RendererVideoWorkerMessage>,
+    frame: VideoFrame,
+    frame_budget: &RendererVideoFrameBudget,
+    existing_reservation: Option<RendererVideoFrameReservation>,
+) -> Result<(), String> {
+    let width = frame.width;
+    let height = frame.height;
+    let expected_bytes = renderer_video_frame_bytes(&frame)?;
+
+    // During conversion both the decoder's RGBA buffer and the retained u32
+    // pixel buffer coexist. Account for both, then release the RGBA portion.
+    let conversion_peak_bytes = expected_bytes
+        .checked_mul(2)
+        .ok_or_else(|| "Decoded renderer video conversion size overflow.".to_owned())?;
+
+    let mut reservation = match existing_reservation {
+        Some(mut reservation) => {
+            reservation.resize_to(conversion_peak_bytes)?;
+            reservation
+        }
+        None => frame_budget.try_reserve(conversion_peak_bytes)?,
+    };
+
+    let pixel_count = expected_bytes / std::mem::size_of::<u32>();
+    let mut pixels = Vec::with_capacity(pixel_count);
+    for rgba in frame.rgba.chunks_exact(4) {
+        pixels.push((u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]));
     }
 
     let timestamp_seconds = frame
         .timestamp_seconds()
         .filter(|seconds| seconds.is_finite());
 
-    let mut pixels = Vec::with_capacity(pixel_count);
-    for rgba in frame.rgba.chunks_exact(4) {
-        pixels.push((u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]));
-    }
+    drop(frame);
+    reservation.resize_to(expected_bytes)?;
 
     sender
         .send(RendererVideoWorkerMessage::Frame(
             RendererDecodedVideoFrame {
-                width: frame.width,
-                height: frame.height,
+                width,
+                height,
                 timestamp_seconds,
                 pixels,
+                _reservation: reservation,
             },
         ))
         .map_err(|_| "Renderer video playback receiver was closed.".to_owned())
@@ -1201,6 +1983,8 @@ fn run_renderer_document_input_loop(
     };
     let mut pointer_position = (0.0_f64, -1.0_f64);
     let mut html_video_players: HashMap<usize, RendererVideoPlayback> = HashMap::new();
+    let video_decoder_worker_budget = RendererVideoDecoderWorkerBudget::default();
+    let video_frame_budget = RendererVideoFrameBudget::default();
     let mut video_pointer_capture: Option<RendererVideoPointerCapture> = None;
     let mut touch_drag_active = false;
     let mut touch_timeline_dragging = false;
@@ -1258,16 +2042,32 @@ fn run_renderer_document_input_loop(
                 continue;
             };
 
-            loader
-                .send_html_video_media(node_index, &resource.body, muted)
-                .map_err(|error| {
-                    io::Error::other(format!(
-                        "could not transfer HTML video bytes to the trusted audio host: {error:?}"
-                    ))
-                })?;
-
-            match RendererVideoPlayback::spawn_shared_bytes(Arc::new(resource.body), muted) {
-                Ok(playback) => {
+            match RendererVideoPlayback::spawn_shared_bytes(
+                Arc::new(resource.body),
+                muted,
+                video_decoder_worker_budget.clone(),
+                video_frame_budget.clone(),
+            ) {
+                Ok(mut playback) => {
+                    if let Err(error) = playback.start_audio_worker() {
+                        eprintln!(
+                            "Renderer could not start HTML video Opus worker for DOM node {node_index}: {error}"
+                        );
+                        if !muted {
+                            loader
+                                .send_html_video_audio_status(
+                                    node_index,
+                                    HtmlVideoAudioStatus::Unavailable,
+                                    0.0,
+                                    true,
+                                )
+                                .map_err(|status_error| {
+                                    io::Error::other(format!(
+                                        "could not report unavailable HTML video audio: {status_error:?}"
+                                    ))
+                                })?;
+                        }
+                    }
                     html_video_players.insert(node_index, playback);
                     eprintln!(
                         "Renderer started HTML WebM video for DOM node {node_index}: {}",
@@ -1287,6 +2087,8 @@ fn run_renderer_document_input_loop(
             &mut queued_html_video_sources,
             &mut pending_html_video_requests,
         );
+
+        flush_renderer_opus_audio_events(loader, &mut html_video_players)?;
 
         let video_changed = {
             let now = Instant::now();
@@ -2348,4 +3150,441 @@ pub(super) fn renderer_document_process_main() -> Result<(), Box<dyn Error>> {
     drop(lifecycle_loader);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod renderer_video_resource_budget_tests {
+    use super::*;
+
+    #[test]
+    fn source_admission_stops_at_document_limit_and_url_size_limit() {
+        let mut sources = VecDeque::new();
+
+        for node_index in 0..MAX_IPC_HTML_VIDEO_NODES {
+            assert!(enqueue_renderer_video_source(
+                &mut sources,
+                node_index,
+                format!("https://example.test/{node_index}.webm"),
+                false,
+            ));
+        }
+
+        assert_eq!(sources.len(), MAX_IPC_HTML_VIDEO_NODES);
+        assert!(!enqueue_renderer_video_source(
+            &mut sources,
+            99,
+            "https://example.test/extra.webm".to_owned(),
+            false,
+        ));
+        assert_eq!(sources.len(), MAX_IPC_HTML_VIDEO_NODES);
+
+        let mut empty = VecDeque::new();
+        assert!(!enqueue_renderer_video_source(
+            &mut empty,
+            100,
+            "x".repeat(MAX_RENDERER_HTML_VIDEO_SOURCE_URL_BYTES + 1),
+            false,
+        ));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn decoder_worker_budget_caps_live_workers_and_releases_permits() {
+        let budget = RendererVideoDecoderWorkerBudget::default();
+        let mut permits = Vec::new();
+
+        for _ in 0..MAX_RENDERER_VIDEO_DECODER_WORKERS {
+            permits.push(budget.try_reserve().unwrap());
+        }
+
+        assert_eq!(budget.active_for_test(), MAX_RENDERER_VIDEO_DECODER_WORKERS);
+        assert!(budget.try_reserve().is_err());
+
+        drop(permits.pop());
+        assert_eq!(
+            budget.active_for_test(),
+            MAX_RENDERER_VIDEO_DECODER_WORKERS - 1
+        );
+
+        permits.push(budget.try_reserve().unwrap());
+        assert_eq!(budget.active_for_test(), MAX_RENDERER_VIDEO_DECODER_WORKERS);
+
+        drop(permits);
+        assert_eq!(budget.active_for_test(), 0);
+    }
+
+    #[test]
+    fn decoded_frame_budget_accounts_for_growth_and_releases_on_drop() {
+        let budget = RendererVideoFrameBudget::default();
+        let mut first = budget.try_reserve(16).unwrap();
+
+        assert_eq!(budget.used_bytes_for_test(), 16);
+        first.resize_to(32).unwrap();
+        assert_eq!(budget.used_bytes_for_test(), 32);
+
+        let remaining = MAX_RENDERER_VIDEO_FRAME_MEMORY_BYTES - 32;
+        let second = budget.try_reserve(remaining).unwrap();
+
+        assert_eq!(
+            budget.used_bytes_for_test(),
+            MAX_RENDERER_VIDEO_FRAME_MEMORY_BYTES
+        );
+        assert!(budget.try_reserve(1).is_err());
+
+        drop(first);
+        assert_eq!(budget.used_bytes_for_test(), remaining);
+
+        drop(second);
+        assert_eq!(budget.used_bytes_for_test(), 0);
+    }
+}
+
+#[cfg(test)]
+mod renderer_audio_worker_backpressure_tests {
+    use super::*;
+
+    fn test_frame() -> AudioFrame {
+        AudioFrame {
+            sample_rate: 48_000,
+            channels: 2,
+            timestamp_seconds: Some(0.0),
+            samples: vec![0.25, -0.25],
+        }
+    }
+
+    #[test]
+    fn full_pcm_queue_is_interrupted_by_a_new_seek() {
+        let (sender, receiver) = sync_channel(1);
+        assert!(
+            sender
+                .try_send(RendererAudioWorkerMessage::Frame {
+                    generation: 1,
+                    frame: test_frame(),
+                })
+                .is_ok()
+        );
+
+        let control = Arc::new((
+            Mutex::new(RendererAudioWorkerControl::default()),
+            Condvar::new(),
+        ));
+        let worker_control = Arc::clone(&control);
+        let worker_sender = sender.clone();
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+
+        let worker = thread::spawn(move || {
+            let _ = started_sender.send(());
+            send_renderer_audio_worker_frame(&worker_sender, test_frame(), 1, &worker_control)
+        });
+
+        started_receiver.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+
+        {
+            let (lock, wake) = &*control;
+            let mut state = lock.lock().unwrap();
+            state.pending_seek = Some((12.0, 2));
+            wake.notify_all();
+        }
+
+        assert_eq!(
+            worker.join().unwrap(),
+            RendererAudioWorkerSendResult::Interrupted
+        );
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RendererAudioWorkerMessage::Frame { generation: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn paused_pcm_worker_waits_until_resumed() {
+        let (sender, receiver) = sync_channel(1);
+        let control = Arc::new((
+            Mutex::new(RendererAudioWorkerControl {
+                paused: true,
+                ..RendererAudioWorkerControl::default()
+            }),
+            Condvar::new(),
+        ));
+
+        let worker_control = Arc::clone(&control);
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+
+        let worker = thread::spawn(move || {
+            let _ = started_sender.send(());
+            send_renderer_audio_worker_frame(&sender, test_frame(), 1, &worker_control)
+        });
+
+        started_receiver.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        {
+            let (lock, wake) = &*control;
+            let mut state = lock.lock().unwrap();
+            state.paused = false;
+            wake.notify_all();
+        }
+
+        assert_eq!(worker.join().unwrap(), RendererAudioWorkerSendResult::Sent);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RendererAudioWorkerMessage::Frame { generation: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn stopped_pcm_worker_does_not_wait_for_queue_capacity() {
+        let (sender, _receiver) = sync_channel(1);
+        assert!(
+            sender
+                .try_send(RendererAudioWorkerMessage::Frame {
+                    generation: 1,
+                    frame: test_frame(),
+                })
+                .is_ok()
+        );
+
+        let control = Arc::new((
+            Mutex::new(RendererAudioWorkerControl {
+                stopped: true,
+                ..RendererAudioWorkerControl::default()
+            }),
+            Condvar::new(),
+        ));
+
+        assert_eq!(
+            send_renderer_audio_worker_frame(&sender, test_frame(), 1, &control),
+            RendererAudioWorkerSendResult::Stopped
+        );
+    }
+}
+
+#[cfg(test)]
+mod renderer_audio_worker_lifecycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn seek_invalidates_old_generation_and_drop_wakes_worker() {
+        let (_sender, receiver) = sync_channel::<RendererAudioWorkerMessage>(4);
+
+        let control = Arc::new((
+            Mutex::new(RendererAudioWorkerControl::default()),
+            Condvar::new(),
+        ));
+        let worker_control = Arc::clone(&control);
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let worker_exit_signal = Arc::clone(&worker_exited);
+
+        // Model the decoder's wait loop so that worker shutdown is verified
+        // deterministically without decoding media or requiring an audio device.
+        let worker = thread::Builder::new()
+            .name("katz-renderer-audio-lifecycle-test".to_owned())
+            .spawn(move || {
+                let (lock, wake) = &*worker_control;
+                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+                while !state.stopped {
+                    state = wake.wait(state).unwrap_or_else(|error| error.into_inner());
+                }
+
+                worker_exit_signal.store(true, Ordering::Release);
+            })
+            .unwrap();
+
+        let mut playback = RendererOpusAudioPlayback {
+            receiver,
+            control: Arc::clone(&control),
+            generation: 1,
+            _worker: worker,
+        };
+
+        assert!(playback.is_current_generation(1));
+
+        playback.set_paused(true);
+        playback.seek(0.25).unwrap();
+
+        assert!(!playback.is_current_generation(1));
+        assert!(playback.is_current_generation(2));
+
+        {
+            let (lock, _) = &*control;
+            let state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            assert_eq!(state.pending_seek, Some((0.25, 2)));
+            assert!(!state.stopped);
+        }
+
+        drop(playback);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker_exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+
+        assert!(
+            worker_exited.load(Ordering::Acquire),
+            "dropping playback must signal and wake its waiting worker"
+        );
+
+        let (lock, _) = &*control;
+        assert!(
+            lock.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .stopped
+        );
+    }
+
+    #[test]
+    fn opus_worker_can_seek_after_end_of_stream() {
+        const FIXTURE: &[u8] = include_bytes!("../../katz-media/tests/fixtures/tiny-vp9-opus.webm");
+
+        let budget = RendererVideoDecoderWorkerBudget::default();
+        let mut playback =
+            RendererOpusAudioPlayback::spawn(Arc::new(FIXTURE.to_vec()), 0.0, &budget)
+                .expect("combined VP9/Opus fixture should start");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reached_end = false;
+
+        while Instant::now() < deadline {
+            loop {
+                match playback.try_recv() {
+                    Ok(RendererAudioWorkerMessage::Status {
+                        generation: 1,
+                        status: HtmlVideoAudioStatus::Ended,
+                        ..
+                    }) => reached_end = true,
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            }
+
+            if reached_end {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(reached_end, "Opus worker should report end of stream");
+
+        playback
+            .seek(0.0)
+            .expect("seek after end of stream should be accepted");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received_new_generation_frame = false;
+
+        while Instant::now() < deadline {
+            loop {
+                match playback.try_recv() {
+                    Ok(RendererAudioWorkerMessage::Frame { generation: 2, .. }) => {
+                        received_new_generation_frame = true;
+                    }
+                    Ok(_) => {}
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            }
+
+            if received_new_generation_frame {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            received_new_generation_frame,
+            "seeking after EOF must produce PCM from the new generation"
+        );
+
+        drop(playback);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while budget.active_for_test() != 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+
+        assert_eq!(
+            budget.active_for_test(),
+            0,
+            "dropping playback must release the decoder worker permit"
+        );
+    }
+}
+
+#[cfg(test)]
+mod renderer_video_worker_lifecycle_tests {
+    use super::*;
+
+    const FIXTURE: &[u8] = include_bytes!("../../katz-media/tests/fixtures/tiny-vp9.webm");
+
+    fn wait_for_worker_budget(budget: &RendererVideoDecoderWorkerBudget, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while budget.active_for_test() != expected && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(budget.active_for_test(), expected);
+    }
+
+    #[test]
+    fn dropping_video_playback_cancels_worker_and_releases_permit() {
+        let worker_budget = RendererVideoDecoderWorkerBudget::default();
+        let frame_budget = RendererVideoFrameBudget::default();
+
+        let playback = RendererVideoPlayback::spawn_shared_bytes(
+            Arc::new(FIXTURE.to_vec()),
+            true,
+            worker_budget.clone(),
+            frame_budget,
+        )
+        .expect("VP9 fixture should start");
+
+        assert_eq!(worker_budget.active_for_test(), 1);
+        drop(playback);
+        wait_for_worker_budget(&worker_budget, 0);
+    }
+
+    #[test]
+    fn repeated_video_seeks_cancel_superseded_workers() {
+        let worker_budget = RendererVideoDecoderWorkerBudget::default();
+        let frame_budget = RendererVideoFrameBudget::default();
+
+        let mut playback = RendererVideoPlayback::spawn_shared_bytes(
+            Arc::new(FIXTURE.to_vec()),
+            true,
+            worker_budget.clone(),
+            frame_budget,
+        )
+        .expect("VP9 fixture should start");
+
+        // A known duration lets the test exercise the same seek path used by
+        // the renderer without depending on wall-clock playback.
+        playback.duration_seconds = Some(2.0);
+
+        for _ in 0..16 {
+            playback
+                .seek_to_seconds(0.0, Instant::now(), false)
+                .expect("replacement seek worker should start");
+
+            // The previous worker must observe cancellation and release its
+            // permit before the next iteration starts another worker.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while worker_budget.active_for_test() > 1 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(
+                worker_budget.active_for_test() <= 1,
+                "superseded video decoder workers must not accumulate"
+            );
+        }
+
+        drop(playback);
+        wait_for_worker_budget(&worker_budget, 0);
+    }
 }

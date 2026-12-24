@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Current renderer IPC protocol version.
-pub const IPC_PROTOCOL_VERSION: u16 = 12;
+pub const IPC_PROTOCOL_VERSION: u16 = 14;
 
 /// Maximum serialized message size, excluding the four-byte length prefix.
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
@@ -36,6 +36,30 @@ impl IpcMessage {
 pub const MAX_IPC_RESOURCE_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum media timeline position accepted over renderer IPC (24 hours).
 pub const MAX_IPC_HTML_VIDEO_TIME_MICROS: u64 = 86_400_000_000;
+/// Maximum distinct HTML video nodes authorized to send media events per document.
+pub const MAX_IPC_HTML_VIDEO_NODES: usize = 4;
+
+/// Maximum interleaved f32 samples in one isolated HTML video PCM frame.
+/// Opus packets are limited to 5,760 frames per channel and eight channels.
+pub const MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES: usize = 5_760 * 8;
+/// Maximum raw PCM payload per isolated HTML video IPC frame.
+pub const MAX_IPC_HTML_VIDEO_PCM_FRAME_BYTES: usize =
+    MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES * std::mem::size_of::<f32>();
+pub const MIN_IPC_HTML_VIDEO_PCM_SAMPLE_RATE: u32 = 8_000;
+pub const MAX_IPC_HTML_VIDEO_PCM_SAMPLE_RATE: u32 = 192_000;
+pub const MAX_IPC_HTML_VIDEO_PCM_CHANNELS: u8 = 8;
+
+/// One validated PCM packet received from an isolated renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssembledRendererAudioFrame {
+    pub node_index: u32,
+    pub frame_id: u64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub timestamp_micros: u64,
+    /// Interleaved little-endian f32 samples decoded into host-native values.
+    pub samples: Vec<f32>,
+}
 
 /// Maximum top-level document body accepted by the IPC protocol.
 pub const MAX_IPC_DOCUMENT_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -119,6 +143,14 @@ pub enum HtmlVideoPlaybackCommand {
     Play,
     Pause,
     Seek { resume_after_seek: bool },
+}
+
+/// Status emitted by the isolated renderer's HTML video audio decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HtmlVideoAudioStatus {
+    Unavailable,
+    Ended,
 }
 
 /// Versioned browser-renderer process and resource-broker messages.
@@ -228,28 +260,33 @@ pub enum IpcMessageKind {
         destination: String,
     },
 
-    RendererHtmlVideoMediaStart {
-        document_context_id: [u8; 16],
-        node_index: u32,
-        total_bytes: u32,
-        muted: bool,
-    },
-    RendererHtmlVideoMediaChunk {
-        document_context_id: [u8; 16],
-        node_index: u32,
-        offset: u32,
-        bytes: Vec<u8>,
-    },
-    RendererHtmlVideoMediaComplete {
-        document_context_id: [u8; 16],
-        node_index: u32,
-        total_bytes: u32,
-    },
     RendererHtmlVideoPlayback {
         document_context_id: [u8; 16],
         node_index: u32,
         command: HtmlVideoPlaybackCommand,
         media_time_micros: u64,
+    },
+
+    /// Renderer announces a raw interleaved f32 PCM payload immediately
+    /// following this header. The payload is bounded and context-bound.
+    RendererHtmlVideoPcmFrameStart {
+        document_context_id: [u8; 16],
+        node_index: u32,
+        frame_id: u64,
+        sample_rate: u32,
+        channels: u8,
+        timestamp_micros: u64,
+        sample_count: u32,
+        byte_len: u32,
+    },
+
+    /// Renderer reports the state of the isolated HTML video audio decoder.
+    RendererHtmlVideoAudioStatus {
+        document_context_id: [u8; 16],
+        node_index: u32,
+        status: HtmlVideoAudioStatus,
+        media_time_micros: u64,
+        playing: bool,
     },
 
     /// Renderer announces a raw binary frame immediately following this header.
@@ -602,44 +639,73 @@ fn validate_message(message: &IpcMessage) -> io::Result<()> {
                 ));
             }
         }
-        IpcMessageKind::RendererHtmlVideoMediaStart {
+        IpcMessageKind::RendererHtmlVideoAudioStatus {
             document_context_id,
-            total_bytes,
-            ..
-        }
-        | IpcMessageKind::RendererHtmlVideoMediaComplete {
-            document_context_id,
-            total_bytes,
+            media_time_micros,
             ..
         } => {
             if message.request_id != 0 || document_context_id.iter().all(|byte| *byte == 0) {
                 return Err(invalid(
-                    "HTML video media transfer requires control ID zero and a nonzero context",
+                    "HTML video audio status requires control ID zero and a nonzero context",
                 ));
             }
-            if *total_bytes == 0 || *total_bytes as usize > MAX_IPC_RESOURCE_BODY_BYTES {
-                return Err(invalid("HTML video media size is outside policy"));
+            if *media_time_micros > MAX_IPC_HTML_VIDEO_TIME_MICROS {
+                return Err(invalid(
+                    "HTML video audio status position exceeds media-time policy",
+                ));
             }
         }
-        IpcMessageKind::RendererHtmlVideoMediaChunk {
+        IpcMessageKind::RendererHtmlVideoPcmFrameStart {
             document_context_id,
-            offset,
-            bytes,
+            frame_id,
+            sample_rate,
+            channels,
+            timestamp_micros,
+            sample_count,
+            byte_len,
             ..
         } => {
             if message.request_id != 0 || document_context_id.iter().all(|byte| *byte == 0) {
                 return Err(invalid(
-                    "HTML video media chunk requires control ID zero and a nonzero context",
+                    "HTML video PCM frame requires control ID zero and a nonzero context",
                 ));
             }
-            if bytes.is_empty() || bytes.len() > MAX_IPC_RESOURCE_CHUNK_BYTES {
-                return Err(invalid("HTML video media chunk size is outside policy"));
+            if *frame_id == 0 {
+                return Err(invalid("HTML video PCM frame ID must not be zero"));
             }
-            let end = (*offset as usize)
-                .checked_add(bytes.len())
-                .ok_or_else(|| invalid("HTML video media chunk offset overflow"))?;
-            if end > MAX_IPC_RESOURCE_BODY_BYTES {
-                return Err(invalid("HTML video media chunk exceeds body policy"));
+            if !(MIN_IPC_HTML_VIDEO_PCM_SAMPLE_RATE..=MAX_IPC_HTML_VIDEO_PCM_SAMPLE_RATE)
+                .contains(sample_rate)
+            {
+                return Err(invalid("HTML video PCM sample rate is outside policy"));
+            }
+            if *channels == 0 || *channels > MAX_IPC_HTML_VIDEO_PCM_CHANNELS {
+                return Err(invalid("HTML video PCM channel count is outside policy"));
+            }
+            if *timestamp_micros > MAX_IPC_HTML_VIDEO_TIME_MICROS {
+                return Err(invalid(
+                    "HTML video PCM timestamp exceeds media-time policy",
+                ));
+            }
+
+            let sample_count = *sample_count as usize;
+            let channels = usize::from(*channels);
+            if sample_count == 0
+                || sample_count > MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES
+                || sample_count % channels != 0
+                || sample_count / channels > 5_760
+            {
+                return Err(invalid("HTML video PCM sample count is outside policy"));
+            }
+
+            let expected_bytes = sample_count
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| invalid("HTML video PCM byte count overflow"))?;
+            if expected_bytes > MAX_IPC_HTML_VIDEO_PCM_FRAME_BYTES
+                || *byte_len as usize != expected_bytes
+            {
+                return Err(invalid(
+                    "HTML video PCM byte length does not match its sample count",
+                ));
             }
         }
         IpcMessageKind::RendererFrameStart {
@@ -973,6 +1039,179 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<IpcMessage> {
 
     validate_message(&message)?;
     Ok(message)
+}
+
+/// Write an isolated HTML video PCM header followed by interleaved f32 samples.
+///
+/// The caller must hold the transport writer lock for the entire call so that
+/// no other IPC message can be interleaved with the raw sample payload.
+#[allow(clippy::too_many_arguments)] // Parameters mirror the fixed PCM frame header.
+pub fn write_renderer_audio_frame<W: Write>(
+    writer: &mut W,
+    document_context_id: [u8; 16],
+    node_index: u32,
+    frame_id: u64,
+    sample_rate: u32,
+    channels: u8,
+    timestamp_micros: u64,
+    samples: &[f32],
+) -> io::Result<()> {
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTML video PCM samples must be finite",
+        ));
+    }
+
+    let sample_count = u32::try_from(samples.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTML video PCM sample count overflow",
+        )
+    })?;
+    let byte_len = samples
+        .len()
+        .checked_mul(std::mem::size_of::<f32>())
+        .and_then(|length| u32::try_from(length).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HTML video PCM byte count overflow",
+            )
+        })?;
+
+    let header = IpcMessage {
+        protocol_version: IPC_PROTOCOL_VERSION,
+        request_id: 0,
+        kind: IpcMessageKind::RendererHtmlVideoPcmFrameStart {
+            document_context_id,
+            node_index,
+            frame_id,
+            sample_rate,
+            channels,
+            timestamp_micros,
+            sample_count,
+            byte_len,
+        },
+    };
+
+    header
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+
+    write_message(writer, &header)?;
+
+    const SAMPLES_PER_CHUNK: usize = 2_048;
+    let mut buffer = [0_u8; SAMPLES_PER_CHUNK * std::mem::size_of::<f32>()];
+
+    for chunk in samples.chunks(SAMPLES_PER_CHUNK) {
+        let chunk_bytes = std::mem::size_of_val(chunk);
+        for (index, sample) in chunk.iter().enumerate() {
+            let offset = index * std::mem::size_of::<f32>();
+            buffer[offset..offset + 4].copy_from_slice(&sample.to_le_bytes());
+        }
+        writer.write_all(&buffer[..chunk_bytes])?;
+    }
+
+    writer.flush()
+}
+
+/// Read and validate the raw PCM payload following a decoded PCM frame header.
+///
+/// The document context and all dimensions are checked before allocating the
+/// sample buffer. Non-finite values are rejected before reaching audio output.
+pub fn read_renderer_audio_frame_payload<R: Read>(
+    reader: &mut R,
+    header: IpcMessage,
+    expected_context_id: [u8; 16],
+) -> io::Result<AssembledRendererAudioFrame> {
+    header.validate()?;
+
+    let (
+        document_context_id,
+        node_index,
+        frame_id,
+        sample_rate,
+        channels,
+        timestamp_micros,
+        sample_count,
+    ) = match header.kind {
+        IpcMessageKind::RendererHtmlVideoPcmFrameStart {
+            document_context_id,
+            node_index,
+            frame_id,
+            sample_rate,
+            channels,
+            timestamp_micros,
+            sample_count,
+            ..
+        } if header.request_id == 0 => (
+            document_context_id,
+            node_index,
+            frame_id,
+            sample_rate,
+            channels,
+            timestamp_micros,
+            sample_count,
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected an isolated HTML video PCM frame header",
+            ));
+        }
+    };
+
+    if document_context_id != expected_context_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTML video PCM frame document context mismatch",
+        ));
+    }
+
+    let sample_count = sample_count as usize;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(sample_count).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("could not allocate bounded HTML video PCM buffer: {error}"),
+        )
+    })?;
+
+    const SAMPLES_PER_CHUNK: usize = 2_048;
+    let mut buffer = [0_u8; SAMPLES_PER_CHUNK * std::mem::size_of::<f32>()];
+    let mut remaining = sample_count;
+
+    while remaining > 0 {
+        let chunk_samples = remaining.min(SAMPLES_PER_CHUNK);
+        let chunk_bytes = chunk_samples * std::mem::size_of::<f32>();
+        reader.read_exact(&mut buffer[..chunk_bytes])?;
+
+        for bytes in buffer[..chunk_bytes].chunks_exact(4) {
+            let sample_bytes: [u8; 4] = bytes.try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid PCM sample width")
+            })?;
+            let sample = f32::from_le_bytes(sample_bytes);
+            if !sample.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTML video PCM payload contains a non-finite sample",
+                ));
+            }
+            samples.push(sample);
+        }
+
+        remaining -= chunk_samples;
+    }
+
+    Ok(AssembledRendererAudioFrame {
+        node_index,
+        frame_id,
+        sample_rate,
+        channels,
+        timestamp_micros,
+        samples,
+    })
 }
 
 /// Write a renderer frame header followed by its raw BGRX8 pixel payload.
@@ -3278,5 +3517,287 @@ mod renderer_navigation_protocol_tests {
             };
             assert!(message.validate().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod renderer_audio_frame_protocol_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const CONTEXT: [u8; 16] = [0x57; 16];
+
+    fn pcm_header(
+        context: [u8; 16],
+        frame_id: u64,
+        sample_rate: u32,
+        channels: u8,
+        timestamp_micros: u64,
+        sample_count: u32,
+        byte_len: u32,
+    ) -> IpcMessage {
+        IpcMessage {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 0,
+            kind: IpcMessageKind::RendererHtmlVideoPcmFrameStart {
+                document_context_id: context,
+                node_index: 12,
+                frame_id,
+                sample_rate,
+                channels,
+                timestamp_micros,
+                sample_count,
+                byte_len,
+            },
+        }
+    }
+
+    #[test]
+    fn renderer_audio_frame_round_trips_interleaved_f32_samples() {
+        let expected = vec![0.0_f32, 0.25, -0.5, 0.75, -1.0, 1.0];
+        let mut wire = Vec::new();
+
+        write_renderer_audio_frame(&mut wire, CONTEXT, 12, 9, 48_000, 2, 1_250_000, &expected)
+            .unwrap();
+
+        let mut reader = Cursor::new(wire);
+        let header = read_message(&mut reader).unwrap();
+        let frame = read_renderer_audio_frame_payload(&mut reader, header, CONTEXT).unwrap();
+
+        assert_eq!(
+            frame,
+            AssembledRendererAudioFrame {
+                node_index: 12,
+                frame_id: 9,
+                sample_rate: 48_000,
+                channels: 2,
+                timestamp_micros: 1_250_000,
+                samples: expected,
+            }
+        );
+    }
+
+    #[test]
+    fn renderer_audio_frame_accepts_exact_sample_limit() {
+        let sample_count = MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES;
+        pcm_header(
+            CONTEXT,
+            1,
+            48_000,
+            8,
+            0,
+            sample_count as u32,
+            (sample_count * 4) as u32,
+        )
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn renderer_audio_frame_rejects_invalid_dimensions_and_lengths() {
+        let invalid_messages = [
+            pcm_header(CONTEXT, 0, 48_000, 2, 0, 2, 8),
+            pcm_header(CONTEXT, 1, 7_999, 2, 0, 2, 8),
+            pcm_header(CONTEXT, 1, 192_001, 2, 0, 2, 8),
+            pcm_header(CONTEXT, 1, 48_000, 0, 0, 2, 8),
+            pcm_header(CONTEXT, 1, 48_000, 9, 0, 9, 36),
+            pcm_header(CONTEXT, 1, 48_000, 2, 0, 3, 12),
+            pcm_header(CONTEXT, 1, 48_000, 2, 0, 2, 7),
+            pcm_header(
+                CONTEXT,
+                1,
+                48_000,
+                2,
+                MAX_IPC_HTML_VIDEO_TIME_MICROS + 1,
+                2,
+                8,
+            ),
+            pcm_header(
+                CONTEXT,
+                1,
+                48_000,
+                2,
+                0,
+                (MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES + 1) as u32,
+                ((MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES + 1) * 4) as u32,
+            ),
+            pcm_header(CONTEXT, 1, 48_000, 1, 0, 5_761, 5_761 * 4),
+        ];
+
+        for message in invalid_messages {
+            assert_eq!(
+                message.validate().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn renderer_audio_frame_rejects_invalid_identity_and_empty_payload() {
+        let mut nonzero_request_id = pcm_header(CONTEXT, 1, 48_000, 2, 0, 2, 8);
+        nonzero_request_id.request_id = 1;
+
+        let invalid_messages = [
+            nonzero_request_id,
+            pcm_header([0; 16], 1, 48_000, 2, 0, 2, 8),
+            pcm_header(CONTEXT, 1, 48_000, 2, 0, 0, 0),
+        ];
+
+        for message in invalid_messages {
+            assert_eq!(
+                message.validate().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn renderer_audio_frame_accepts_inclusive_policy_boundaries() {
+        for (sample_rate, timestamp_micros) in [
+            (MIN_IPC_HTML_VIDEO_PCM_SAMPLE_RATE, 0),
+            (
+                MAX_IPC_HTML_VIDEO_PCM_SAMPLE_RATE,
+                MAX_IPC_HTML_VIDEO_TIME_MICROS,
+            ),
+        ] {
+            pcm_header(CONTEXT, 1, sample_rate, 1, timestamp_micros, 1, 4)
+                .validate()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn renderer_audio_frame_writer_rejects_non_finite_samples_without_writing() {
+        for invalid_sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut wire = Vec::new();
+
+            let error = write_renderer_audio_frame(
+                &mut wire,
+                CONTEXT,
+                12,
+                1,
+                48_000,
+                2,
+                0,
+                &[0.25, invalid_sample],
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                wire.is_empty(),
+                "writer emitted bytes for invalid sample {invalid_sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn renderer_audio_frame_reader_rejects_wrong_document_context() {
+        let mut wire = Vec::new();
+        write_renderer_audio_frame(&mut wire, CONTEXT, 12, 1, 48_000, 2, 0, &[0.25, -0.25])
+            .unwrap();
+
+        let mut reader = Cursor::new(wire);
+        let header = read_message(&mut reader).unwrap();
+        let error = read_renderer_audio_frame_payload(&mut reader, header, [0x58; 16]).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn renderer_audio_frame_reader_rejects_truncated_payload() {
+        let header = pcm_header(CONTEXT, 1, 48_000, 2, 0, 4, 16);
+        let mut wire = Vec::new();
+        write_message(&mut wire, &header).unwrap();
+        wire.extend_from_slice(&[0x00; 7]);
+
+        let mut reader = Cursor::new(wire);
+        let header = read_message(&mut reader).unwrap();
+        let error = read_renderer_audio_frame_payload(&mut reader, header, CONTEXT).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn renderer_audio_frame_reader_rejects_non_finite_payload_samples() {
+        for invalid_sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let header = pcm_header(CONTEXT, 1, 48_000, 2, 0, 2, 8);
+            let mut wire = Vec::new();
+            write_message(&mut wire, &header).unwrap();
+            wire.extend_from_slice(&invalid_sample.to_le_bytes());
+            wire.extend_from_slice(&0.25_f32.to_le_bytes());
+
+            let mut reader = Cursor::new(wire);
+            let header = read_message(&mut reader).unwrap();
+            let error =
+                read_renderer_audio_frame_payload(&mut reader, header, CONTEXT).unwrap_err();
+
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "reader accepted invalid sample {invalid_sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn renderer_audio_frame_round_trips_across_payload_chunks() {
+        // Cross the 2,048-sample IPC chunk boundary.
+        let expected: Vec<f32> = (0..2_053).map(|index| index as f32 / 2_053.0).collect();
+        let mut wire = Vec::new();
+
+        write_renderer_audio_frame(&mut wire, CONTEXT, 12, 2, 48_000, 1, 10_000, &expected)
+            .unwrap();
+
+        let mut reader = Cursor::new(wire);
+        let header = read_message(&mut reader).unwrap();
+        let frame = read_renderer_audio_frame_payload(&mut reader, header, CONTEXT).unwrap();
+
+        assert_eq!(frame.samples, expected);
+        assert_eq!(frame.frame_id, 2);
+        assert_eq!(frame.channels, 1);
+    }
+
+    #[test]
+    fn renderer_audio_frame_reader_rejects_oversized_header_before_payload_read() {
+        let oversized_sample_count = MAX_IPC_HTML_VIDEO_PCM_FRAME_SAMPLES + 1;
+        let header = pcm_header(
+            CONTEXT,
+            1,
+            48_000,
+            1,
+            0,
+            oversized_sample_count as u32,
+            (oversized_sample_count * 4) as u32,
+        );
+
+        // No payload is present. InvalidData proves the header was rejected
+        // before the reader attempted to consume or allocate its payload.
+        let error =
+            read_renderer_audio_frame_payload(&mut Cursor::new(Vec::<u8>::new()), header, CONTEXT)
+                .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn renderer_audio_frame_reader_rejects_non_pcm_message_header() {
+        let header = IpcMessage {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 0,
+            kind: IpcMessageKind::RendererHtmlVideoAudioStatus {
+                document_context_id: CONTEXT,
+                node_index: 12,
+                status: HtmlVideoAudioStatus::Ended,
+                media_time_micros: 0,
+                playing: false,
+            },
+        };
+
+        let error =
+            read_renderer_audio_frame_payload(&mut Cursor::new(Vec::<u8>::new()), header, CONTEXT)
+                .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

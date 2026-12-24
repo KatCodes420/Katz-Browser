@@ -639,43 +639,6 @@ fn draw_video_frame(
     true
 }
 
-const MAX_ISOLATED_HTML_VIDEO_SOURCES: usize = 4;
-const MAX_ISOLATED_HTML_VIDEO_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-
-/// Check the retained compressed-media budget, treating a source for the
-/// same DOM node as a replacement rather than an additional source.
-fn isolated_html_video_source_budget_allows(
-    existing_sources: impl IntoIterator<Item = (usize, usize)>,
-    node_index: usize,
-    new_source_bytes: usize,
-) -> bool {
-    if new_source_bytes == 0 || new_source_bytes > katz_ipc::MAX_IPC_RESOURCE_BODY_BYTES {
-        return false;
-    }
-
-    let mut source_count = 1usize;
-    let mut total_bytes = new_source_bytes;
-
-    for (existing_node, existing_bytes) in existing_sources {
-        if existing_node == node_index {
-            continue;
-        }
-
-        let Some(next_count) = source_count.checked_add(1) else {
-            return false;
-        };
-        let Some(next_bytes) = total_bytes.checked_add(existing_bytes) else {
-            return false;
-        };
-
-        source_count = next_count;
-        total_bytes = next_bytes;
-    }
-
-    source_count <= MAX_ISOLATED_HTML_VIDEO_SOURCES
-        && total_bytes <= MAX_ISOLATED_HTML_VIDEO_SOURCE_BYTES
-}
-
 struct KatzGui {
     context: Context<OwnedDisplayHandle>,
     window: Option<WindowRef>,
@@ -3982,6 +3945,38 @@ mod audio_underrun_tests {
         assert!(output.iter().all(|sample| *sample == 0.0));
         assert_eq!(stats.snapshot(), (0, 0));
     }
+
+    #[test]
+    fn audio_ring_is_marked_drained_only_after_buffered_samples_are_consumed() {
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(8);
+        producer.push(0.25).unwrap();
+        producer.push(-0.25).unwrap();
+        drop(producer);
+
+        let stats = AudioUnderrunStats::default();
+        let mut output = [0.0_f32; 2];
+
+        fill_audio_output(&mut output, &mut consumer, &stats, 1);
+
+        assert_eq!(output, [0.25, -0.25]);
+        assert!(
+            !stats
+                .producer_finished
+                .load(std::sync::atomic::Ordering::Acquire),
+            "drain must not be reported while buffered samples remain"
+        );
+
+        let mut trailing_silence = [1.0_f32; 2];
+        fill_audio_output(&mut trailing_silence, &mut consumer, &stats, 1);
+
+        assert_eq!(trailing_silence, [0.0, 0.0]);
+        assert!(
+            stats
+                .producer_finished
+                .load(std::sync::atomic::Ordering::Acquire),
+            "closed and empty ring must report drained"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4454,63 +4449,5 @@ mod html_video_timeline_tests {
             video_timeline_position_seconds(track, 100.0, f64::NAN),
             None
         );
-    }
-}
-
-#[cfg(test)]
-mod isolated_html_video_source_budget_tests {
-    use super::*;
-
-    const MIB: usize = 1024 * 1024;
-
-    #[test]
-    fn accepts_sources_within_count_and_aggregate_byte_budgets() {
-        assert!(isolated_html_video_source_budget_allows(
-            [(1, MIB), (2, MIB), (3, MIB)],
-            4,
-            MIB,
-        ));
-    }
-
-    #[test]
-    fn rejects_a_fifth_retained_source() {
-        assert!(!isolated_html_video_source_budget_allows(
-            [(1, 1), (2, 1), (3, 1), (4, 1)],
-            5,
-            1,
-        ));
-    }
-
-    #[test]
-    fn rejects_aggregate_bytes_over_budget() {
-        assert!(!isolated_html_video_source_budget_allows(
-            [(1, 8 * MIB), (2, 8 * MIB)],
-            3,
-            1,
-        ));
-    }
-
-    #[test]
-    fn replacing_an_existing_source_does_not_consume_an_extra_slot() {
-        assert!(isolated_html_video_source_budget_allows(
-            [(1, 8 * MIB), (2, 8 * MIB)],
-            1,
-            8 * MIB,
-        ));
-    }
-
-    #[test]
-    fn rejects_empty_individually_oversized_and_overflowing_sources() {
-        assert!(!isolated_html_video_source_budget_allows([], 1, 0));
-        assert!(!isolated_html_video_source_budget_allows(
-            [],
-            1,
-            katz_ipc::MAX_IPC_RESOURCE_BODY_BYTES + 1,
-        ));
-        assert!(!isolated_html_video_source_budget_allows(
-            [(1, usize::MAX)],
-            2,
-            1,
-        ));
     }
 }

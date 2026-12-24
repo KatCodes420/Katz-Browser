@@ -98,6 +98,45 @@ fn main() {
             }
         }
 
+        b"CHLD" => {
+            // Use a Windows system executable rather than the probe binary
+            // under the workspace, which the AppContainer cannot read.
+            let system_root = match std::env::var_os("SystemRoot") {
+                Some(path) => path,
+                None => {
+                    respond(&mut output, b"ERRO");
+                    return;
+                }
+            };
+            let executable = std::path::PathBuf::from(system_root)
+                .join("System32")
+                .join("cmd.exe");
+
+            match std::process::Command::new(executable)
+                .args(["/d", "/c", "exit", "0"])
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    respond(&mut output, b"SPAW");
+                }
+                Err(error) if error.raw_os_error() == Some(367) => {
+                    respond(&mut output, b"DENY");
+                }
+                Err(error) => {
+                    let code = error.raw_os_error().unwrap_or(0) as u32;
+                    let hex = b"0123456789ABCDEF";
+                    let response = [
+                        b'E',
+                        hex[((code >> 8) & 0x0f) as usize],
+                        hex[((code >> 4) & 0x0f) as usize],
+                        hex[(code & 0x0f) as usize],
+                    ];
+                    respond(&mut output, &response);
+                }
+            }
+        }
         b"HANG" => {
             respond(&mut output, b"LIVE");
 

@@ -1,6 +1,4 @@
-use super::renderer_host::{
-    RendererHtmlVideoMedia, RendererHtmlVideoPlaybackEvent, RendererProcessHost,
-};
+use super::renderer_host::{RendererHtmlVideoAudioEvent, RendererProcessHost};
 use std::time::{Duration, Instant};
 
 /// Owns the isolated renderer process and its lifecycle-only state.
@@ -19,8 +17,7 @@ pub(super) struct RendererPollResult {
     pub(super) frame_changed: bool,
     pub(super) navigation_request: Option<String>,
     pub(super) failure: Option<String>,
-    pub(super) video_media: Vec<RendererHtmlVideoMedia>,
-    pub(super) playback_events: Vec<RendererHtmlVideoPlaybackEvent>,
+    pub(super) audio_events: Vec<RendererHtmlVideoAudioEvent>,
 }
 
 impl IsolatedRendererState {
@@ -49,11 +46,10 @@ impl IsolatedRendererState {
         self.process.as_mut()
     }
 
-    /// Poll the child process and collect events for the GUI event loop.
-    ///
-    /// An absent process produces an empty result. A poll error is returned
-    /// as a failure event, matching the previous event-loop behavior.
-    pub(super) fn poll(&mut self) -> RendererPollResult {
+    pub(super) fn poll_with_audio_event_limit(
+        &mut self,
+        max_audio_events: usize,
+    ) -> RendererPollResult {
         let Some(renderer) = self.process.as_mut() else {
             return RendererPollResult::default();
         };
@@ -63,8 +59,7 @@ impl IsolatedRendererState {
                 frame_changed,
                 navigation_request: renderer.take_navigation_request(),
                 failure: None,
-                video_media: renderer.take_html_video_media(),
-                playback_events: renderer.take_html_video_playback_events(),
+                audio_events: renderer.take_html_video_audio_events_up_to(max_audio_events),
             },
             Err(error) => RendererPollResult {
                 failure: Some(error.to_string()),
@@ -162,13 +157,12 @@ mod tests {
     fn polling_without_a_process_returns_an_empty_result() {
         let mut state = IsolatedRendererState::new(true, None);
 
-        let result = state.poll();
+        let result = state.poll_with_audio_event_limit(usize::MAX);
 
         assert!(!result.frame_changed);
         assert_eq!(result.navigation_request, None);
         assert_eq!(result.failure, None);
-        assert!(result.video_media.is_empty());
-        assert!(result.playback_events.is_empty());
+        assert!(result.audio_events.is_empty());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rusty_vp9::{BitReader, Error as Vp9Error, Vp9Decoder, parse_uncompressed_header};
+use rusty_vp9::{BitReader, Error as Vp9Error, FrameHeader, Vp9Decoder, parse_uncompressed_header};
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
@@ -136,7 +136,7 @@ fn read_preflight_header(
         ));
     }
 
-    let start = source.seek(SeekFrom::Current(0))?;
+    let start = source.stream_position()?;
 
     let mut first = [0_u8; 1];
     if source.read(&mut first)? == 0 {
@@ -179,7 +179,7 @@ fn read_preflight_header(
         Some(size)
     };
 
-    let data_start = source.seek(SeekFrom::Current(0))?;
+    let data_start = source.stream_position()?;
 
     Ok(Some(PreflightElementHeader {
         id,
@@ -248,7 +248,7 @@ fn preflight_block_group(
     let group_end = preflight_element_end(group, cluster_end)?;
     let mut found_block = false;
 
-    while source.seek(SeekFrom::Current(0))? < group_end {
+    while source.stream_position()? < group_end {
         let child = read_preflight_header(source, element_count)?
             .ok_or_else(|| preflight_invalid("truncated BlockGroup element"))?;
 
@@ -277,7 +277,7 @@ fn preflight_block_group(
         }
     }
 
-    if source.seek(SeekFrom::Current(0))? != group_end {
+    if source.stream_position()? != group_end {
         return Err(preflight_invalid("BlockGroup element boundary mismatch"));
     }
 
@@ -301,7 +301,7 @@ fn preflight_cluster(
     };
 
     loop {
-        let position = source.seek(SeekFrom::Current(0))?;
+        let position = source.stream_position()?;
         if position == cluster_end {
             return Ok(());
         }
@@ -362,7 +362,7 @@ fn preflight_segment(
         None => source_len,
     };
 
-    while source.seek(SeekFrom::Current(0))? < segment_end {
+    while source.stream_position()? < segment_end {
         let child = read_preflight_header(source, element_count)?
             .ok_or_else(|| preflight_invalid("truncated Segment element"))?;
 
@@ -375,7 +375,7 @@ fn preflight_segment(
         }
     }
 
-    if source.seek(SeekFrom::Current(0))? != segment_end {
+    if source.stream_position()? != segment_end {
         return Err(preflight_invalid("Segment element boundary mismatch"));
     }
 
@@ -404,7 +404,7 @@ fn preflight_webm_packet_sizes(source: &mut dyn MediaSource) -> Result<(), Media
     let mut element_count = 0_u64;
     let mut found_segment = false;
 
-    while reader.seek(SeekFrom::Current(0))? < source_len {
+    while reader.stream_position()? < source_len {
         let header = read_preflight_header(&mut reader, &mut element_count)?
             .ok_or_else(|| preflight_invalid("missing WebM Segment"))?;
 
@@ -536,6 +536,8 @@ pub struct WebmVp9Decoder {
     video_track_id: u32,
     time_base: TimeBase,
     demux_eof: bool,
+    max_pixels: u64,
+    reference_dimensions: [(u32, u32); 8],
 }
 
 impl WebmVp9Decoder {
@@ -548,7 +550,7 @@ impl WebmVp9Decoder {
             return Err(MediaError::ResourceLimit("input file exceeds 64 MiB"));
         }
 
-        Self::from_source(Box::new(file))
+        Self::from_source(Box::new(file), MAX_PIXELS)
     }
 
     /// Opens WebM data already held in memory.
@@ -566,16 +568,33 @@ impl WebmVp9Decoder {
     /// Each decoder receives an independent seek position while sharing the
     /// same immutable backing allocation.
     pub fn from_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Self, MediaError> {
+        Self::from_shared_bytes_with_pixel_limit(bytes, MAX_PIXELS)
+    }
+
+    /// Opens shared WebM data with an explicit decoded-frame pixel ceiling.
+    ///
+    /// The requested ceiling may tighten, but never relax, the media decoder's
+    /// global dimension policy. Frame headers are checked before VP9 decoding.
+    pub fn from_shared_bytes_with_pixel_limit(
+        bytes: Arc<Vec<u8>>,
+        max_pixels: u64,
+    ) -> Result<Self, MediaError> {
+        if max_pixels == 0 || max_pixels > MAX_PIXELS {
+            return Err(MediaError::ResourceLimit(
+                "video pixel limit is outside the supported policy",
+            ));
+        }
+
         if bytes.len() as u64 > MAX_INPUT_BYTES {
             return Err(MediaError::ResourceLimit("input data exceeds 64 MiB"));
         }
 
         let source = SharedMemorySource { bytes, position: 0 };
 
-        Self::from_source(Box::new(source))
+        Self::from_source(Box::new(source), max_pixels)
     }
 
-    fn from_source(source: Box<dyn MediaSource>) -> Result<Self, MediaError> {
+    fn from_source(source: Box<dyn MediaSource>, max_pixels: u64) -> Result<Self, MediaError> {
         let demuxer = open_mkv_demuxer(source)?;
 
         let video_track = demuxer
@@ -604,6 +623,8 @@ impl WebmVp9Decoder {
             video_track_id: video_track.0,
             time_base: video_track.1,
             demux_eof: false,
+            max_pixels,
+            reference_dimensions: [(0, 0); 8],
         })
     }
 
@@ -628,7 +649,7 @@ impl WebmVp9Decoder {
         loop {
             match self.decoder.next_frame() {
                 Ok(frame) => {
-                    return convert_frame(frame, self.time_base).map(Some);
+                    return convert_frame(frame, self.time_base, self.max_pixels).map(Some);
                 }
                 Err(Vp9Error::Again) => {
                     // More compressed input is required, or a hidden frame
@@ -667,7 +688,11 @@ impl WebmVp9Decoder {
                 ));
             }
 
-            validate_packet_header(packet.data.as_ref())?;
+            validate_packet_headers(
+                packet.data.as_ref(),
+                &mut self.reference_dimensions,
+                self.max_pixels,
+            )?;
 
             self.decoder
                 .push(packet.data.as_ref(), Some(packet.pts.get()))
@@ -848,14 +873,80 @@ impl WebmOpusDecoder {
     }
 }
 
-/// Validate keyframe dimensions before passing the packet to the decoder.
-/// Inter frames inherit dimensions from previously validated reference frames.
-fn validate_packet_header(data: &[u8]) -> Result<(), MediaError> {
-    let mut reader = BitReader::new(data);
+/// Preflight every coded frame in a VP9 packet, in decode order.
+///
+/// VP9 superframes may contain hidden frames which refresh reference slots.
+/// Those frames must be included when tracking dimensions for subsequent
+/// packets, even though they do not produce display output.
+fn validate_packet_headers(
+    data: &[u8],
+    reference_dimensions: &mut [(u32, u32); 8],
+    max_pixels: u64,
+) -> Result<(), MediaError> {
+    for frame_data in split_vp9_superframe(data) {
+        let mut reader = BitReader::new(frame_data);
+        let header = parse_uncompressed_header(&mut reader, reference_dimensions)
+            .map_err(|error| MediaError::Decode(error.to_string()))?;
 
-    let header = parse_uncompressed_header(&mut reader, &[(0, 0); 8])
-        .map_err(|error| MediaError::Decode(error.to_string()))?;
+        validate_parsed_vp9_frame_header(&header, reference_dimensions, max_pixels)?;
+    }
 
+    Ok(())
+}
+
+/// Mirrors rusty_vp9's superframe splitting while retaining borrowed slices.
+fn split_vp9_superframe(data: &[u8]) -> Vec<&[u8]> {
+    let length = data.len();
+
+    if length >= 2 {
+        let marker = data[length - 1];
+
+        if marker & 0xe0 == 0xc0 {
+            let frame_count = (marker & 0x7) as usize + 1;
+            let magnitude = ((marker >> 3) & 0x3) as usize + 1;
+            let index_size = 2 + magnitude * frame_count;
+
+            if length >= index_size && data[length - index_size] == marker {
+                let mut frames = Vec::with_capacity(frame_count);
+                let mut offset = 0usize;
+                let mut index = length - index_size + 1;
+
+                for _ in 0..frame_count {
+                    let mut frame_size = 0usize;
+
+                    for byte_index in 0..magnitude {
+                        frame_size |= (data[index] as usize) << (byte_index * 8);
+                        index += 1;
+                    }
+
+                    if let Some(end) = offset.checked_add(frame_size) {
+                        if end <= length {
+                            frames.push(&data[offset..end]);
+                        }
+                    }
+
+                    offset = offset.saturating_add(frame_size);
+                }
+
+                if !frames.is_empty() {
+                    return frames;
+                }
+            }
+        }
+    }
+
+    vec![data]
+}
+
+/// Validate parsed dimensions and advance the eight VP9 reference dimensions.
+///
+/// The VP9 parser resolves `frame_size_with_refs` using the supplied reference
+/// dimensions, so this also covers inter-frames which inherit their size.
+fn validate_parsed_vp9_frame_header(
+    header: &FrameHeader,
+    reference_dimensions: &mut [(u32, u32); 8],
+    max_pixels: u64,
+) -> Result<(), MediaError> {
     if header.profile != 0 {
         return Err(MediaError::Unsupported(
             "only VP9 profile 0 is currently supported".into(),
@@ -863,28 +954,54 @@ fn validate_packet_header(data: &[u8]) -> Result<(), MediaError> {
     }
 
     if header.show_existing_frame {
-        return Ok(());
+        let (width, height) = reference_dimensions[header.frame_to_show as usize];
+
+        if width == 0 || height == 0 {
+            return Err(MediaError::Decode(
+                "show_existing_frame references an empty frame slot".into(),
+            ));
+        }
+
+        return validate_dimensions_with_pixel_limit(width, height, max_pixels);
     }
 
-    if header.key_frame || header.intra_only {
-        validate_dimensions(header.width, header.height)?;
+    validate_dimensions_with_pixel_limit(header.width, header.height, max_pixels)?;
 
-        if header.bit_depth != 8 || header.subsampling_x != 1 || header.subsampling_y != 1 {
-            return Err(MediaError::Unsupported(
-                "only 8-bit 4:2:0 VP9 video is currently supported".into(),
-            ));
+    if (header.key_frame || header.intra_only)
+        && (header.bit_depth != 8 || header.subsampling_x != 1 || header.subsampling_y != 1)
+    {
+        return Err(MediaError::Unsupported(
+            "only 8-bit 4:2:0 VP9 video is currently supported".into(),
+        ));
+    }
+
+    // VP9 keyframes refresh every reference slot regardless of the parsed
+    // refresh mask. Other frames refresh only the signalled slots.
+    let refresh_mask = if header.key_frame {
+        0xff
+    } else {
+        header.refresh_frame_flags
+    };
+
+    for (slot, dimensions) in reference_dimensions.iter_mut().enumerate() {
+        if refresh_mask & (1 << slot) != 0 {
+            *dimensions = (header.width, header.height);
         }
     }
 
     Ok(())
 }
 
-fn validate_dimensions(width: u32, height: u32) -> Result<(), MediaError> {
+fn validate_dimensions_with_pixel_limit(
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+) -> Result<(), MediaError> {
     if width == 0
         || height == 0
         || width > MAX_DIMENSION
         || height > MAX_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_PIXELS
+        || u64::from(width) * u64::from(height) > max_pixels
     {
         return Err(MediaError::ResourceLimit(
             "video dimensions exceed the configured limits",
@@ -897,8 +1014,9 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), MediaError> {
 fn convert_frame(
     frame: rusty_vp9::DecodedFrame,
     time_base: TimeBase,
+    max_pixels: u64,
 ) -> Result<VideoFrame, MediaError> {
-    validate_dimensions(frame.width, frame.height)?;
+    validate_dimensions_with_pixel_limit(frame.width, frame.height, max_pixels)?;
 
     if frame.bit_depth != 8 || frame.subsampling_x != 1 || frame.subsampling_y != 1 {
         return Err(MediaError::Unsupported(
@@ -1189,6 +1307,40 @@ mod tests {
     }
 
     #[test]
+    fn decodes_all_vp9_frames_from_combined_opus_webm() {
+        const AUDIO_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9-opus.webm");
+
+        let mut decoder =
+            WebmVp9Decoder::from_bytes(AUDIO_FIXTURE).expect("combined WebM should open");
+        let mut timestamps = Vec::new();
+
+        while let Some(frame) = decoder.next_frame().expect("VP9 frame should decode") {
+            assert_eq!(frame.width, 64);
+            assert_eq!(frame.height, 48);
+
+            let timestamp = frame
+                .timestamp_seconds()
+                .expect("combined fixture video frame should have a timestamp");
+            assert!(timestamp.is_finite());
+
+            if let Some(previous) = timestamps.last() {
+                assert!(
+                    timestamp >= *previous - 0.001,
+                    "video timestamps must not move backwards"
+                );
+            }
+
+            timestamps.push(timestamp);
+        }
+
+        assert_eq!(
+            timestamps.len(),
+            15,
+            "combined VP9/Opus fixture should decode all 15 video frames; got {timestamps:?}"
+        );
+    }
+
+    #[test]
     fn decodes_opus_webm_into_timestamped_interleaved_audio() {
         const AUDIO_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9-opus.webm");
 
@@ -1243,6 +1395,398 @@ mod tests {
         assert!(rms > 0.005, "decoded audio RMS should be measurable");
     }
 
+    fn assert_malformed_webm_rejected_without_panicking(label: &str, bytes: &[u8]) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let video = catch_unwind(AssertUnwindSafe(|| WebmVp9Decoder::from_bytes(bytes)));
+        assert!(
+            matches!(video, Ok(Err(_))),
+            "{label}: VP9 decoder should return an error without panicking"
+        );
+
+        let audio = catch_unwind(AssertUnwindSafe(|| WebmOpusDecoder::from_bytes(bytes)));
+        assert!(
+            matches!(audio, Ok(Err(_))),
+            "{label}: Opus decoder should return an error without panicking"
+        );
+    }
+
+    #[test]
+    fn malformed_and_truncated_webm_is_rejected_without_panicking() {
+        const AUDIO_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9-opus.webm");
+
+        assert_malformed_webm_rejected_without_panicking("empty input", &[]);
+        assert_malformed_webm_rejected_without_panicking("zero-filled input", &[0; 32]);
+        assert_malformed_webm_rejected_without_panicking(
+            "truncated EBML header",
+            &[0x1a, 0x45, 0xdf, 0xa3],
+        );
+
+        for (name, fixture) in [
+            ("VP9 fixture", FIXTURE),
+            ("VP9 and Opus fixture", AUDIO_FIXTURE),
+        ] {
+            let truncation_points = [
+                0,
+                1,
+                4,
+                8,
+                fixture.len() / 4,
+                fixture.len() / 2,
+                fixture.len() - 1,
+            ];
+
+            for length in truncation_points {
+                assert!(
+                    length < fixture.len(),
+                    "test truncation must shorten the fixture"
+                );
+
+                assert_malformed_webm_rejected_without_panicking(
+                    &format!("{name} truncated at {length} bytes"),
+                    &fixture[..length],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renderer_pixel_limit_rejects_invalid_policy_values_at_open() {
+        for invalid_limit in [0, MAX_PIXELS + 1, u64::MAX] {
+            let result = WebmVp9Decoder::from_shared_bytes_with_pixel_limit(
+                Arc::new(FIXTURE.to_vec()),
+                invalid_limit,
+            );
+
+            assert!(
+                matches!(result, Err(MediaError::ResourceLimit(_))),
+                "pixel limit {invalid_limit} should be rejected before container decoding"
+            );
+        }
+    }
+
+    fn block_codec_payload_range(
+        reader: &mut PreflightReader<'_>,
+        block: PreflightElementHeader,
+        parent_end: u64,
+        wanted_track: u32,
+    ) -> Option<std::ops::Range<usize>> {
+        let block_end = preflight_element_end(block, parent_end).ok()?;
+        let block_size = block.data_size?;
+        let block_start = usize::try_from(block.data_start).ok()?;
+
+        if block_size < 5 || block_size > MAX_PACKET_BYTES as u64 {
+            reader.seek(SeekFrom::Start(block_end)).ok()?;
+            return None;
+        }
+
+        reader.seek(SeekFrom::Start(block.data_start)).ok()?;
+
+        let mut first = [0_u8; 1];
+        reader.read_exact(&mut first).ok()?;
+
+        let track_width = first[0].leading_zeros() as usize + 1;
+        if track_width > 8 || u64::try_from(track_width + 3).ok()? >= block_size {
+            reader.seek(SeekFrom::Start(block_end)).ok()?;
+            return None;
+        }
+
+        let mut track = u64::from(first[0] & (0xff_u8 >> track_width));
+        for _ in 1..track_width {
+            let mut byte = [0_u8; 1];
+            reader.read_exact(&mut byte).ok()?;
+            track = (track << 8) | u64::from(byte[0]);
+        }
+
+        // Skip the signed relative timestamp and block flags.
+        let mut block_header = [0_u8; 3];
+        reader.read_exact(&mut block_header).ok()?;
+
+        let payload_start = usize::try_from(reader.stream_position().ok()?).ok()?;
+        let payload_end = usize::try_from(block_end).ok()?;
+
+        reader.seek(SeekFrom::Start(block_end)).ok()?;
+
+        if track == u64::from(wanted_track) && payload_start < payload_end {
+            let _ = block_start;
+            Some(payload_start..payload_end)
+        } else {
+            None
+        }
+    }
+
+    fn find_codec_payload_range(bytes: &[u8], wanted_track: u32) -> Option<std::ops::Range<usize>> {
+        let mut source = SharedMemorySource {
+            bytes: Arc::new(bytes.to_vec()),
+            position: 0,
+        };
+        let source_len = bytes.len() as u64;
+        let mut reader = std::io::BufReader::new(&mut source as &mut dyn MediaSource);
+        let mut element_count = 0_u64;
+
+        let segment = loop {
+            let header = read_preflight_header(&mut reader, &mut element_count).ok()??;
+
+            if header.id == EBML_SEGMENT_ID {
+                break header;
+            }
+
+            preflight_skip_element(&mut reader, header, source_len).ok()?;
+        };
+
+        let segment_end = match segment.data_size {
+            Some(_) => preflight_element_end(segment, source_len).ok()?,
+            None => source_len,
+        };
+
+        while reader.stream_position().ok()? < segment_end {
+            let child = read_preflight_header(&mut reader, &mut element_count).ok()??;
+
+            if child.id != EBML_CLUSTER_ID {
+                preflight_skip_element(&mut reader, child, segment_end).ok()?;
+                continue;
+            }
+
+            let unknown_cluster_size = child.data_size.is_none();
+            let cluster_end = match child.data_size {
+                Some(_) => preflight_element_end(child, segment_end).ok()?,
+                None => segment_end,
+            };
+
+            loop {
+                let position = reader.stream_position().ok()?;
+                if position == cluster_end {
+                    break;
+                }
+                if position > cluster_end {
+                    return None;
+                }
+
+                let block_child = read_preflight_header(&mut reader, &mut element_count).ok()??;
+
+                if is_segment_level_element(block_child.id) {
+                    if unknown_cluster_size {
+                        reader.seek(SeekFrom::Start(block_child.start)).ok()?;
+                        break;
+                    }
+                    return None;
+                }
+
+                match block_child.id {
+                    EBML_SIMPLE_BLOCK_ID => {
+                        if let Some(range) = block_codec_payload_range(
+                            &mut reader,
+                            block_child,
+                            cluster_end,
+                            wanted_track,
+                        ) {
+                            return Some(range);
+                        }
+                    }
+                    EBML_BLOCK_GROUP_ID => {
+                        let group_end = preflight_element_end(block_child, cluster_end).ok()?;
+
+                        while reader.stream_position().ok()? < group_end {
+                            let nested =
+                                read_preflight_header(&mut reader, &mut element_count).ok()??;
+
+                            if nested.id == EBML_BLOCK_ID {
+                                if let Some(range) = block_codec_payload_range(
+                                    &mut reader,
+                                    nested,
+                                    group_end,
+                                    wanted_track,
+                                ) {
+                                    return Some(range);
+                                }
+                            } else {
+                                preflight_skip_element(&mut reader, nested, group_end).ok()?;
+                            }
+                        }
+
+                        if reader.stream_position().ok()? != group_end {
+                            return None;
+                        }
+                    }
+                    _ => {
+                        preflight_skip_element(&mut reader, block_child, cluster_end).ok()?;
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    #[test]
+    fn corrupt_vp9_packet_header_returns_decode_error_without_panicking() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let decoder =
+            WebmVp9Decoder::from_bytes(FIXTURE).expect("original VP9 fixture should open");
+        let video_track = decoder.video_track_id;
+
+        let range = find_codec_payload_range(FIXTURE, video_track)
+            .expect("fixture should contain a VP9 block");
+
+        assert!(
+            range.len() >= 4,
+            "VP9 payload should contain a frame header and coded data"
+        );
+
+        let mut corrupted = FIXTURE.to_vec();
+
+        // VP9 frame_marker is the first two bits. Zero is not the valid marker.
+        corrupted[range.start] = 0x00;
+
+        let mut decoder = WebmVp9Decoder::from_bytes(&corrupted)
+            .expect("container structure should remain valid after payload corruption");
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| decoder.next_frame()));
+
+        assert!(
+            matches!(outcome, Ok(Err(MediaError::Decode(_)))),
+            "corrupt VP9 header should return MediaError::Decode without panicking"
+        );
+    }
+
+    #[test]
+    fn corrupt_opus_packet_returns_audio_error_without_panicking() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        const AUDIO_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9-opus.webm");
+
+        let decoder = WebmOpusDecoder::from_bytes(AUDIO_FIXTURE)
+            .expect("original combined VP9/Opus fixture should open");
+        let audio_track = decoder.audio_track_id;
+
+        let range = find_codec_payload_range(AUDIO_FIXTURE, audio_track)
+            .expect("fixture should contain an Opus block");
+
+        assert!(
+            range.len() >= 2,
+            "Opus packet should contain at least its TOC and frame-count bytes"
+        );
+
+        let mut corrupted = AUDIO_FIXTURE.to_vec();
+
+        // Code 3 with a zero frame count is not a valid Opus packet.
+        corrupted[range.start] = 0xff;
+        corrupted[range.start + 1] = 0x00;
+
+        let mut decoder = WebmOpusDecoder::from_bytes(&corrupted)
+            .expect("container structure should remain valid after payload corruption");
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| decoder.next_frame()));
+
+        assert!(
+            matches!(outcome, Ok(Err(MediaError::AudioDecode(_)))),
+            "corrupt Opus packet should return MediaError::AudioDecode without panicking"
+        );
+    }
+
+    #[test]
+    fn renderer_pixel_limit_rejects_oversized_keyframe_before_decode() {
+        let mut decoder = WebmVp9Decoder::from_shared_bytes_with_pixel_limit(
+            Arc::new(FIXTURE.to_vec()),
+            64 * 48 - 1,
+        )
+        .expect("fixture should open with a lower pixel ceiling");
+
+        assert!(matches!(
+            decoder.next_frame(),
+            Err(MediaError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn renderer_pixel_limit_accepts_all_frames_from_combined_fixture() {
+        const AUDIO_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tiny-vp9-opus.webm");
+
+        let mut decoder = WebmVp9Decoder::from_shared_bytes_with_pixel_limit(
+            Arc::new(AUDIO_FIXTURE.to_vec()),
+            64 * 48,
+        )
+        .expect("combined fixture should open at its exact pixel boundary");
+
+        let mut frame_count = 0;
+
+        while let Some(frame) = decoder
+            .next_frame()
+            .expect("bounded VP9 frame should decode")
+        {
+            assert_eq!(frame.width, 64);
+            assert_eq!(frame.height, 48);
+            frame_count += 1;
+        }
+
+        assert_eq!(frame_count, 15);
+    }
+
+    #[test]
+    fn vp9_header_validation_tracks_and_limits_reference_dimensions() {
+        let mut reference_dimensions = [(0, 0); 8];
+
+        let key_header = FrameHeader {
+            profile: 0,
+            key_frame: true,
+            width: 64,
+            height: 48,
+            bit_depth: 8,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            ..FrameHeader::default()
+        };
+
+        validate_parsed_vp9_frame_header(&key_header, &mut reference_dimensions, 64 * 48)
+            .expect("keyframe should fit the inclusive pixel limit");
+
+        assert_eq!(reference_dimensions, [(64, 48); 8]);
+
+        let inter_header = FrameHeader {
+            profile: 0,
+            width: 64,
+            height: 48,
+            refresh_frame_flags: 0b0000_0010,
+            ..FrameHeader::default()
+        };
+
+        assert!(matches!(
+            validate_parsed_vp9_frame_header(&inter_header, &mut reference_dimensions, 64 * 48 - 1,),
+            Err(MediaError::ResourceLimit(_))
+        ));
+
+        validate_parsed_vp9_frame_header(&inter_header, &mut reference_dimensions, 64 * 48)
+            .expect("inherited frame should fit at the inclusive boundary");
+
+        assert_eq!(reference_dimensions[1], (64, 48));
+
+        let show_existing_header = FrameHeader {
+            profile: 0,
+            show_existing_frame: true,
+            frame_to_show: 1,
+            ..FrameHeader::default()
+        };
+
+        assert!(matches!(
+            validate_parsed_vp9_frame_header(
+                &show_existing_header,
+                &mut reference_dimensions,
+                64 * 48 - 1,
+            ),
+            Err(MediaError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn vp9_superframe_split_preserves_coded_frame_order() {
+        // Two frame payloads followed by a two-frame, one-byte-size index.
+        let packet = [0x10, 0x20, 0x30, 0xc1, 0x02, 0x01, 0xc1];
+        let frames = split_vp9_superframe(&packet);
+
+        assert_eq!(frames, vec![&packet[0..2], &packet[2..3]]);
+    }
+
     #[test]
     fn rejects_input_over_the_configured_file_limit() {
         let oversized = vec![0_u8; MAX_INPUT_BYTES as usize + 1];
@@ -1256,7 +1800,7 @@ mod tests {
     #[test]
     fn rejects_excessive_video_dimensions() {
         assert!(matches!(
-            validate_dimensions(MAX_DIMENSION + 1, 16),
+            validate_dimensions_with_pixel_limit(MAX_DIMENSION + 1, 16, MAX_PIXELS),
             Err(MediaError::ResourceLimit(_))
         ));
     }

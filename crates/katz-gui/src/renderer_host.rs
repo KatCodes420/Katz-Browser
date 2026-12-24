@@ -4,7 +4,7 @@
 //! the document bytes and must request every subresource through this host.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{self, Read, Write},
     sync::{
         Arc, Mutex,
@@ -22,9 +22,11 @@ use std::process::Stdio;
 
 use katz_broker::ResourceManager;
 use katz_ipc::{
-    AssembledRendererFrame, HtmlVideoPlaybackCommand, IPC_PROTOCOL_VERSION, IpcMessage,
-    IpcMessageKind, MAX_IPC_HTML_VIDEO_TIME_MICROS, MAX_IPC_RESOURCE_BODY_BYTES, read_message,
-    read_renderer_frame_payload, write_document_response, write_message,
+    AssembledRendererAudioFrame, AssembledRendererFrame, HtmlVideoAudioStatus,
+    HtmlVideoPlaybackCommand, IPC_PROTOCOL_VERSION, IpcMessage, IpcMessageKind,
+    MAX_IPC_HTML_VIDEO_NODES, MAX_IPC_HTML_VIDEO_TIME_MICROS, read_message,
+    read_renderer_audio_frame_payload, read_renderer_frame_payload, write_document_response,
+    write_message,
 };
 use katz_net::KatzNetworkLoader;
 use url::Url;
@@ -35,6 +37,7 @@ use katz_sandbox::{RendererLaunchMode, SandboxedRenderer, spawn_renderer_with_mo
 enum RendererProcessEvent {
     Message(IpcMessage),
     Frame(AssembledRendererFrame),
+    AudioFrame(AssembledRendererAudioFrame),
 }
 
 enum RendererProcessOwner {
@@ -200,6 +203,16 @@ type SpawnedRenderer = (
     u32,
 );
 
+#[cfg(target_os = "linux")]
+fn require_renderer_cgroup<T>(cgroup: Option<T>) -> io::Result<T> {
+    cgroup.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "isolated Linux renderer requires KATZ_RENDERER_CGROUP_ROOT to name a delegated cgroup v2 root with CPU, memory, and pids controllers enabled",
+        )
+    })
+}
+
 fn spawn_renderer_process() -> io::Result<SpawnedRenderer> {
     let executable = std::env::current_exe()?;
 
@@ -229,7 +242,9 @@ fn spawn_renderer_process() -> io::Result<SpawnedRenderer> {
     {
         // If a delegation root is configured, prepare a resource-limited
         // cgroup before starting the renderer. No host hierarchy is modified.
-        let cgroup = katz_sandbox::RendererCgroup::prepare_from_env()?;
+        let cgroup = Some(require_renderer_cgroup(
+            katz_sandbox::RendererCgroup::prepare_from_env()?,
+        )?);
 
         let mut command = katz_sandbox::renderer_command(
             &executable,
@@ -307,6 +322,14 @@ fn read_renderer_event<R: Read>(
     if matches!(&message.kind, IpcMessageKind::RendererFrameStart { .. }) {
         let frame = read_renderer_frame_payload(reader, message, expected_context_id)?;
         return Ok(RendererProcessEvent::Frame(frame));
+    }
+
+    if matches!(
+        &message.kind,
+        IpcMessageKind::RendererHtmlVideoPcmFrameStart { .. }
+    ) {
+        let frame = read_renderer_audio_frame_payload(reader, message, expected_context_id)?;
+        return Ok(RendererProcessEvent::AudioFrame(frame));
     }
 
     Ok(RendererProcessEvent::Message(message))
@@ -396,15 +419,11 @@ fn flush_resource_batches<W: Write>(
     Ok(())
 }
 
-const MAX_RETAINED_HTML_VIDEO_MEDIA_SOURCES: usize = 4;
-const MAX_RETAINED_HTML_VIDEO_MEDIA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTML_VIDEO_AUDIO_RING_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
 const MAX_HTML_VIDEO_AUDIO_RING_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct RendererHtmlVideoMediaBudgetUsage {
-    source_count: usize,
-    source_bytes: usize,
     audio_ring_bytes: usize,
 }
 
@@ -413,14 +432,8 @@ pub struct RendererHtmlVideoMediaBudget {
     usage: Arc<Mutex<RendererHtmlVideoMediaBudgetUsage>>,
 }
 
-#[derive(Clone, Copy)]
-enum RendererHtmlVideoReservationKind {
-    Source,
-    AudioRing,
-}
-
-/// Clones share one reservation. The budget is released only after the
-/// final owner of the media allocation drops its reservation.
+/// Clones share a reservation. The allocation budget is released only
+/// after the final owner drops its reservation.
 #[derive(Clone)]
 pub struct RendererHtmlVideoMediaReservation {
     _lease: Arc<RendererHtmlVideoMediaReservationLease>,
@@ -428,7 +441,6 @@ pub struct RendererHtmlVideoMediaReservation {
 
 struct RendererHtmlVideoMediaReservationLease {
     usage: Arc<Mutex<RendererHtmlVideoMediaBudgetUsage>>,
-    kind: RendererHtmlVideoReservationKind,
     bytes: usize,
 }
 
@@ -439,51 +451,13 @@ impl RendererHtmlVideoMediaBudget {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn make_reservation(
-        &self,
-        kind: RendererHtmlVideoReservationKind,
-        bytes: usize,
-    ) -> RendererHtmlVideoMediaReservation {
+    fn make_reservation(&self, bytes: usize) -> RendererHtmlVideoMediaReservation {
         RendererHtmlVideoMediaReservation {
             _lease: Arc::new(RendererHtmlVideoMediaReservationLease {
                 usage: Arc::clone(&self.usage),
-                kind,
                 bytes,
             }),
         }
-    }
-
-    fn try_reserve_source(&self, bytes: usize) -> io::Result<RendererHtmlVideoMediaReservation> {
-        if bytes == 0 || bytes > MAX_IPC_RESOURCE_BODY_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "HTML video source size is outside host policy",
-            ));
-        }
-
-        let mut usage = self.lock_usage();
-        let next_count = usage
-            .source_count
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("HTML video source count overflow"))?;
-        let next_bytes = usage
-            .source_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| io::Error::other("HTML video source budget overflow"))?;
-
-        if next_count > MAX_RETAINED_HTML_VIDEO_MEDIA_SOURCES
-            || next_bytes > MAX_RETAINED_HTML_VIDEO_MEDIA_BYTES
-        {
-            return Err(io::Error::other(
-                "shared HTML video compressed-media budget exhausted",
-            ));
-        }
-
-        usage.source_count = next_count;
-        usage.source_bytes = next_bytes;
-        drop(usage);
-
-        Ok(self.make_reservation(RendererHtmlVideoReservationKind::Source, bytes))
     }
 
     /// Reserve the actual f32 ring-buffer allocation used by host-side audio.
@@ -512,17 +486,12 @@ impl RendererHtmlVideoMediaBudget {
         usage.audio_ring_bytes = next_bytes;
         drop(usage);
 
-        Ok(self.make_reservation(RendererHtmlVideoReservationKind::AudioRing, bytes))
+        Ok(self.make_reservation(bytes))
     }
 
     #[cfg(test)]
     fn usage_for_test(&self) -> (usize, usize, usize) {
-        let usage = self.lock_usage();
-        (
-            usage.source_count,
-            usage.source_bytes,
-            usage.audio_ring_bytes,
-        )
+        (0, 0, self.lock_usage().audio_ring_bytes)
     }
 }
 
@@ -532,33 +501,11 @@ impl Drop for RendererHtmlVideoMediaReservationLease {
             .usage
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        match self.kind {
-            RendererHtmlVideoReservationKind::Source => {
-                usage.source_count = usage.source_count.saturating_sub(1);
-                usage.source_bytes = usage.source_bytes.saturating_sub(self.bytes);
-            }
-            RendererHtmlVideoReservationKind::AudioRing => {
-                usage.audio_ring_bytes = usage.audio_ring_bytes.saturating_sub(self.bytes);
-            }
-        }
+        usage.audio_ring_bytes = usage.audio_ring_bytes.saturating_sub(self.bytes);
     }
 }
 
-/// Complete WebM media bytes handed back from the isolated renderer.
-#[derive(Clone)]
-pub struct RendererHtmlVideoMedia {
-    pub node_index: usize,
-    pub bytes: Arc<Vec<u8>>,
-    pub muted: bool,
-    reservation: RendererHtmlVideoMediaReservation,
-}
-
-impl RendererHtmlVideoMedia {
-    pub fn reservation(&self) -> RendererHtmlVideoMediaReservation {
-        self.reservation.clone()
-    }
-}
+const MAX_PENDING_HTML_VIDEO_AUDIO_EVENTS: usize = 16;
 
 pub struct RendererHtmlVideoPlaybackEvent {
     pub node_index: usize,
@@ -566,159 +513,43 @@ pub struct RendererHtmlVideoPlaybackEvent {
     pub media_time_seconds: f64,
 }
 
-struct RendererHtmlVideoMediaAssembly {
-    node_index: u32,
-    expected_bytes: usize,
-    bytes: Vec<u8>,
-    muted: bool,
-    reservation: RendererHtmlVideoMediaReservation,
+/// Ordered audio events produced by one isolated HTML video renderer.
+///
+/// PCM packets and playback commands share one queue so seek and pause
+/// transitions cannot be reordered relative to decoded audio.
+pub struct RendererHtmlVideoAudioStatusEvent {
+    pub node_index: usize,
+    pub status: HtmlVideoAudioStatus,
+    pub media_time_seconds: f64,
+    pub playing: bool,
 }
 
-const MAX_PENDING_HTML_VIDEO_MEDIA: usize = 2;
-const MAX_PENDING_HTML_VIDEO_PLAYBACK_EVENTS: usize = 64;
-
-struct RendererHtmlVideoMediaReceiver {
-    document_context_id: [u8; 16],
-    pending: VecDeque<RendererHtmlVideoMedia>,
-    assembly: Option<RendererHtmlVideoMediaAssembly>,
-    budget: RendererHtmlVideoMediaBudget,
+pub enum RendererHtmlVideoAudioEvent {
+    PcmFrame(AssembledRendererAudioFrame),
+    Playback(RendererHtmlVideoPlaybackEvent),
+    Status(RendererHtmlVideoAudioStatusEvent),
 }
 
-impl RendererHtmlVideoMediaReceiver {
-    #[cfg(test)]
-    fn new(document_context_id: [u8; 16]) -> Self {
-        Self::with_budget(document_context_id, RendererHtmlVideoMediaBudget::default())
-    }
+/// Tracks the distinct HTML video node IDs authorized for one renderer document.
+#[derive(Default)]
+struct RendererHtmlVideoNodeAdmission {
+    node_indices: HashSet<u32>,
+}
 
-    fn with_budget(document_context_id: [u8; 16], budget: RendererHtmlVideoMediaBudget) -> Self {
-        Self {
-            document_context_id,
-            pending: VecDeque::new(),
-            assembly: None,
-            budget,
-        }
-    }
-
-    fn take(&mut self) -> Vec<RendererHtmlVideoMedia> {
-        self.pending.drain(..).collect()
-    }
-
-    fn accept(&mut self, message: &IpcMessage) -> io::Result<()> {
-        message.validate()?;
-
-        let invalid = |detail: &str| io::Error::new(io::ErrorKind::InvalidData, detail);
-
-        match &message.kind {
-            IpcMessageKind::RendererHtmlVideoMediaStart {
-                document_context_id,
-                node_index,
-                total_bytes,
-                muted,
-            } => {
-                if message.request_id != 0 || *document_context_id != self.document_context_id {
-                    return Err(invalid(
-                        "HTML video media start has an invalid document context",
-                    ));
-                }
-                if self.assembly.is_some() {
-                    return Err(invalid("overlapping HTML video media transfers"));
-                }
-                if self.pending.len() >= MAX_PENDING_HTML_VIDEO_MEDIA {
-                    return Err(invalid("HTML video media queue is full"));
-                }
-
-                let expected_bytes = *total_bytes as usize;
-                if expected_bytes == 0 || expected_bytes > MAX_IPC_RESOURCE_BODY_BYTES {
-                    return Err(invalid("HTML video media size exceeds host policy"));
-                }
-
-                // Reserve the complete allocation before creating its buffer.
-                // This lease follows the bytes through the queue and GUI.
-                let reservation = self
-                    .budget
-                    .try_reserve_source(expected_bytes)
-                    .map_err(|_| invalid("shared HTML video media budget exhausted"))?;
-
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(expected_bytes)
-                    .map_err(|_| invalid("could not allocate HTML video media buffer"))?;
-
-                self.assembly = Some(RendererHtmlVideoMediaAssembly {
-                    node_index: *node_index,
-                    expected_bytes,
-                    bytes,
-                    muted: *muted,
-                    reservation,
-                });
-            }
-            IpcMessageKind::RendererHtmlVideoMediaChunk {
-                document_context_id,
-                node_index,
-                offset,
-                bytes,
-            } => {
-                if message.request_id != 0 || *document_context_id != self.document_context_id {
-                    return Err(invalid(
-                        "HTML video media chunk has an invalid document context",
-                    ));
-                }
-
-                let assembly = self
-                    .assembly
-                    .as_mut()
-                    .ok_or_else(|| invalid("HTML video media chunk has no active transfer"))?;
-
-                if assembly.node_index != *node_index || *offset as usize != assembly.bytes.len() {
-                    return Err(invalid("HTML video media chunk is out of sequence"));
-                }
-
-                let end = assembly
-                    .bytes
-                    .len()
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| invalid("HTML video media length overflow"))?;
-                if end > assembly.expected_bytes || end > MAX_IPC_RESOURCE_BODY_BYTES {
-                    return Err(invalid("HTML video media chunks exceed declared size"));
-                }
-
-                assembly.bytes.extend_from_slice(bytes);
-            }
-            IpcMessageKind::RendererHtmlVideoMediaComplete {
-                document_context_id,
-                node_index,
-                total_bytes,
-            } => {
-                if message.request_id != 0 || *document_context_id != self.document_context_id {
-                    return Err(invalid(
-                        "HTML video media completion has an invalid document context",
-                    ));
-                }
-
-                let assembly = self
-                    .assembly
-                    .take()
-                    .ok_or_else(|| invalid("HTML video media completion has no active transfer"))?;
-
-                if assembly.node_index != *node_index
-                    || assembly.expected_bytes != *total_bytes as usize
-                    || assembly.bytes.len() != assembly.expected_bytes
-                {
-                    return Err(invalid(
-                        "HTML video media completion does not match transferred bytes",
-                    ));
-                }
-
-                self.pending.push_back(RendererHtmlVideoMedia {
-                    node_index: assembly.node_index as usize,
-                    bytes: Arc::new(assembly.bytes),
-                    muted: assembly.muted,
-                    reservation: assembly.reservation,
-                });
-            }
-            _ => return Err(invalid("unexpected HTML video media message")),
+impl RendererHtmlVideoNodeAdmission {
+    fn admit(&mut self, node_index: u32) -> io::Result<()> {
+        if self.node_indices.contains(&node_index) {
+            return Ok(());
         }
 
+        if self.node_indices.len() >= MAX_IPC_HTML_VIDEO_NODES {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "renderer exceeded the per-document HTML video node limit",
+            ));
+        }
+
+        self.node_indices.insert(node_index);
         Ok(())
     }
 }
@@ -738,8 +569,17 @@ pub struct RendererProcessHost {
     latest_frame: Option<AssembledRendererFrame>,
     final_url: Url,
     pending_navigation: Option<String>,
-    html_video_media: RendererHtmlVideoMediaReceiver,
-    pending_html_video_playback: VecDeque<RendererHtmlVideoPlaybackEvent>,
+    pending_html_video_audio: VecDeque<RendererHtmlVideoAudioEvent>,
+    html_video_node_admission: RendererHtmlVideoNodeAdmission,
+    last_html_video_audio_frame_id: u64,
+}
+
+fn take_pending_html_video_audio_events(
+    pending: &mut VecDeque<RendererHtmlVideoAudioEvent>,
+    max_events: usize,
+) -> Vec<RendererHtmlVideoAudioEvent> {
+    let count = max_events.min(pending.len());
+    pending.drain(..count).collect()
 }
 
 impl RendererProcessHost {
@@ -750,7 +590,7 @@ impl RendererProcessHost {
 
     pub fn launch_with_html_video_media_budget(
         url: &Url,
-        budget: RendererHtmlVideoMediaBudget,
+        _budget: RendererHtmlVideoMediaBudget,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let network = KatzNetworkLoader::new().map_err(|error| {
             io::Error::other(format!("network loader initialization failed: {error:?}"))
@@ -779,10 +619,10 @@ impl RendererProcessHost {
                     .into());
                 }
             },
-            RendererProcessEvent::Frame(_) => {
+            RendererProcessEvent::Frame(_) | RendererProcessEvent::AudioFrame(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "renderer sent a frame before its identity handshake",
+                    "renderer sent media before its identity handshake",
                 )
                 .into());
             }
@@ -845,6 +685,13 @@ impl RendererProcessHost {
                     }
                     first_frame = Some(frame);
                 }
+                Ok(Ok(RendererProcessEvent::AudioFrame(_))) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "renderer sent HTML video PCM before startup committed",
+                    )
+                    .into());
+                }
                 Ok(Ok(RendererProcessEvent::Message(message))) => match &message.kind {
                     IpcMessageKind::ResourceRequest { .. }
                     | IpcMessageKind::ResourceCancel { .. } => {
@@ -906,11 +753,9 @@ impl RendererProcessHost {
             document_context_id,
             latest_frame: first_frame,
             pending_navigation: None,
-            html_video_media: RendererHtmlVideoMediaReceiver::with_budget(
-                document_context_id,
-                budget,
-            ),
-            pending_html_video_playback: VecDeque::new(),
+            pending_html_video_audio: VecDeque::new(),
+            html_video_node_admission: RendererHtmlVideoNodeAdmission::default(),
+            last_html_video_audio_frame_id: 0,
             final_url: document.final_url,
         })
     }
@@ -935,14 +780,32 @@ impl RendererProcessHost {
         self.latest_frame.as_ref()
     }
 
-    /// Take complete HTML video resources transferred by the child.
-    pub fn take_html_video_media(&mut self) -> Vec<RendererHtmlVideoMedia> {
-        self.html_video_media.take()
+    /// Take ordered PCM packets and playback commands from the isolated renderer.
+    pub fn take_html_video_audio_events(&mut self) -> Vec<RendererHtmlVideoAudioEvent> {
+        self.take_html_video_audio_events_up_to(usize::MAX)
     }
 
-    /// Take playback commands sent by the isolated renderer.
+    /// Take at most `max_events`, leaving the rest in the bounded host queue.
+    pub fn take_html_video_audio_events_up_to(
+        &mut self,
+        max_events: usize,
+    ) -> Vec<RendererHtmlVideoAudioEvent> {
+        take_pending_html_video_audio_events(&mut self.pending_html_video_audio, max_events)
+    }
+
+    /// Take playback commands and discard audio data for playback-only smoke tests.
+    ///
+    /// Production GUI handling must use `take_html_video_audio_events` so PCM
+    /// packets, playback commands and status transitions remain ordered.
     pub fn take_html_video_playback_events(&mut self) -> Vec<RendererHtmlVideoPlaybackEvent> {
-        self.pending_html_video_playback.drain(..).collect()
+        self.pending_html_video_audio
+            .drain(..)
+            .filter_map(|event| match event {
+                RendererHtmlVideoAudioEvent::Playback(command) => Some(command),
+                RendererHtmlVideoAudioEvent::PcmFrame(_)
+                | RendererHtmlVideoAudioEvent::Status(_) => None,
+            })
+            .collect()
     }
 
     /// Drain renderer messages, authorize resource work and collect new frames.
@@ -952,6 +815,14 @@ impl RendererProcessHost {
         let mut frame_changed = false;
 
         for _ in 0..64 {
+            // Do not dequeue an event that cannot be retained. Leaving it in
+            // the bounded reader channel applies backpressure to the child
+            // without losing PCM packets or treating temporary congestion
+            // as a renderer protocol failure.
+            if self.pending_html_video_audio.len() >= MAX_PENDING_HTML_VIDEO_AUDIO_EVENTS {
+                break;
+            }
+
             match self.events.try_recv() {
                 Ok(Ok(RendererProcessEvent::Frame(frame))) => {
                     if self
@@ -968,11 +839,51 @@ impl RendererProcessHost {
                     self.latest_frame = Some(frame);
                     frame_changed = true;
                 }
+                Ok(Ok(RendererProcessEvent::AudioFrame(frame))) => {
+                    self.html_video_node_admission.admit(frame.node_index)?;
+                    advance_html_video_audio_frame_id(
+                        &mut self.last_html_video_audio_frame_id,
+                        frame.frame_id,
+                    )?;
+                    if self.pending_html_video_audio.len() >= MAX_PENDING_HTML_VIDEO_AUDIO_EVENTS {
+                        return Err(io::Error::other("HTML video audio event queue is full"));
+                    }
+
+                    self.pending_html_video_audio
+                        .push_back(RendererHtmlVideoAudioEvent::PcmFrame(frame));
+                }
                 Ok(Ok(RendererProcessEvent::Message(message))) => match &message.kind {
-                    IpcMessageKind::RendererHtmlVideoMediaStart { .. }
-                    | IpcMessageKind::RendererHtmlVideoMediaChunk { .. }
-                    | IpcMessageKind::RendererHtmlVideoMediaComplete { .. } => {
-                        self.html_video_media.accept(&message)?;
+                    IpcMessageKind::RendererHtmlVideoAudioStatus {
+                        document_context_id,
+                        node_index,
+                        status,
+                        media_time_micros,
+                        playing,
+                    } => {
+                        if message.request_id != 0
+                            || *document_context_id != self.document_context_id
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "HTML video audio status has an invalid document context",
+                            ));
+                        }
+                        self.html_video_node_admission.admit(*node_index)?;
+                        if self.pending_html_video_audio.len()
+                            >= MAX_PENDING_HTML_VIDEO_AUDIO_EVENTS
+                        {
+                            return Err(io::Error::other("HTML video audio event queue is full"));
+                        }
+                        self.pending_html_video_audio.push_back(
+                            RendererHtmlVideoAudioEvent::Status(
+                                RendererHtmlVideoAudioStatusEvent {
+                                    node_index: *node_index as usize,
+                                    status: *status,
+                                    media_time_seconds: *media_time_micros as f64 / 1_000_000.0,
+                                    playing: *playing,
+                                },
+                            ),
+                        );
                     }
                     IpcMessageKind::RendererHtmlVideoPlayback {
                         document_context_id,
@@ -988,19 +899,18 @@ impl RendererProcessHost {
                                 "HTML video playback command has an invalid document context",
                             ));
                         }
-                        if self.pending_html_video_playback.len()
-                            >= MAX_PENDING_HTML_VIDEO_PLAYBACK_EVENTS
+                        self.html_video_node_admission.admit(*node_index)?;
+                        if self.pending_html_video_audio.len()
+                            >= MAX_PENDING_HTML_VIDEO_AUDIO_EVENTS
                         {
-                            return Err(io::Error::other(
-                                "HTML video playback command queue is full",
-                            ));
+                            return Err(io::Error::other("HTML video audio event queue is full"));
                         }
-                        self.pending_html_video_playback.push_back(
-                            RendererHtmlVideoPlaybackEvent {
+                        self.pending_html_video_audio.push_back(
+                            RendererHtmlVideoAudioEvent::Playback(RendererHtmlVideoPlaybackEvent {
                                 node_index: *node_index as usize,
                                 command: *command,
                                 media_time_seconds: *media_time_micros as f64 / 1_000_000.0,
-                            },
+                            }),
                         );
                     }
                     IpcMessageKind::RendererNavigationRequest {
@@ -1214,6 +1124,7 @@ impl RendererProcessHost {
                 RendererProcessEvent::Frame(frame) => {
                     self.latest_frame = Some(frame);
                 }
+                RendererProcessEvent::AudioFrame(_) => {}
                 RendererProcessEvent::Message(message)
                     if message.request_id == shutdown_request_id
                         && message.kind == IpcMessageKind::ShutdownAck =>
@@ -1280,6 +1191,21 @@ impl Drop for RendererProcessHost {
     }
 }
 
+fn advance_html_video_audio_frame_id(
+    last_frame_id: &mut u64,
+    next_frame_id: u64,
+) -> io::Result<()> {
+    if next_frame_id <= *last_frame_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTML video PCM frame ID did not advance",
+        ));
+    }
+
+    *last_frame_id = next_frame_id;
+    Ok(())
+}
+
 #[cfg(test)]
 mod renderer_host_tests {
     use super::*;
@@ -1291,318 +1217,6 @@ mod renderer_host_tests {
             request_id: 1,
             kind: IpcMessageKind::RendererHello { process_id },
         }
-    }
-
-    fn html_video_message(kind: IpcMessageKind) -> IpcMessage {
-        IpcMessage {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            request_id: 0,
-            kind,
-        }
-    }
-
-    fn push_small_video_transfer(
-        receiver: &mut RendererHtmlVideoMediaReceiver,
-        context_id: [u8; 16],
-        node_index: u32,
-        bytes: &[u8],
-        muted: bool,
-    ) {
-        let total_bytes = bytes.len() as u32;
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaStart {
-                    document_context_id: context_id,
-                    node_index,
-                    total_bytes,
-                    muted,
-                },
-            ))
-            .unwrap();
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaChunk {
-                    document_context_id: context_id,
-                    node_index,
-                    offset: 0,
-                    bytes: bytes.to_vec(),
-                },
-            ))
-            .unwrap();
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaComplete {
-                    document_context_id: context_id,
-                    node_index,
-                    total_bytes,
-                },
-            ))
-            .unwrap();
-    }
-
-    #[test]
-    fn html_video_receiver_accepts_ordered_context_bound_transfer() {
-        let context = [0x71; 16];
-        let mut receiver = RendererHtmlVideoMediaReceiver::new(context);
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaStart {
-                    document_context_id: context,
-                    node_index: 7,
-                    total_bytes: 5,
-                    muted: false,
-                },
-            ))
-            .unwrap();
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaChunk {
-                    document_context_id: context,
-                    node_index: 7,
-                    offset: 0,
-                    bytes: b"ab".to_vec(),
-                },
-            ))
-            .unwrap();
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaChunk {
-                    document_context_id: context,
-                    node_index: 7,
-                    offset: 2,
-                    bytes: b"cde".to_vec(),
-                },
-            ))
-            .unwrap();
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaComplete {
-                    document_context_id: context,
-                    node_index: 7,
-                    total_bytes: 5,
-                },
-            ))
-            .unwrap();
-
-        let media = receiver.take();
-        assert_eq!(media.len(), 1);
-        assert_eq!(media[0].node_index, 7);
-        assert_eq!(media[0].bytes.as_slice(), b"abcde");
-        assert!(!media[0].muted);
-    }
-
-    #[test]
-    fn html_video_receiver_rejects_wrong_context_and_chunks_without_start() {
-        let context = [0x72; 16];
-        let wrong_context = [0x73; 16];
-        let mut receiver = RendererHtmlVideoMediaReceiver::new(context);
-
-        let wrong_start = html_video_message(IpcMessageKind::RendererHtmlVideoMediaStart {
-            document_context_id: wrong_context,
-            node_index: 1,
-            total_bytes: 1,
-            muted: false,
-        });
-        assert_eq!(
-            receiver.accept(&wrong_start).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        let orphan_chunk = html_video_message(IpcMessageKind::RendererHtmlVideoMediaChunk {
-            document_context_id: context,
-            node_index: 1,
-            offset: 0,
-            bytes: vec![1],
-        });
-        assert_eq!(
-            receiver.accept(&orphan_chunk).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn html_video_receiver_rejects_overlapping_and_out_of_order_transfers() {
-        let context = [0x74; 16];
-        let mut receiver = RendererHtmlVideoMediaReceiver::new(context);
-
-        let start = html_video_message(IpcMessageKind::RendererHtmlVideoMediaStart {
-            document_context_id: context,
-            node_index: 2,
-            total_bytes: 4,
-            muted: false,
-        });
-        receiver.accept(&start).unwrap();
-
-        assert_eq!(
-            receiver.accept(&start).unwrap_err().kind(),
-            io::ErrorKind::InvalidData,
-            "a second start must not overlap the active transfer"
-        );
-
-        let gap = html_video_message(IpcMessageKind::RendererHtmlVideoMediaChunk {
-            document_context_id: context,
-            node_index: 2,
-            offset: 1,
-            bytes: vec![1],
-        });
-        assert_eq!(
-            receiver.accept(&gap).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn html_video_receiver_rejects_incomplete_completion() {
-        let context = [0x75; 16];
-        let mut receiver = RendererHtmlVideoMediaReceiver::new(context);
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaStart {
-                    document_context_id: context,
-                    node_index: 3,
-                    total_bytes: 4,
-                    muted: true,
-                },
-            ))
-            .unwrap();
-
-        receiver
-            .accept(&html_video_message(
-                IpcMessageKind::RendererHtmlVideoMediaChunk {
-                    document_context_id: context,
-                    node_index: 3,
-                    offset: 0,
-                    bytes: vec![1, 2],
-                },
-            ))
-            .unwrap();
-
-        let incomplete = html_video_message(IpcMessageKind::RendererHtmlVideoMediaComplete {
-            document_context_id: context,
-            node_index: 3,
-            total_bytes: 4,
-        });
-        assert_eq!(
-            receiver.accept(&incomplete).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(receiver.take().is_empty());
-    }
-
-    #[test]
-    fn html_video_receiver_enforces_pending_media_queue_limit() {
-        let context = [0x76; 16];
-        let mut receiver = RendererHtmlVideoMediaReceiver::new(context);
-
-        push_small_video_transfer(&mut receiver, context, 1, b"a", false);
-        push_small_video_transfer(&mut receiver, context, 2, b"b", true);
-
-        let third_start = html_video_message(IpcMessageKind::RendererHtmlVideoMediaStart {
-            document_context_id: context,
-            node_index: 3,
-            total_bytes: 1,
-            muted: false,
-        });
-        assert_eq!(
-            receiver.accept(&third_start).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        assert_eq!(receiver.take().len(), MAX_PENDING_HTML_VIDEO_MEDIA);
-    }
-
-    #[test]
-    fn html_video_source_reservation_survives_queue_and_playback_handoffs() {
-        let context = [0x78; 16];
-        let budget = RendererHtmlVideoMediaBudget::default();
-        let mut receiver = RendererHtmlVideoMediaReceiver::with_budget(context, budget.clone());
-
-        push_small_video_transfer(&mut receiver, context, 9, b"abcd", false);
-        assert_eq!(budget.usage_for_test(), (1, 4, 0));
-
-        let queued = receiver.take();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(budget.usage_for_test(), (1, 4, 0));
-
-        let playback_reservation = queued[0].reservation();
-        drop(queued);
-        assert_eq!(
-            budget.usage_for_test(),
-            (1, 4, 0),
-            "a playback owner must keep the original allocation reserved"
-        );
-
-        drop(receiver);
-        assert_eq!(budget.usage_for_test(), (1, 4, 0));
-
-        drop(playback_reservation);
-        assert_eq!(budget.usage_for_test(), (0, 0, 0));
-    }
-
-    #[test]
-    fn html_video_incomplete_transfer_releases_its_reservation() {
-        let context = [0x79; 16];
-        let budget = RendererHtmlVideoMediaBudget::default();
-        let mut receiver = RendererHtmlVideoMediaReceiver::with_budget(context, budget.clone());
-
-        let start = html_video_message(IpcMessageKind::RendererHtmlVideoMediaStart {
-            document_context_id: context,
-            node_index: 10,
-            total_bytes: 64,
-            muted: false,
-        });
-        receiver.accept(&start).unwrap();
-        assert_eq!(budget.usage_for_test(), (1, 64, 0));
-
-        drop(receiver);
-        assert_eq!(budget.usage_for_test(), (0, 0, 0));
-    }
-
-    #[test]
-    fn html_video_shared_budget_enforces_source_count_and_byte_limits() {
-        let budget = RendererHtmlVideoMediaBudget::default();
-        let mut reservations = Vec::new();
-
-        for _ in 0..MAX_RETAINED_HTML_VIDEO_MEDIA_SOURCES {
-            reservations.push(budget.try_reserve_source(1).unwrap());
-        }
-
-        assert!(budget.try_reserve_source(1).is_err());
-        assert_eq!(
-            budget.usage_for_test(),
-            (MAX_RETAINED_HTML_VIDEO_MEDIA_SOURCES, 4, 0)
-        );
-
-        drop(reservations);
-        assert_eq!(budget.usage_for_test(), (0, 0, 0));
-
-        let first_large = budget
-            .try_reserve_source(MAX_IPC_RESOURCE_BODY_BYTES)
-            .unwrap();
-        let second_large = budget
-            .try_reserve_source(MAX_IPC_RESOURCE_BODY_BYTES)
-            .unwrap();
-
-        assert_eq!(
-            budget.usage_for_test(),
-            (2, MAX_RETAINED_HTML_VIDEO_MEDIA_BYTES, 0)
-        );
-        assert!(
-            budget.try_reserve_source(1).is_err(),
-            "a transfer must not exceed the aggregate compressed-media limit"
-        );
-
-        drop(first_large);
-        drop(second_large);
-        assert_eq!(budget.usage_for_test(), (0, 0, 0));
     }
 
     #[test]
@@ -1649,6 +1263,106 @@ mod renderer_host_tests {
     }
 
     #[test]
+    fn bounded_audio_event_dequeue_preserves_order_and_retains_remainder() {
+        let playback_event = |node_index, command, media_time_seconds| {
+            RendererHtmlVideoAudioEvent::Playback(RendererHtmlVideoPlaybackEvent {
+                node_index,
+                command,
+                media_time_seconds,
+            })
+        };
+
+        let mut pending = VecDeque::from([
+            playback_event(11, HtmlVideoPlaybackCommand::Play, 1.0),
+            playback_event(12, HtmlVideoPlaybackCommand::Pause, 2.0),
+            playback_event(
+                13,
+                HtmlVideoPlaybackCommand::Seek {
+                    resume_after_seek: true,
+                },
+                3.0,
+            ),
+        ]);
+
+        let first = take_pending_html_video_audio_events(&mut pending, 2);
+        let first_nodes: Vec<usize> = first
+            .into_iter()
+            .map(|event| match event {
+                RendererHtmlVideoAudioEvent::Playback(event) => event.node_index,
+                _ => panic!("expected playback event"),
+            })
+            .collect();
+
+        assert_eq!(first_nodes, vec![11, 12]);
+        assert_eq!(pending.len(), 1);
+
+        let second = take_pending_html_video_audio_events(&mut pending, 2);
+        let second_nodes: Vec<usize> = second
+            .into_iter()
+            .map(|event| match event {
+                RendererHtmlVideoAudioEvent::Playback(event) => event.node_index,
+                _ => panic!("expected playback event"),
+            })
+            .collect();
+
+        assert_eq!(second_nodes, vec![13]);
+        assert!(pending.is_empty());
+        assert!(take_pending_html_video_audio_events(&mut pending, 1).is_empty());
+    }
+
+    #[test]
+    fn html_video_audio_frame_ids_must_advance_strictly() {
+        let mut last_frame_id = 0;
+
+        advance_html_video_audio_frame_id(&mut last_frame_id, 1).unwrap();
+        advance_html_video_audio_frame_id(&mut last_frame_id, 2).unwrap();
+        assert_eq!(last_frame_id, 2);
+
+        // A replay, duplicate, or backwards frame must fail without
+        // changing the last accepted ID.
+        for replayed_frame_id in [2, 1, 0] {
+            let error = advance_html_video_audio_frame_id(&mut last_frame_id, replayed_frame_id)
+                .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(last_frame_id, 2);
+        }
+
+        advance_html_video_audio_frame_id(&mut last_frame_id, 3).unwrap();
+        assert_eq!(last_frame_id, 3);
+    }
+
+    #[test]
+    fn html_video_node_admission_is_bounded_and_per_document() {
+        let mut first_document = RendererHtmlVideoNodeAdmission::default();
+
+        for node_index in 10..(10 + MAX_IPC_HTML_VIDEO_NODES as u32) {
+            first_document.admit(node_index).unwrap();
+        }
+
+        // PCM, status, and playback messages for an already admitted node
+        // all share the same admission and must remain accepted.
+        for _event_kind in 0..3 {
+            first_document.admit(10).unwrap();
+        }
+        assert_eq!(first_document.node_indices.len(), MAX_IPC_HTML_VIDEO_NODES);
+
+        let error = first_document
+            .admit(99)
+            .expect_err("a fifth unique node must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(first_document.node_indices.len(), MAX_IPC_HTML_VIDEO_NODES);
+        assert!(!first_document.node_indices.contains(&99));
+
+        // A newly constructed host has a fresh admission set for its document.
+        let mut next_document = RendererHtmlVideoNodeAdmission::default();
+        for node_index in 90..(90 + MAX_IPC_HTML_VIDEO_NODES as u32) {
+            next_document.admit(node_index).unwrap();
+        }
+        assert_eq!(next_document.node_indices.len(), MAX_IPC_HTML_VIDEO_NODES);
+    }
+
+    #[test]
     fn reader_thread_forwards_message_then_reports_eof() {
         let expected = hello_message(42);
         let mut bytes = Vec::new();
@@ -1664,6 +1378,7 @@ mod renderer_host_tests {
         match first {
             RendererProcessEvent::Message(message) => assert_eq!(message, expected),
             RendererProcessEvent::Frame(_) => panic!("unexpected renderer frame"),
+            RendererProcessEvent::AudioFrame(_) => panic!("unexpected audio frame"),
         }
 
         let terminal_error = match events.recv_timeout(Duration::from_secs(2)) {
@@ -1778,5 +1493,33 @@ mod renderer_host_tests {
         reader
             .join()
             .expect("reader should exit after its event receiver is dropped");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_renderer_cgroup_policy_tests {
+    use super::*;
+
+    #[test]
+    fn missing_renderer_cgroup_configuration_fails_closed() {
+        let error = require_renderer_cgroup::<()>(None)
+            .expect_err("isolated Linux renderer must require a delegated cgroup");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains("KATZ_RENDERER_CGROUP_ROOT"),
+            "error should identify the missing configuration"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("CPU, memory, and pids controllers"),
+            "error should identify the required resource controllers"
+        );
+    }
+
+    #[test]
+    fn configured_renderer_cgroup_is_accepted() {
+        assert_eq!(require_renderer_cgroup(Some(42)).unwrap(), 42);
     }
 }

@@ -4,8 +4,8 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::Duration,
@@ -29,6 +29,7 @@ pub(super) struct AudioUnderrunStats {
     output_callbacks: AtomicU64,
     pub(super) output_frames: Arc<AtomicU64>,
     max_callback_frames: AtomicU64,
+    pub(super) producer_finished: AtomicBool,
 }
 
 impl AudioUnderrunStats {
@@ -138,36 +139,6 @@ impl LocalAudioPlayback {
     }
 
     pub(super) fn spawn_shared_bytes(bytes: Arc<Vec<u8>>) -> Result<Option<Self>, Box<dyn Error>> {
-        Self::spawn_shared_bytes_at(bytes, 0.0, false)
-    }
-
-    fn spawn_shared_bytes_at(
-        bytes: Arc<Vec<u8>>,
-        start_seconds: f64,
-        start_paused: bool,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        Self::spawn_shared_bytes_at_with_reservations(
-            bytes,
-            start_seconds,
-            start_paused,
-            None,
-            None,
-        )
-    }
-
-    pub(super) fn spawn_shared_bytes_at_with_reservations(
-        bytes: Arc<Vec<u8>>,
-        start_seconds: f64,
-        start_paused: bool,
-        media_budget: Option<RendererHtmlVideoMediaBudget>,
-        input_reservation: Option<RendererHtmlVideoMediaReservation>,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        if !start_seconds.is_finite() || start_seconds < 0.0 {
-            return Err(
-                io::Error::other("Audio start position must be finite and nonnegative.").into(),
-            );
-        }
-
         let decoder = match WebmOpusDecoder::from_shared_bytes(bytes) {
             Ok(decoder) => decoder,
             Err(MediaError::Unsupported(message)) => {
@@ -177,13 +148,7 @@ impl LocalAudioPlayback {
             Err(error) => return Err(Box::new(error)),
         };
 
-        Self::spawn_decoder_with_options_and_budget(
-            decoder,
-            start_seconds,
-            start_paused,
-            media_budget,
-            input_reservation,
-        )
+        Self::spawn_decoder(decoder)
     }
 
     fn spawn_decoder(decoder: WebmOpusDecoder) -> Result<Option<Self>, Box<dyn Error>> {
@@ -194,22 +159,6 @@ impl LocalAudioPlayback {
         decoder: WebmOpusDecoder,
         start_seconds: f64,
         start_paused: bool,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        Self::spawn_decoder_with_options_and_budget(
-            decoder,
-            start_seconds,
-            start_paused,
-            None,
-            None,
-        )
-    }
-
-    fn spawn_decoder_with_options_and_budget(
-        decoder: WebmOpusDecoder,
-        start_seconds: f64,
-        start_paused: bool,
-        media_budget: Option<RendererHtmlVideoMediaBudget>,
-        input_reservation: Option<RendererHtmlVideoMediaReservation>,
     ) -> Result<Option<Self>, Box<dyn Error>> {
         // Use the platform's default native audio backend.
         let host = cpal::default_host();
@@ -237,14 +186,11 @@ impl LocalAudioPlayback {
             })
             .ok_or_else(|| io::Error::other("Audio ring buffer capacity overflow."))?;
 
-        let ring_buffer_bytes = ring_capacity
+        let _ring_buffer_bytes = ring_capacity
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or_else(|| io::Error::other("Audio ring buffer byte size overflow."))?;
 
-        let audio_ring_reservation = match media_budget.as_ref() {
-            Some(budget) => Some(budget.try_reserve_audio_ring_buffer(ring_buffer_bytes)?),
-            None => None,
-        };
+        let audio_ring_reservation: Option<RendererHtmlVideoMediaReservation> = None;
 
         let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
         let (ready_sender, ready_receiver) = sync_channel(1);
@@ -253,10 +199,6 @@ impl LocalAudioPlayback {
         let worker_thread = thread::Builder::new()
             .name("katz-opus-audio".to_owned())
             .spawn(move || {
-                // Both leases follow the allocations owned by this worker.
-                // The ring lease is also retained by LocalAudioPlayback while
-                // the stream owns its consumer half of the ring buffer.
-                let _input_reservation = input_reservation;
                 let _audio_ring_reservation = worker_audio_ring_reservation;
 
                 decode_audio_file_from(
@@ -372,6 +314,171 @@ impl LocalAudioPlayback {
             paused: start_paused,
         }))
     }
+
+    /// Starts the trusted audio device from bounded PCM packets supplied by
+    /// the isolated renderer. No container or codec parsing occurs here.
+    pub(super) fn spawn_pcm_frames_at(
+        receiver: Receiver<AudioFrame>,
+        start_seconds: f64,
+        start_paused: bool,
+        media_budget: Option<RendererHtmlVideoMediaBudget>,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        if !start_seconds.is_finite() || !(0.0..=86_400.0).contains(&start_seconds) {
+            return Err(io::Error::other("PCM audio start timestamp is outside policy.").into());
+        }
+
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| io::Error::other("No default audio output device found."))?;
+
+        let supported_config = device.default_output_config()?;
+        let sample_format = supported_config.sample_format();
+        let config: cpal::StreamConfig = supported_config.into();
+        let output_rate = config.sample_rate;
+        let output_channels = usize::from(config.channels);
+
+        if output_rate == 0 || output_channels == 0 || output_channels > 8 {
+            return Err(io::Error::other("Unsupported audio output dimensions.").into());
+        }
+
+        let ring_capacity = usize::try_from(output_rate)
+            .ok()
+            .and_then(|rate| rate.checked_mul(output_channels))
+            .and_then(|samples_per_second| {
+                samples_per_second.checked_mul(AUDIO_RING_BUFFER_SECONDS)
+            })
+            .ok_or_else(|| io::Error::other("Audio ring buffer capacity overflow."))?;
+
+        let ring_buffer_bytes = ring_capacity
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| io::Error::other("Audio ring buffer byte size overflow."))?;
+
+        let audio_ring_reservation = match media_budget.as_ref() {
+            Some(budget) => Some(budget.try_reserve_audio_ring_buffer(ring_buffer_bytes)?),
+            None => None,
+        };
+
+        let (producer, consumer) = RingBuffer::<f32>::new(ring_capacity);
+        let (ready_sender, ready_receiver) = sync_channel(1);
+        let worker_audio_ring_reservation = audio_ring_reservation.clone();
+
+        let worker_thread = thread::Builder::new()
+            .name("katz-isolated-pcm-output".to_owned())
+            .spawn(move || {
+                let _audio_ring_reservation = worker_audio_ring_reservation;
+                decode_pcm_frames(
+                    receiver,
+                    producer,
+                    ready_sender,
+                    output_rate,
+                    output_channels,
+                    start_seconds,
+                );
+            })?;
+
+        ready_receiver
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "Isolated HTML video PCM did not prebuffer playback: {error}"
+                ))
+            })?;
+
+        let underrun_stats = Arc::new(AudioUnderrunStats::default());
+        let clock = AudioPlaybackClock::with_media_start(
+            Arc::clone(&underrun_stats.output_frames),
+            output_rate,
+            start_seconds,
+        );
+
+        let stream_result = match sample_format {
+            cpal::SampleFormat::F32 => build_audio_stream::<f32>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::I16 => build_audio_stream::<i16>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::U16 => build_audio_stream::<u16>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::I32 => build_audio_stream::<i32>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::U32 => build_audio_stream::<u32>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::I8 => build_audio_stream::<i8>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::U8 => build_audio_stream::<u8>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            cpal::SampleFormat::F64 => build_audio_stream::<f64>(
+                &device,
+                config,
+                consumer,
+                Arc::clone(&underrun_stats),
+                output_channels,
+            ),
+            format => {
+                return Err(io::Error::other(format!(
+                    "Unsupported audio output sample format: {format}"
+                ))
+                .into());
+            }
+        };
+
+        let stream = stream_result?;
+
+        if start_paused {
+            stream.pause()?;
+        } else {
+            stream.play()?;
+        }
+
+        eprintln!(
+            "Isolated PCM audio output started: {output_rate} Hz, {output_channels} channels, {sample_format}, media offset {start_seconds:.3}s, paused={start_paused}"
+        );
+
+        Ok(Some(Self {
+            _stream: stream,
+            _worker_thread: worker_thread,
+            _audio_ring_reservation: audio_ring_reservation,
+            underrun_stats,
+            output_rate,
+            clock,
+            paused: start_paused,
+        }))
+    }
 }
 
 impl LocalAudioPlayback {
@@ -396,6 +503,13 @@ impl LocalAudioPlayback {
 
     pub(super) fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// The producer is closed and the device callback has observed an empty ring.
+    pub(super) fn is_drained(&self) -> bool {
+        self.underrun_stats
+            .producer_finished
+            .load(Ordering::Acquire)
     }
 }
 
@@ -467,7 +581,11 @@ pub(super) fn fill_audio_output<T>(
                 written += 1;
             }
             Err(_) => {
-                if !consumer.is_abandoned() {
+                if consumer.is_abandoned() {
+                    underrun_stats
+                        .producer_finished
+                        .store(true, Ordering::Release);
+                } else {
                     underrun_stats.record_underrun(output.len() - written, output_channels);
                 }
 
@@ -652,6 +770,90 @@ fn decode_audio_file_from(
     }
 }
 
+/// Converts already-decoded PCM packets into the trusted output ring.
+///
+/// The receiver bounds queued decoded audio. The final 80 ms are retained for
+/// a smooth end-of-stream fade, matching the local-file decoder path.
+fn decode_pcm_frames(
+    receiver: Receiver<AudioFrame>,
+    mut producer: Producer<f32>,
+    ready_sender: SyncSender<()>,
+    output_rate: u32,
+    output_channels: usize,
+    start_seconds: f64,
+) {
+    let mut ready_sender = Some(ready_sender);
+    let mut queued_frames = 0_u64;
+    let startup_frames = u64::from(output_rate) * AUDIO_STARTUP_BUFFER_MS / 1_000;
+    let mut pending_samples = Vec::new();
+    let fade_samples = audio_fade_frames(output_rate).saturating_mul(output_channels);
+
+    let result = (|| -> Result<(), String> {
+        if !start_seconds.is_finite() || !(0.0..=86_400.0).contains(&start_seconds) {
+            return Err("PCM audio start timestamp is outside policy.".to_owned());
+        }
+
+        while let Ok(mut frame) = receiver.recv() {
+            if !trim_audio_frame_to_start(&mut frame, start_seconds) {
+                continue;
+            }
+
+            let samples = convert_audio_frame(frame, output_rate, output_channels)?;
+            if samples.is_empty() {
+                continue;
+            }
+
+            pending_samples.extend(samples);
+
+            if pending_samples.len() > fade_samples {
+                let send_sample_count = pending_samples.len() - fade_samples;
+                let outgoing_samples: Vec<f32> =
+                    pending_samples.drain(..send_sample_count).collect();
+                let outgoing_frames = (outgoing_samples.len() / output_channels) as u64;
+
+                push_audio_samples(&mut producer, &outgoing_samples)?;
+                queued_frames = queued_frames.saturating_add(outgoing_frames);
+
+                if queued_frames >= startup_frames {
+                    if let Some(ready) = ready_sender.take() {
+                        let _ = ready.send(());
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    })();
+
+    if !pending_samples.is_empty() {
+        let final_frames = (pending_samples.len() / output_channels) as u64;
+        fade_out_audio(&mut pending_samples, output_rate, output_channels);
+
+        if let Err(error) = push_audio_samples(&mut producer, &pending_samples) {
+            eprintln!("Isolated PCM output worker stopped: {error}");
+            return;
+        }
+
+        queued_frames = queued_frames.saturating_add(final_frames);
+
+        if queued_frames >= startup_frames {
+            if let Some(ready) = ready_sender.take() {
+                let _ = ready.send(());
+            }
+        }
+    }
+
+    drop(producer);
+
+    if let Some(ready) = ready_sender.take() {
+        let _ = ready.send(());
+    }
+
+    if let Err(error) = result {
+        eprintln!("Isolated PCM output worker stopped: {error}");
+    }
+}
+
 /// Returns the number of frames in an 80 ms audio fade.
 fn audio_fade_frames(sample_rate: u32) -> usize {
     (sample_rate as usize * 80 / 1_000).max(1)
@@ -755,4 +957,23 @@ pub(super) fn convert_audio_frame(
     }
 
     Ok(output)
+}
+
+#[cfg(test)]
+mod audio_producer_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn pcm_producer_stops_when_output_consumer_is_abandoned() {
+        let (mut producer, consumer) = RingBuffer::<f32>::new(8);
+        drop(consumer);
+
+        let error = push_audio_samples(&mut producer, &[0.25; 32])
+            .expect_err("an abandoned output consumer must stop the producer");
+
+        assert!(
+            error.contains("consumer was closed"),
+            "unexpected producer shutdown reason: {error}"
+        );
+    }
 }

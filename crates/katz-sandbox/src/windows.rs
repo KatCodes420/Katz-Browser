@@ -12,6 +12,7 @@ const PROFILE_NAME: &str = "KatCodes420.KatzBrowser.Renderer";
 const DISPLAY_NAME: &str = "Katz Browser Renderer";
 const DESCRIPTION: &str = "Low-privilege renderer for Katz Browser.";
 const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 0x01;
 
 /// Owns the allocated SID for the persistent renderer AppContainer profile.
 #[derive(Debug)]
@@ -98,6 +99,7 @@ struct AppContainerAttributeList<'a> {
     list: windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST,
     _capabilities: &'a windows_sys::Win32::Security::SECURITY_CAPABILITIES,
     _inherited_handles: &'a [windows_sys::Win32::Foundation::HANDLE],
+    _child_process_policy: Box<u32>,
 }
 
 impl<'a> AppContainerAttributeList<'a> {
@@ -111,12 +113,14 @@ impl<'a> AppContainerAttributeList<'a> {
             Foundation::GetLastError,
             Security::SECURITY_CAPABILITIES,
             System::Threading::{
-                InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute,
+                InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                UpdateProcThreadAttribute,
             },
         };
 
-        let attribute_count = if inherited_handles.is_empty() { 1 } else { 2 };
+        // AppContainer, child-process restriction, and optional explicit handle list.
+        let attribute_count = 2 + u32::from(!inherited_handles.is_empty());
         let mut required_size = 0usize;
 
         let sizing_call = unsafe {
@@ -186,6 +190,35 @@ impl<'a> AppContainerAttributeList<'a> {
             });
         }
 
+        // Prevent the renderer from creating descendants. Keep the DWORD in
+        // owned storage for the lifetime of the process-creation attribute list.
+        let child_process_policy = Box::new(PROCESS_CREATION_CHILD_PROCESS_RESTRICTED);
+        let policy_updated = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize,
+                (&*child_process_policy as *const u32).cast(),
+                size_of::<u32>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+
+        if policy_updated == 0 {
+            let error = unsafe { GetLastError() };
+            let hresult = (0x8007_0000u32 | (error & 0xffff)) as i32;
+
+            unsafe {
+                windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(list);
+            }
+
+            return Err(crate::SandboxError::WindowsApiFailure {
+                operation: "UpdateProcThreadAttribute child-process policy",
+                hresult,
+            });
+        }
+
         if !inherited_handles.is_empty() {
             let handles_updated = unsafe {
                 UpdateProcThreadAttribute(
@@ -219,6 +252,7 @@ impl<'a> AppContainerAttributeList<'a> {
             list,
             _capabilities: capabilities,
             _inherited_handles: inherited_handles,
+            _child_process_policy: child_process_policy,
         })
     }
 }
@@ -430,6 +464,7 @@ mod renderer_pipe_tests {
 // Initial resource ceilings for the isolated renderer.
 // Memory limits apply to committed virtual memory, not working-set RAM.
 const RENDERER_MEMORY_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const RENDERER_ACTIVE_PROCESS_LIMIT: u32 = 1;
 const RENDERER_CPU_RATE_LIMIT: u32 = 8_000; // 80% of total CPU capacity.
 
 struct RendererJobObject {
@@ -444,11 +479,12 @@ impl RendererJobObject {
             Foundation::{CloseHandle, GetLastError},
             System::JobObjects::{
                 CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-                JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-                JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectCpuRateControlInformation,
-                JobObjectExtendedLimitInformation, SetInformationJobObject,
+                JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+                JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+                JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
             },
         };
 
@@ -468,7 +504,9 @@ impl RendererJobObject {
 
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-            | JOB_OBJECT_LIMIT_JOB_MEMORY;
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.BasicLimitInformation.ActiveProcessLimit = RENDERER_ACTIVE_PROCESS_LIMIT;
         limits.ProcessMemoryLimit = RENDERER_MEMORY_LIMIT_BYTES;
         limits.JobMemoryLimit = RENDERER_MEMORY_LIMIT_BYTES;
 
@@ -542,9 +580,10 @@ mod job_object_tests {
         use std::mem::{size_of, zeroed};
 
         use windows_sys::Win32::System::JobObjects::{
-            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject,
         };
 
         let job = RendererJobObject::new_kill_on_close()
@@ -590,6 +629,256 @@ mod job_object_tests {
         assert_eq!(
             limits.JobMemoryLimit, RENDERER_MEMORY_LIMIT_BYTES,
             "job-wide memory ceiling should match the configured value"
+        );
+
+        assert_ne!(
+            flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            0,
+            "active-process limit should be enabled"
+        );
+        assert_eq!(
+            limits.BasicLimitInformation.ActiveProcessLimit, RENDERER_ACTIVE_PROCESS_LIMIT,
+            "job should permit only the renderer process"
+        );
+    }
+
+    struct SuspendedTestProcess {
+        process: std::os::windows::io::OwnedHandle,
+        thread: std::os::windows::io::OwnedHandle,
+    }
+
+    impl Drop for SuspendedTestProcess {
+        fn drop(&mut self) {
+            use std::os::windows::io::AsRawHandle;
+
+            use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+            // Also clean up if an assertion fails before the Job Object closes.
+            unsafe {
+                let process = self.process.as_raw_handle();
+                let _ = TerminateProcess(process, 0);
+                let _ = WaitForSingleObject(process, 5_000);
+            }
+        }
+    }
+
+    fn spawn_suspended_test_process_with_args(arguments: Option<&str>) -> SuspendedTestProcess {
+        use std::{
+            mem::{size_of, zeroed},
+            os::windows::{
+                ffi::OsStrExt,
+                io::{FromRawHandle, OwnedHandle},
+            },
+            ptr,
+        };
+
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+        };
+
+        let executable = std::env::current_exe().expect("test executable path should be available");
+        let application_name: Vec<u16> = executable
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut command_line: Option<Vec<u16>> = arguments.map(|args| {
+            let mut line = vec![b'"' as u16];
+            line.extend(executable.as_os_str().encode_wide());
+            line.extend([b'"' as u16, b' ' as u16]);
+            line.extend(args.encode_utf16());
+            line.push(0);
+            line
+        });
+        let command_line_ptr = command_line
+            .as_mut()
+            .map_or(ptr::null_mut(), |line| line.as_mut_ptr());
+
+        // SAFETY: These Windows structures are plain C data structures.
+        let mut startup: STARTUPINFOW = unsafe { zeroed() };
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut process_info: PROCESS_INFORMATION = unsafe { zeroed() };
+
+        // Keep the child suspended until it has been assigned to the Job Object.
+        let created = unsafe {
+            CreateProcessW(
+                application_name.as_ptr(),
+                command_line_ptr,
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_SUSPENDED,
+                ptr::null(),
+                ptr::null(),
+                &startup,
+                &mut process_info,
+            )
+        };
+
+        assert_ne!(
+            created,
+            0,
+            "a suspended test process should be created: {}",
+            std::io::Error::last_os_error()
+        );
+
+        SuspendedTestProcess {
+            process: unsafe { OwnedHandle::from_raw_handle(process_info.hProcess) },
+            thread: unsafe { OwnedHandle::from_raw_handle(process_info.hThread) },
+        }
+    }
+
+    fn spawn_suspended_test_process() -> SuspendedTestProcess {
+        spawn_suspended_test_process_with_args(None)
+    }
+
+    // This ignored test is launched only inside the renderer Job Object.
+    // It verifies the current process's innermost job and tries to create
+    // another process, which must be rejected at the one-process limit.
+    #[test]
+    #[ignore = "internal helper launched by renderer_job_enforces_active_process_limit"]
+    fn renderer_job_active_process_limit_child_probe() {
+        use std::mem::{size_of, zeroed};
+
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        };
+
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        let mut returned_length = 0u32;
+
+        let queried = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                &mut returned_length,
+            )
+        };
+
+        assert_ne!(
+            queried, 0,
+            "the helper should be able to query its current Job Object"
+        );
+        assert_ne!(
+            limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            0,
+            "the helper must be running under an active-process limit"
+        );
+        assert_eq!(
+            limits.BasicLimitInformation.ActiveProcessLimit, 1,
+            "the helper must be in the renderer's one-process job"
+        );
+
+        let executable = std::env::current_exe().expect("test executable path should be available");
+
+        match std::process::Command::new(executable).arg("--list").spawn() {
+            Err(error) => {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(1816),
+                    "child creation should fail with ERROR_NOT_ENOUGH_QUOTA"
+                );
+            }
+            Ok(mut child) => {
+                let _ = child.kill();
+                let status = child.wait().expect("unexpected child should be reaped");
+                panic!(
+                    "Job Object allowed a second process despite ActiveProcessLimit=1; \
+                     unexpected child status: {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renderer_job_enforces_active_process_limit_for_descendants() {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::{
+                JobObjects::AssignProcessToJobObject,
+                Threading::{GetExitCodeProcess, ResumeThread, WaitForSingleObject},
+            },
+        };
+
+        let job = RendererJobObject::new_kill_on_close()
+            .expect("renderer job should be created and configured");
+
+        let helper_args = concat!(
+            "--exact ",
+            "windows::job_object_tests::renderer_job_active_process_limit_child_probe ",
+            "--ignored --nocapture"
+        );
+
+        let helper = spawn_suspended_test_process_with_args(Some(helper_args));
+
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.handle, helper.process.as_raw_handle()) };
+        assert_ne!(
+            assigned, 0,
+            "the suspended helper should be assigned to the renderer job"
+        );
+
+        // Start the helper only after it has joined the one-process job.
+        let resumed = unsafe { ResumeThread(helper.thread.as_raw_handle()) };
+        assert_ne!(
+            resumed,
+            u32::MAX,
+            "the assigned helper thread should resume"
+        );
+
+        let waited = unsafe { WaitForSingleObject(helper.process.as_raw_handle(), 10_000) };
+        assert_eq!(
+            waited, WAIT_OBJECT_0,
+            "the process-limit helper should finish"
+        );
+
+        let mut exit_code = u32::MAX;
+        let exit_queried =
+            unsafe { GetExitCodeProcess(helper.process.as_raw_handle(), &mut exit_code) };
+        assert_ne!(exit_queried, 0, "helper exit code should be queryable");
+        assert_eq!(
+            exit_code, 0,
+            "the helper should observe Windows rejecting its child process"
+        );
+
+        drop(job);
+    }
+
+    #[test]
+    fn renderer_job_terminates_assigned_process_on_close() {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::{JobObjects::AssignProcessToJobObject, Threading::WaitForSingleObject},
+        };
+
+        let job = RendererJobObject::new_kill_on_close()
+            .expect("renderer job should be created and configured");
+
+        let process = spawn_suspended_test_process();
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.handle, process.process.as_raw_handle()) };
+
+        assert_ne!(
+            assigned, 0,
+            "the suspended process should be accepted by the renderer job"
+        );
+
+        // Closing the only Job Object handle must terminate its assigned process.
+        drop(job);
+
+        let process_exit = unsafe { WaitForSingleObject(process.process.as_raw_handle(), 5_000) };
+
+        assert_eq!(
+            process_exit, WAIT_OBJECT_0,
+            "kill-on-close should terminate the assigned renderer process"
         );
     }
 
@@ -1229,7 +1518,7 @@ fn verify_process_is_appcontainer(
     // usize-backed storage guarantees alignment for the returned structure.
     let word_size = size_of::<usize>();
     let byte_length = returned_length as usize;
-    let word_count = (byte_length + word_size - 1) / word_size;
+    let word_count = byte_length.div_ceil(word_size);
     let mut storage = vec![0usize; word_count];
     let buffer_length = (storage.len() * word_size) as u32;
 

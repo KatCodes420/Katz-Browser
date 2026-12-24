@@ -19,11 +19,12 @@ use katz_core::{
     ScriptResourceRequest, ScriptResourceRequestMode, ScriptResourceResponse,
 };
 use katz_ipc::{
-    AssembledResourceResponse, HtmlVideoPlaybackCommand, IPC_PROTOCOL_VERSION, IpcMessage,
-    IpcMessageKind, MAX_IPC_HTML_VIDEO_TIME_MICROS, MAX_IPC_INPUT_WHEEL_DELTA,
-    MAX_IPC_RESOURCE_BODY_BYTES, MAX_IPC_RESOURCE_CHUNK_BYTES, MAX_IPC_RESOURCE_URL_BYTES,
+    AssembledResourceResponse, HtmlVideoAudioStatus, HtmlVideoPlaybackCommand,
+    IPC_PROTOCOL_VERSION, IpcMessage, IpcMessageKind, MAX_IPC_HTML_VIDEO_TIME_MICROS,
+    MAX_IPC_INPUT_WHEEL_DELTA, MAX_IPC_RESOURCE_BODY_BYTES, MAX_IPC_RESOURCE_URL_BYTES,
     ResourceCredentialsMode, ResourceErrorKind, ResourceFetchMode, ResourceResponseAssembler,
-    ResourceTransferUpdate, read_message, write_message, write_renderer_frame,
+    ResourceTransferUpdate, read_message, write_message, write_renderer_audio_frame,
+    write_renderer_frame,
 };
 use katz_net::{BinaryResourceFetchResponse, BinaryResourceResponse, BrowserResourceLoader};
 use url::Url;
@@ -422,6 +423,7 @@ struct Shared {
     pending: Mutex<HashMap<u64, PendingResponse>>,
     next_request_id: AtomicU64,
     next_frame_id: AtomicU64,
+    next_audio_frame_id: AtomicU64,
     document_contexts: Mutex<RendererDocumentContexts>,
     closed: AtomicBool,
     shutdown_acknowledged: Mutex<bool>,
@@ -473,6 +475,7 @@ impl IpcResourceLoader {
             pending: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
             next_frame_id: AtomicU64::new(1),
+            next_audio_frame_id: AtomicU64::new(1),
             document_contexts: Mutex::new(document_contexts),
             closed: AtomicBool::new(false),
             shutdown_acknowledged: Mutex::new(false),
@@ -667,26 +670,26 @@ impl IpcResourceLoader {
         Ok(frame_id)
     }
 
-    /// Transfer already-fetched HTML video bytes to the trusted browser.
+    /// Send one decoded HTML video PCM packet to the trusted audio host.
     ///
-    /// The writer lock covers the complete bounded transfer, preventing
-    /// media chunks from interleaving with frame or resource messages.
-    pub fn send_html_video_media(
+    /// The writer lock covers the header and complete raw sample payload, so
+    /// frames cannot interleave with renderer frames or control messages.
+    pub fn send_html_video_pcm_frame(
         &self,
         node_index: usize,
-        bytes: &[u8],
-        muted: bool,
-    ) -> Result<(), ScriptResourceError> {
-        if bytes.is_empty() || bytes.len() > MAX_IPC_RESOURCE_BODY_BYTES {
-            return Err(ipc_failed("HTML video media body is outside IPC policy"));
+        sample_rate: u32,
+        channels: u8,
+        timestamp_micros: u64,
+        samples: &[f32],
+    ) -> Result<u64, ScriptResourceError> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(ipc_failed("browser IPC connection is closed"));
         }
 
         let node_index = u32::try_from(node_index)
             .map_err(|_| ipc_failed("HTML video DOM node index exceeds IPC policy"))?;
-        let total_bytes = u32::try_from(bytes.len())
-            .map_err(|_| ipc_failed("HTML video media body length exceeds IPC policy"))?;
 
-        // Keep document identity stable until the full transfer is written.
+        // Keep document identity stable until the full packet is written.
         let contexts = self
             .shared
             .document_contexts
@@ -694,71 +697,43 @@ impl IpcResourceLoader {
             .map_err(|_| ipc_failed("document context lock was poisoned"))?;
         let context_id = contexts
             .resource_context_id()
-            .ok_or_else(|| ipc_failed("renderer has no media document context"))?;
+            .ok_or_else(|| ipc_failed("renderer has no PCM document context"))?;
 
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(ipc_failed("browser IPC connection is closed"));
         }
 
-        let mut writer = self
+        let frame_id = allocate_monotonic_id(&self.shared.next_audio_frame_id)
+            .ok_or_else(|| ipc_failed("HTML video PCM frame ID space exhausted"))?;
+
+        let write_result = self
             .shared
             .writer
             .lock()
-            .map_err(|_| ipc_failed("IPC writer lock was poisoned"))?;
-
-        let write_result = (|| -> io::Result<()> {
-            let start = IpcMessage {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                request_id: 0,
-                kind: IpcMessageKind::RendererHtmlVideoMediaStart {
-                    document_context_id: context_id,
+            .map_err(|_| ipc_failed("IPC writer lock was poisoned"))
+            .and_then(|mut writer| {
+                write_renderer_audio_frame(
+                    &mut *writer,
+                    context_id,
                     node_index,
-                    total_bytes,
-                    muted,
-                },
-            };
-            write_message(&mut *writer, &start)?;
-
-            for (index, chunk) in bytes.chunks(MAX_IPC_RESOURCE_CHUNK_BYTES).enumerate() {
-                let offset = index
-                    .checked_mul(MAX_IPC_RESOURCE_CHUNK_BYTES)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or_else(|| io::Error::other("HTML video media offset overflow"))?;
-
-                let message = IpcMessage {
-                    protocol_version: IPC_PROTOCOL_VERSION,
-                    request_id: 0,
-                    kind: IpcMessageKind::RendererHtmlVideoMediaChunk {
-                        document_context_id: context_id,
-                        node_index,
-                        offset,
-                        bytes: chunk.to_vec(),
-                    },
-                };
-                write_message(&mut *writer, &message)?;
-            }
-
-            let complete = IpcMessage {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                request_id: 0,
-                kind: IpcMessageKind::RendererHtmlVideoMediaComplete {
-                    document_context_id: context_id,
-                    node_index,
-                    total_bytes,
-                },
-            };
-            write_message(&mut *writer, &complete)
-        })();
+                    frame_id,
+                    sample_rate,
+                    channels,
+                    timestamp_micros,
+                    samples,
+                )
+                .map_err(|error| ipc_failed(&error.to_string()))
+            });
 
         if let Err(error) = write_result {
             self.shared.closed.store(true, Ordering::Release);
             fail_pending_requests(&self.shared);
             return Err(ipc_failed(&format!(
-                "HTML video media IPC transfer failed: {error}"
+                "HTML video PCM IPC transfer failed: {error:?}"
             )));
         }
 
-        Ok(())
+        Ok(frame_id)
     }
 
     /// Send a child-generated play, pause, or seek command to the browser audio host.
@@ -793,6 +768,38 @@ impl IpcResourceLoader {
                 node_index,
                 command,
                 media_time_micros: media_time_micros as u64,
+            },
+        })
+    }
+
+    /// Report an unavailable or ended audio track for isolated HTML video.
+    pub fn send_html_video_audio_status(
+        &self,
+        node_index: usize,
+        status: HtmlVideoAudioStatus,
+        media_time_seconds: f64,
+        playing: bool,
+    ) -> Result<(), ScriptResourceError> {
+        if !media_time_seconds.is_finite() || !(0.0..=86_400.0).contains(&media_time_seconds) {
+            return Err(ipc_failed(
+                "HTML video audio status position is outside policy",
+            ));
+        }
+
+        let media_time_micros = (media_time_seconds * 1_000_000.0).round() as u64;
+        let node_index = u32::try_from(node_index)
+            .map_err(|_| ipc_failed("HTML video DOM node index exceeds IPC policy"))?;
+        let document_context_id = self.resource_document_context_id()?;
+
+        self.send_control_message(IpcMessage {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 0,
+            kind: IpcMessageKind::RendererHtmlVideoAudioStatus {
+                document_context_id,
+                node_index,
+                status,
+                media_time_micros,
+                playing,
             },
         })
     }
@@ -1376,6 +1383,7 @@ mod reader_shutdown_tests {
             pending: Mutex::new(std::collections::HashMap::new()),
             next_request_id: AtomicU64::new(1),
             next_frame_id: AtomicU64::new(1),
+            next_audio_frame_id: AtomicU64::new(1),
             document_contexts: Mutex::new(RendererDocumentContexts::new(TEST_CONTEXT_ID).unwrap()),
             closed: AtomicBool::new(false),
             shutdown_acknowledged: Mutex::new(false),
@@ -2896,5 +2904,37 @@ mod tests {
         assert_eq!(frame.width, 2);
         assert_eq!(frame.height, 2);
         assert_eq!(frame.pixels, expected_pixels);
+    }
+
+    #[test]
+    fn html_video_pcm_frame_is_sent_with_prepared_document_context() {
+        let (renderer, mut browser) = connected_tcp_pair();
+        browser
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let reader = renderer.try_clone().unwrap();
+        let loader = IpcResourceLoader::new(reader, renderer, TEST_CONTEXT_ID).unwrap();
+        loader.commit_document_context(TEST_CONTEXT_ID).unwrap();
+
+        let candidate = [12; 16];
+        loader.prepare_document_context(candidate).unwrap();
+
+        let expected_samples = [0.0_f32, 0.25, -0.5, 0.75, -1.0, 1.0];
+        let frame_id = loader
+            .send_html_video_pcm_frame(17, 48_000, 2, 1_250_000, &expected_samples)
+            .unwrap();
+
+        let header = read_message(&mut browser).unwrap();
+        let frame =
+            katz_ipc::read_renderer_audio_frame_payload(&mut browser, header, candidate).unwrap();
+
+        assert_eq!(frame.node_index, 17);
+        assert_eq!(frame.frame_id, frame_id);
+        assert_eq!(frame.frame_id, 1);
+        assert_eq!(frame.sample_rate, 48_000);
+        assert_eq!(frame.channels, 2);
+        assert_eq!(frame.timestamp_micros, 1_250_000);
+        assert_eq!(frame.samples, expected_samples);
     }
 }

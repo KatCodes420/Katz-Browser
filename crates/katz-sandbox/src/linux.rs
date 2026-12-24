@@ -89,6 +89,7 @@ struct LinuxCapabilityData {
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
 const RENDERER_MEMORY_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const RENDERER_TASK_LIMIT: u64 = 128;
 const CGROUP_CPU_PERIOD_US: u64 = 100_000;
 const CGROUP_CPU_RATE_PERCENT: u64 = 80;
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
@@ -138,8 +139,11 @@ impl RendererCgroup {
         }
 
         ensure_cgroup2_filesystem(&root)?;
-        require_cgroup_controllers(&root.join("cgroup.controllers"), &["cpu", "memory"])?;
-        require_cgroup_controllers(&root.join("cgroup.subtree_control"), &["cpu", "memory"])?;
+        require_cgroup_controllers(&root.join("cgroup.controllers"), &["cpu", "memory", "pids"])?;
+        require_cgroup_controllers(
+            &root.join("cgroup.subtree_control"),
+            &["cpu", "memory", "pids"],
+        )?;
 
         let cgroup_type = std::fs::read_to_string(root.join("cgroup.type"))?;
         if cgroup_type.trim() != "domain" {
@@ -199,6 +203,10 @@ impl RendererCgroup {
             std::fs::write(
                 group.directory()?.join("cpu.max"),
                 format!("{quota} {CGROUP_CPU_PERIOD_US}\n"),
+            )?;
+            std::fs::write(
+                group.directory()?.join("pids.max"),
+                format!("{RENDERER_TASK_LIMIT}\n"),
             )?;
 
             use std::os::unix::fs::OpenOptionsExt;
@@ -657,7 +665,7 @@ fn ensure_renderer_namespace_credentials() -> io::Result<()> {
 
     let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
     let uid_mappings = parse_proc_id_map(&uid_map)?;
-    if uid_mappings.as_slice() != &[(0, expected_host_uid, 1)] {
+    if uid_mappings.as_slice() != [(0, expected_host_uid, 1)] {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
 
@@ -1566,6 +1574,12 @@ mod tests {
                 .trim(),
             expected_cpu
         );
+        assert_eq!(
+            std::fs::read_to_string(directory.join("pids.max"))
+                .unwrap()
+                .trim(),
+            RENDERER_TASK_LIMIT.to_string()
+        );
 
         let cgroup_name = directory.file_name().unwrap().to_string_lossy().to_string();
         let executable = std::env::current_exe().unwrap();
@@ -1653,7 +1667,7 @@ mod tests {
             &executable,
             &[
                 "--exact",
-                "linux::tests::renderer_cgroup_enforces_cpu_and_memory_limits",
+                "linux::tests::renderer_cgroup_enforces_cpu_memory_and_task_limits",
                 "--ignored",
                 "--nocapture",
             ],
@@ -1667,8 +1681,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires delegated cgroup v2; deliberately throttles CPU and triggers a child memcg OOM"]
-    fn renderer_cgroup_enforces_cpu_and_memory_limits() {
+    #[ignore = "requires delegated cgroup v2; verifies CPU throttling, memory OOM, and pids task limits"]
+    fn renderer_cgroup_enforces_cpu_memory_and_task_limits() {
         use std::os::unix::process::ExitStatusExt;
 
         if let Ok(mode) = std::env::var("KATZ_ENFORCEMENT_PROBE") {
@@ -1696,6 +1710,46 @@ mod tests {
                     memory.resize(ALLOCATION, 0x5a);
                     std::hint::black_box(&memory);
                     std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+                "pids" => {
+                    use std::sync::Arc;
+                    use std::sync::atomic::{AtomicBool, Ordering};
+
+                    let release = Arc::new(AtomicBool::new(false));
+                    let mut workers = Vec::new();
+                    let mut limit_reached = false;
+
+                    // Bounded attempts prevent an unbounded thread burst if
+                    // the pids controller is not enforcing the configured cap.
+                    for _ in 0..64 {
+                        let worker_release = Arc::clone(&release);
+                        match std::thread::Builder::new().spawn(move || {
+                            while !worker_release.load(Ordering::Acquire) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }) {
+                            Ok(worker) => workers.push(worker),
+                            Err(error) => {
+                                assert_eq!(
+                                    error.raw_os_error(),
+                                    Some(libc::EAGAIN),
+                                    "task creation should fail at pids.max, not for an unrelated reason"
+                                );
+                                limit_reached = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    release.store(true, Ordering::Release);
+                    for worker in workers {
+                        worker.join().expect("task-limit probe worker should exit");
+                    }
+
+                    assert!(
+                        limit_reached,
+                        "pids.max did not prevent task creation within 64 attempts"
+                    );
                 }
                 _ => panic!("unknown enforcement probe mode: {mode}"),
             }
@@ -1752,10 +1806,6 @@ mod tests {
         let memory_status = memory_child.wait().unwrap();
         let oom_after = read_enforcement_counter(&events, "oom_kill");
 
-        group
-            .cleanup()
-            .expect("enforcement cgroup should be removable");
-
         assert!(
             cpu_status.success(),
             "CPU probe exited unsuccessfully: {cpu_status}"
@@ -1777,6 +1827,31 @@ mod tests {
         assert!(
             oom_after > oom_before,
             "memory.events oom_kill did not increase: {oom_before} -> {oom_after}"
+        );
+
+        // Phase 3: limit the renderer to 16 tasks and verify the kernel
+        // rejects additional thread creation with EAGAIN.
+        const TASK_LIMIT: u64 = 16;
+        std::fs::write(directory.join("pids.max"), format!("{TASK_LIMIT}\n")).unwrap();
+
+        let pids_events = directory.join("pids.events");
+        let pids_max_before = read_enforcement_counter(&pids_events, "max");
+
+        let mut pids_child = spawn_enforcement_probe(&group, "pids");
+        let pids_status = pids_child.wait().unwrap();
+        let pids_max_after = read_enforcement_counter(&pids_events, "max");
+
+        group
+            .cleanup()
+            .expect("task enforcement cgroup should be removable");
+
+        assert!(
+            pids_status.success(),
+            "task-limit probe exited unsuccessfully: {pids_status}"
+        );
+        assert!(
+            pids_max_after > pids_max_before,
+            "pids.events max did not increase: {pids_max_before} -> {pids_max_after}"
         );
     }
 
