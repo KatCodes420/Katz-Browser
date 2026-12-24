@@ -54,7 +54,7 @@ jobs:
         run: cargo test --locked --workspace --target ${{ matrix.target }}
 
       - name: Upload architecture binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: target/${{ matrix.target }}/release/katz-gui
@@ -70,13 +70,13 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download Apple Silicon binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-arm64
           path: artifacts/arm64
 
       - name: Download Intel binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-intel
           path: artifacts/intel
@@ -166,7 +166,7 @@ jobs:
             Katz-Browser-macos-universal.dmg > SHA256SUMS
 
       - name: Upload universal macOS application
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Katz-Browser-macos-universal
           path: |
