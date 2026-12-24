@@ -2,14 +2,14 @@
 
 Katz Browser is now an executable native desktop prototype. This roadmap tracks the transition from the original project blueprint to a working, secure, standards-oriented browser.
 
-The phase requirements below describe the intended work. The following table records the current implementation status as of December 23, 2026.
+The phase requirements below describe the intended work. The following table records the current implementation status as of December 24, 2026.
 
 ## Current progress
 
 | Phase | Status | Summary |
 |---|---|---|
 | 0 — Foundation | In progress | Original product and architecture plans exist. Repository documentation is being reconciled with the implementation. |
-| 1 — Secure application and engine | In progress | Native shell and HTTP(S) loading exist. An opt-in `--isolated-renderer` path uses a persistent child-renderer host, document transfer, bounded/versioned IPC, frames, resource requests, navigation, and context-bound HTML-video PCM frames and playback/status messages. The initial isolated HTML-video path has an automated integration test on WSL/Linux and native Windows. Windows uses parent-created AppContainer and Job Object restrictions. Linux now launches its child through a dedicated user namespace: it maps the browser host UID to namespace UID 0, maps the first delegated subordinate-GID range to namespace GID 0, clears inherited supplementary groups, drops all capabilities, locks no-root securebits, and sets `no_new_privs` before executing Katz. The launcher requires trusted util-linux tools, setuid `newuidmap`/`newgidmap`, and subordinate-ID delegation; missing prerequisites fail closed. The child verifies the maps and privilege state before IPC readiness, then applies Landlock, resource limits, and a targeted seccomp-BPF denylist. The namespace-aware descriptor test and all four Linux renderer smoke paths passed in WSL2. Both delegated cgroup attachment and CPU/memory enforcement tests also passed after namespace integration. The sandbox and GUI test binaries cross-compile for AArch64, but native ARM64 execution remains outstanding. Native Linux distribution/kernel coverage, macOS sandboxing, complete capability-scoped IPC, and site isolation remain incomplete. Normal GUI launch still uses the integrated in-process renderer. |
+| 1 — Secure application and engine | In progress | Native shell and HTTP(S) loading exist. A single-window multi-tab shell is implemented and merged: tabs have independent browser sessions and renderer state, with tab creation, activation, closing, tab-strip UI, keyboard shortcuts, and active-tab event and rendering routing. An opt-in `--isolated-renderer` path uses a persistent child-renderer host, document transfer, bounded/versioned IPC, frames, resource requests, navigation, and context-bound HTML-video PCM frames and playback/status messages. The initial isolated HTML-video path has an automated integration test on WSL/Linux and native Windows. Windows uses parent-created AppContainer and Job Object restrictions. Linux now launches its child through a dedicated user namespace: it maps the browser host UID to namespace UID 0, maps the first delegated subordinate-GID range to namespace GID 0, clears inherited supplementary groups, drops all capabilities, locks no-root securebits, and sets `no_new_privs` before executing Katz. The launcher requires trusted util-linux tools, setuid `newuidmap`/`newgidmap`, and subordinate-ID delegation; missing prerequisites fail closed. The child verifies the maps and privilege state before IPC readiness, then applies Landlock, resource limits, and a targeted seccomp-BPF denylist. The namespace-aware descriptor test and all four Linux renderer smoke paths passed in WSL2. Both delegated cgroup attachment and CPU/memory enforcement tests also passed after namespace integration. The sandbox and GUI test binaries cross-compile for AArch64, but native ARM64 execution remains outstanding. Native Linux distribution/kernel coverage, macOS sandboxing, complete capability-scoped IPC, and site isolation remain incomplete. Normal GUI launch still uses the integrated in-process renderer. |
 | 2 — HTML, DOM, CSS, rendering | Substantially partial | Original HTML parser, DOM, CSS, layout, rendering, scrolling, images, fonts, and a limited inline-video subset are implemented. HTML-video media transfer and playback controls are also integrated into the opt-in isolated renderer. |
 | 3 — JavaScript runtime | Partial | Original Rust-based JavaScript interpreter and selected browser integrations exist. Full ECMAScript and Web API coverage remain outstanding. |
 | 4 — Web platform and privacy | Early partial | Asynchronous networking, CORS handling, and limited media decoding/playback exist. The initial WebM/VP9/Opus HTML-video path is integrated into the opt-in isolated renderer; broader codec, device, and Web API coverage remains outstanding. Profiles, storage partitioning, Ghost Mode, and Multi Mode remain outstanding. |
@@ -116,7 +116,7 @@ The detailed phase checklists below remain the target requirements. A feature sh
 - End-to-end encrypted sync only after a reviewed cryptographic design and clear user demand.
 - Mobile ports as a separate project with platform-specific engine/security work.
 
-## Next milestone — 1A: Isolated renderer hardening and integration
+## Ongoing security milestone — 1A: Isolated renderer hardening and integration
 
 The ongoing security-hardening priority is to turn the opt-in renderer prototype into a properly enforced browser-process/renderer-process boundary. Do not make it the default browsing path until the platform sandbox and IPC security requirements are verified.
 
@@ -142,16 +142,24 @@ The ongoing security-hardening priority is to turn the opt-in renderer prototype
 6. The test matrix documents remaining standards and site-compatibility limitations.
 
 
-## Next browser-shell milestone — 1B: Multi-tab foundation
+## Completed browser-shell milestone — 1B: Multi-tab foundation
 
-This browser-shell workstream runs alongside the remaining security-hardening work in Milestone 1A. It starts with multiple tabs in one native window; it does not introduce multiple native windows yet.
+This browser-shell workstream ran alongside the remaining security-hardening work in Milestone 1A. The single-window multi-tab foundation is now complete. It does not introduce multiple native windows.
 
-- [ ] Define a stable tab identity and a per-tab state object. Each tab must own its browser session, renderer lifecycle, navigation history, address and title, layout/style state, input/scroll state, and HTML-video/audio state.
-- [ ] Keep the native window, display surface, shared UI resources, and tab collection at the window level. Do not create a native window or a complete GUI instance for every tab.
-- [ ] Add a tab collection with tested create, activate, and close operations, including active-tab selection when the current tab closes and a deliberate last-tab behavior.
-- [ ] Route rendering, keyboard/pointer/touch input, resize notifications, renderer polling, and media events only to the active tab. Preserve inactive tabs' page state when switching.
-- [ ] Add a tab strip and basic new-tab, close-tab, and switch-tab interactions. Add standard shortcuts for creating, closing, cycling, and selecting tabs.
-- [ ] Add regression tests for independent navigation histories, state preservation across switches, active-tab close behavior, and prevention of cross-tab input or renderer-event delivery.
-- [ ] After the single-window tab lifecycle is stable, design multi-window ownership at the application level, with each window managing its own tab collection.
+- [x] Define a stable tab identity and a per-tab state object. Each tab must own its browser session, renderer lifecycle, navigation history, address and title, layout/style state, input/scroll state, and HTML-video/audio state.
+- [x] Keep the native window, display surface, shared UI resources, and tab collection at the window level. Do not create a native window or a complete GUI instance for every tab.
+- [x] Add a tab collection with tested create, activate, and close operations, including active-tab selection when the current tab closes and a deliberate last-tab behavior.
+- [x] Route rendering, keyboard/pointer/touch input, resize notifications, renderer polling, and media events only to the active tab. Preserve inactive tabs' page state when switching.
+- [x] Add a tab strip and basic new-tab, close-tab, and switch-tab interactions. Add standard shortcuts for creating, closing, cycling, and selecting tabs.
+- [x] Add regression tests for independent navigation histories, state preservation across switches, active-tab close behavior, and prevention of cross-tab input or renderer-event delivery.
+- [ ] Design multi-window ownership at the application level, with each window managing its own tab collection. Deferred to a future milestone.
 
 **Milestone 1B exit criteria:** multiple tabs can be created, activated, navigated, and closed in one window; switching tabs preserves each page's state; only the active tab receives foreground input and rendering work; and tab lifecycle tests pass. This does not imply persistent profiles, Ghost Mode, bookmarks, downloads, or production-ready site isolation.
+
+**Completion record (December 24, 2026):** Delivered through PR #2, merged as
+`8c30c41`. All five required GitHub checks passed, including iOS, macOS Intel,
+macOS Apple Silicon, universal macOS packaging, and documentation.
+
+**Next priority:** Resume Milestone 1A. Focus on native platform sandbox coverage,
+renderer IPC authorization, lifecycle/reliability testing, and the security
+acceptance criteria required before making isolated rendering the default.
