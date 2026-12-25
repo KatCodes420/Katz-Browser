@@ -1219,6 +1219,98 @@ mod renderer_host_tests {
         }
     }
 
+    fn host_with_message(message: IpcMessage) -> RendererProcessHost {
+        message
+            .validate()
+            .expect("test message must be structurally valid");
+
+        let (sender, events) = mpsc::sync_channel::<io::Result<RendererProcessEvent>>(1);
+
+        assert!(
+            sender
+                .send(Ok(RendererProcessEvent::Message(message)))
+                .is_ok()
+        );
+
+        RendererProcessHost {
+            input: None,
+            events,
+            reader: None,
+            process: None,
+            manager: ResourceManager::new(
+                KatzNetworkLoader::new().expect("network loader should initialize"),
+            ),
+            document_context_id: [0x11; 16],
+            latest_frame: None,
+            final_url: Url::parse("https://example.test/").unwrap(),
+            pending_navigation: None,
+            pending_html_video_audio: VecDeque::new(),
+            html_video_node_admission: RendererHtmlVideoNodeAdmission::default(),
+            last_html_video_audio_frame_id: 0,
+        }
+    }
+
+    fn foreign_context_message(kind: IpcMessageKind) -> IpcMessage {
+        IpcMessage {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 0,
+            kind,
+        }
+    }
+
+    #[test]
+    fn rejects_navigation_request_for_another_document_context() {
+        let message = foreign_context_message(IpcMessageKind::RendererNavigationRequest {
+            document_context_id: [0x22; 16],
+            destination: "https://attacker.example/".to_owned(),
+        });
+
+        let mut host = host_with_message(message);
+        let error = host
+            .poll()
+            .expect_err("foreign navigation must be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(host.pending_navigation.is_none());
+    }
+
+    #[test]
+    fn rejects_video_playback_for_another_document_context() {
+        let message = foreign_context_message(IpcMessageKind::RendererHtmlVideoPlayback {
+            document_context_id: [0x22; 16],
+            node_index: 1,
+            command: HtmlVideoPlaybackCommand::Pause,
+            media_time_micros: 0,
+        });
+
+        let mut host = host_with_message(message);
+        let error = host.poll().expect_err("foreign playback must be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(host.pending_html_video_audio.is_empty());
+        assert!(host.html_video_node_admission.node_indices.is_empty());
+    }
+
+    #[test]
+    fn rejects_video_audio_status_for_another_document_context() {
+        let message = foreign_context_message(IpcMessageKind::RendererHtmlVideoAudioStatus {
+            document_context_id: [0x22; 16],
+            node_index: 1,
+            status: HtmlVideoAudioStatus::Unavailable,
+            media_time_micros: 0,
+            playing: false,
+        });
+
+        let mut host = host_with_message(message);
+        let error = host
+            .poll()
+            .expect_err("foreign audio status must be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(host.pending_html_video_audio.is_empty());
+        assert!(host.html_video_node_admission.node_indices.is_empty());
+    }
+
     #[test]
     fn html_video_audio_ring_budget_is_bounded_and_released_by_owners() {
         let budget = RendererHtmlVideoMediaBudget::default();
